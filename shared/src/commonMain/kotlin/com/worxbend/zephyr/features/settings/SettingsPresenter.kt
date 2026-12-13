@@ -93,6 +93,7 @@ class SettingsPresenter(
     fun saveProxy(password: String?) =
         work(SettingsSection.Proxy, requireLoaded = true) { draft ->
             val result = proxyService.save(draft.proxy.copy(port = draft.port.toIntOrNull() ?: 0), password)
+            currentCoroutineContext().ensureActive()
             mutableState.update {
                 it.copy(
                     proxyMessage = result.message,
@@ -105,6 +106,7 @@ class SettingsPresenter(
     fun clearPassword() =
         work(SettingsSection.Proxy, requireLoaded = true) {
             val result = proxyService.clearPassword()
+            currentCoroutineContext().ensureActive()
             mutableState.update {
                 it.copy(
                     proxyMessage = result.message,
@@ -152,7 +154,9 @@ class SettingsPresenter(
 
     fun chooseHome() =
         work(SettingsSection.Home) {
-            homeService.chooseAndSave()?.let { result ->
+            val selection = homeService.chooseAndSave()
+            currentCoroutineContext().ensureActive()
+            selection?.let { result ->
                 mutableState.update {
                     it.copy(
                         sdkmanHomeMessage = result.message,
@@ -166,6 +170,7 @@ class SettingsPresenter(
     fun clearHome() =
         work(SettingsSection.Home) {
             val result = homeService.clear()
+            currentCoroutineContext().ensureActive()
             mutableState.update {
                 it.copy(
                     sdkmanHomeMessage = result.message,
@@ -177,7 +182,9 @@ class SettingsPresenter(
 
     fun exportPreferences(settings: AppSettings) =
         work(SettingsSection.Preferences) {
-            preferencesService.chooseAndWrite(settings.portablePreferences())?.let { file ->
+            val exported = preferencesService.chooseAndWrite(settings.portablePreferences())
+            currentCoroutineContext().ensureActive()
+            exported?.let { file ->
                 mutableState.update {
                     it.copy(
                         portablePreferencesMessage = "Exported portable preferences to $file.",
@@ -227,7 +234,7 @@ class SettingsPresenter(
                     throw cancelled
                 } catch (failure: Exception) {
                     ZephyrLogger.warn("Settings ${section.name.lowercase()} operation failed.", failure)
-                    val message = failure.message ?: "Settings operation failed."
+                    val message = failure.message?.takeIf(String::isNotBlank) ?: "Settings operation failed."
                     mutableState.update { it.withSectionError(section, message) }
                 }
             }

@@ -1,4 +1,5 @@
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
 
 import audit_dependencies
 from audit_dependencies import MAX_RESPONSE_BYTES, audit, main, read_inventory, request_json
@@ -145,6 +147,34 @@ class DependencyAuditTest(unittest.TestCase):
                 code = main(["--inventory", str(inventory)])
             self.assertEqual(code, 2)
             self.assertIn("Dependency audit incomplete:", stderr.getvalue())
+
+    def test_main_exits_two_on_incomplete_read_and_url_error(self):
+        class TruncatedResponse(FakeUrlopenResponse):
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b'{"results":')
+
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            inventory = Path(tmp) / "inventory.tsv"
+            inventory.write_text("org.example\tlib\t1.0\t:shared:jvmRuntimeClasspath\n", encoding="utf-8")
+
+            cases = (
+                ("incomplete_read", {"return_value": TruncatedResponse(b"")}),
+                ("url_error", {"side_effect": urllib.error.URLError("simulated network failure")}),
+            )
+            for label, patch_kwargs in cases:
+                with self.subTest(case=label):
+                    stderr = io.StringIO()
+                    with mock.patch.object(
+                        audit_dependencies,
+                        "urlopen",
+                        **patch_kwargs,
+                    ), contextlib.redirect_stderr(stderr):
+                        code = main(["--inventory", str(inventory)])
+                    self.assertEqual(code, 2)
+                    self.assertTrue(
+                        stderr.getvalue().startswith("Dependency audit incomplete:"),
+                        stderr.getvalue(),
+                    )
 
 
 if __name__ == "__main__":

@@ -1,13 +1,16 @@
 package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -86,225 +89,248 @@ internal fun EnvironmentSnapshotScreen(
         }
     val versionCount = remember(current.candidates) { current.candidates.sumOf { it.installedVersions.size } }
 
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
-    ) {
-        ZephyrRecordLayout(
-            modifier = Modifier.fillMaxWidth(),
-            content = {
-                PageTitle(
-                    "Environment Snapshot",
-                    "Capture installed SDKMAN versions and persisted defaults in a deterministic, portable file.",
-                )
-            },
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val restorePlanMaxHeight = maxHeight * 0.25f
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
         ) {
-            ZephyrToolbarButton(
-                label = if (choosingSnapshot) "Choosing…" else "Import restore…",
-                onClick = { presenter.importRestore() },
-                enabled = !busy && !state.isRefreshing,
-            )
-            ZephyrToolbarButton(
-                label =
-                    when {
-                        restoreSnapshot == null -> {
-                            "Review restore"
-                        }
-
-                        restorePlan.isEmpty() -> {
-                            "Already restored"
-                        }
-
-                        state.snapshotRestoreProgress.any { it.status == BatchItemStatus.Failed } -> {
-                            "Resume ${restorePlan.size} step(s)"
-                        }
-
-                        else -> {
-                            "Restore ${restorePlan.size} step(s)"
-                        }
-                    },
-                onClick = {
-                    onReviewRestore(restorePlan)
-                },
-                enabled = restorePlan.isNotEmpty() && !state.isRefreshing,
-            )
-            ZephyrToolbarButton(
-                label = "Capture baseline",
-                onClick = { presenter.captureBaseline() },
-                enabled = current.candidates.isNotEmpty(),
-            )
-            ZephyrToolbarButton(
-                label = if (exporting) "Exporting…" else "Export snapshot",
-                onClick = { presenter.export() },
-                enabled = !busy && current.candidates.isNotEmpty(),
-            )
-        }
-        message?.let { InlineFeedbackText(message = it, tone = InlineFeedbackTone.Accent) }
-        error?.let { InlineFeedbackText(message = it, isError = true) }
-        restoreSnapshot?.let {
-            ZephyrPanel(Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    PanelHeading(
-                        "Restore preview",
-                        if (restorePlan.isEmpty()) {
-                            "This environment already matches every version and default in the imported snapshot."
-                        } else {
-                            "${restorePlan.count { command -> command.action == SdkmanCommandAction.Install }} install(s) and " +
-                                "${restorePlan.count { command -> command.action == SdkmanCommandAction.SetDefault }} default change(s)"
-                        },
-                    )
-                    restorePlan.forEach { command ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Badge(command.action.label, BadgeTone.Primary)
-                            Text(
-                                "${command.candidate} ${command.version}",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    }
-                    if (state.snapshotRestoreProgress.isNotEmpty()) {
-                        Text(
-                            "Last run: " +
-                                state.snapshotRestoreProgress
-                                    .groupingBy { progress -> progress.status }
-                                    .eachCount()
-                                    .entries
-                                    .sortedBy { entry -> entry.key.ordinal }
-                                    .joinToString { entry -> "${entry.value} ${entry.key.label.lowercase()}" },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    ZephyrToolbarButton(
-                        "Use imported as desired",
-                        enabled = importedDesiredState != null,
-                        onClick = {
-                            val desired = importedDesiredState ?: return@ZephyrToolbarButton
-                            onSettingsChange { settings ->
-                                settings.copy(desiredToolchainState = desired)
-                            }
-                            presenter.message("Imported snapshot is now the desired state.")
-                        },
-                    )
-                }
-            }
-        }
-        if (current.candidates.isEmpty()) {
-            EmptyState(
-                "Nothing to capture",
-                "Install a JDK or SDK with SDKMAN, then return to create an environment snapshot.",
-                "Browse SDKs",
-            ) {
-                onBrowse()
-            }
-            return@Column
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(metrics.spacing),
-        ) {
-            ZephyrMetricTile(
-                label = "Candidates",
-                value = current.candidates.size.toString(),
-                detail = "with installed versions or defaults",
-                tone = StatusTone.Accent,
-                modifier = Modifier.weight(1f),
-            )
-            ZephyrMetricTile(
-                label = "Installed versions",
-                value = versionCount.toString(),
-                detail = "included in export",
-                tone = StatusTone.Success,
-                modifier = Modifier.weight(1f),
-            )
-            ZephyrMetricTile(
-                label = "Baseline diff",
-                value = if (baseline == null) "Not captured" else "${changes.size} changed",
-                detail = if (baseline == null) "Capture to compare during this session" else "stable candidate-level comparison",
-                tone = if (changes.isEmpty()) StatusTone.Success else StatusTone.Warning,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        ZephyrPanel(Modifier.fillMaxWidth()) {
             ZephyrRecordLayout(
-                modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                modifier = Modifier.fillMaxWidth(),
                 content = {
-                    Column {
-                        Text("Desired-state baseline", fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "Persist this snapshot’s candidate/version identifiers without retaining a source file path.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    PageTitle(
+                        "Environment Snapshot",
+                        "Capture installed SDKMAN versions and persisted defaults in a deterministic, portable file.",
+                    )
                 },
             ) {
                 ZephyrToolbarButton(
-                    "Use current as desired",
-                    enabled = currentDesiredState != null,
+                    label = if (choosingSnapshot) "Choosing…" else "Import restore…",
+                    onClick = { presenter.importRestore() },
+                    enabled = !busy && !state.isRefreshing,
+                )
+                ZephyrToolbarButton(
+                    label =
+                        when {
+                            restoreSnapshot == null -> {
+                                "Review restore"
+                            }
+
+                            restorePlan.isEmpty() -> {
+                                "Already restored"
+                            }
+
+                            state.snapshotRestoreProgress.any { it.status == BatchItemStatus.Failed } -> {
+                                "Resume ${restorePlan.size} step(s)"
+                            }
+
+                            else -> {
+                                "Restore ${restorePlan.size} step(s)"
+                            }
+                        },
                     onClick = {
-                        val desired = currentDesiredState ?: return@ZephyrToolbarButton
-                        onSettingsChange { settings ->
-                            settings.copy(desiredToolchainState = desired)
-                        }
-                        presenter.message("Current environment is now the desired state.")
+                        onReviewRestore(restorePlan)
                     },
+                    enabled = restorePlan.isNotEmpty() && !state.isRefreshing,
+                )
+                ZephyrToolbarButton(
+                    label = "Capture baseline",
+                    onClick = { presenter.captureBaseline() },
+                    enabled = current.candidates.isNotEmpty(),
+                )
+                ZephyrToolbarButton(
+                    label = if (exporting) "Exporting…" else "Export snapshot",
+                    onClick = { presenter.export() },
+                    enabled = !busy && current.candidates.isNotEmpty(),
                 )
             }
-        }
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(metrics.spacing),
-        ) {
-            items(current.candidates, key = { it.candidate }) { candidate ->
-                val change = changesByCandidate[candidate.candidate]
+            message?.let { InlineFeedbackText(message = it, tone = InlineFeedbackTone.Accent) }
+            error?.let { InlineFeedbackText(message = it, isError = true) }
+            restoreSnapshot?.let {
                 ZephyrPanel(Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
+                        PanelHeading(
+                            "Restore preview",
+                            if (restorePlan.isEmpty()) {
+                                "This environment already matches every version and default in the imported snapshot."
+                            } else {
+                                "${restorePlan.count { command -> command.action == SdkmanCommandAction.Install }} install(s) and " +
+                                    "${restorePlan.count { command -> command.action == SdkmanCommandAction.SetDefault }} default change(s)"
+                            },
+                        )
+                        if (restorePlan.isNotEmpty()) {
+                            Column(
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = restorePlanMaxHeight)
+                                        .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                restorePlan.forEach { command ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Badge(command.action.label, BadgeTone.Primary)
+                                        Text(
+                                            "${command.candidate} ${command.version}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (state.snapshotRestoreProgress.isNotEmpty()) {
+                            Text(
+                                "Last run: " +
+                                    state.snapshotRestoreProgress
+                                        .groupingBy { progress -> progress.status }
+                                        .eachCount()
+                                        .entries
+                                        .sortedBy { entry -> entry.key.ordinal }
+                                        .joinToString { entry -> "${entry.value} ${entry.key.label.lowercase()}" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        ZephyrToolbarButton(
+                            "Use imported as desired",
+                            enabled = importedDesiredState != null,
+                            onClick = {
+                                val desired = importedDesiredState ?: return@ZephyrToolbarButton
+                                onSettingsChange { settings ->
+                                    settings.copy(desiredToolchainState = desired)
+                                }
+                                presenter.message("Imported snapshot is now the desired state.")
+                            },
+                        )
+                    }
+                }
+            }
+            if (current.candidates.isEmpty()) {
+                EmptyState(
+                    "Nothing to capture",
+                    "Install a JDK or SDK with SDKMAN, then return to create an environment snapshot.",
+                    "Browse SDKs",
+                ) {
+                    onBrowse()
+                }
+                return@Column
+            }
+            ZephyrLazyScrollPane(
+                modifier = Modifier.fillMaxSize(),
+                spacing = metrics.spacing,
+            ) {
+                item(key = "snapshot-metrics") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(metrics.spacing),
+                    ) {
+                        ZephyrMetricTile(
+                            label = "Candidates",
+                            value = current.candidates.size.toString(),
+                            detail = "with installed versions or defaults",
+                            tone = StatusTone.Accent,
+                            modifier = Modifier.weight(1f),
+                        )
+                        ZephyrMetricTile(
+                            label = "Installed versions",
+                            value = versionCount.toString(),
+                            detail = "included in export",
+                            tone = StatusTone.Success,
+                            modifier = Modifier.weight(1f),
+                        )
+                        ZephyrMetricTile(
+                            label = "Baseline diff",
+                            value = if (baseline == null) "Not captured" else "${changes.size} changed",
+                            detail =
+                                if (baseline == null) {
+                                    "Capture to compare during this session"
+                                } else {
+                                    "stable candidate-level comparison"
+                                },
+                            tone = if (changes.isEmpty()) StatusTone.Success else StatusTone.Warning,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                item(key = "desired-state-baseline") {
+                    ZephyrPanel(Modifier.fillMaxWidth()) {
                         ZephyrRecordLayout(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
                             content = {
                                 Column {
-                                    Text(displayNameFor(candidate.candidate), fontWeight = FontWeight.SemiBold)
+                                    Text("Desired-state baseline", fontWeight = FontWeight.SemiBold)
                                     Text(
-                                        candidate.candidate,
+                                        "Persist this snapshot’s candidate/version identifiers without retaining a source file path.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                             },
                         ) {
-                            candidate.defaultVersion?.let { Badge("Default $it", BadgeTone.Primary) }
-                            Badge("${candidate.installedVersions.size} installed", BadgeTone.Success)
-                        }
-                        Text(
-                            candidate.installedVersions.joinToString("  •  "),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        change?.let {
-                            val summary =
-                                buildList {
-                                    if (it.previousDefault != it.currentDefault) {
-                                        add("default ${it.previousDefault ?: "none"} → ${it.currentDefault ?: "none"}")
+                            ZephyrToolbarButton(
+                                "Use current as desired",
+                                enabled = currentDesiredState != null,
+                                onClick = {
+                                    val desired = currentDesiredState ?: return@ZephyrToolbarButton
+                                    onSettingsChange { settings ->
+                                        settings.copy(desiredToolchainState = desired)
                                     }
-                                    if (it.addedVersions.isNotEmpty()) add("added ${it.addedVersions.joinToString()}")
-                                    if (it.removedVersions.isNotEmpty()) add("removed ${it.removedVersions.joinToString()}")
-                                }
-                            Text(
-                                summary.joinToString(" • "),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.tertiary,
+                                    presenter.message("Current environment is now the desired state.")
+                                },
                             )
+                        }
+                    }
+                }
+                items(current.candidates, key = { it.candidate }) { candidate ->
+                    val change = changesByCandidate[candidate.candidate]
+                    ZephyrPanel(Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            ZephyrRecordLayout(
+                                modifier = Modifier.fillMaxWidth(),
+                                content = {
+                                    Column {
+                                        Text(displayNameFor(candidate.candidate), fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            candidate.candidate,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                },
+                            ) {
+                                candidate.defaultVersion?.let { Badge("Default $it", BadgeTone.Primary) }
+                                Badge("${candidate.installedVersions.size} installed", BadgeTone.Success)
+                            }
+                            Text(
+                                candidate.installedVersions.joinToString("  •  "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            change?.let {
+                                val summary =
+                                    buildList {
+                                        if (it.previousDefault != it.currentDefault) {
+                                            add("default ${it.previousDefault ?: "none"} → ${it.currentDefault ?: "none"}")
+                                        }
+                                        if (it.addedVersions.isNotEmpty()) add("added ${it.addedVersions.joinToString()}")
+                                        if (it.removedVersions.isNotEmpty()) add("removed ${it.removedVersions.joinToString()}")
+                                    }
+                                Text(
+                                    summary.joinToString(" • "),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                )
+                            }
                         }
                     }
                 }

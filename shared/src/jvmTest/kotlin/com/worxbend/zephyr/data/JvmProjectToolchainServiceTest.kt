@@ -5,6 +5,7 @@ import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
+import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -71,5 +72,78 @@ class JvmProjectToolchainServiceTest {
                     service.readWorkspace(ProjectWorkspaceReference("invalid:path/.sdkmanrc", "Broken"))
                 }
             assertEquals("Project workspace path is not a valid filesystem path.", failure.message)
+        }
+
+    @Test
+    fun chooseAndWriteValidatesPayloadBeforeOpeningSaveDialog() =
+        runBlocking {
+            var saveDialogCalls = 0
+            val dialogs =
+                object : DocumentDialogs {
+                    override fun chooseOpen(
+                        title: String,
+                        extension: String,
+                    ): Path? = null
+
+                    override fun chooseSave(
+                        title: String,
+                        suggestedName: String,
+                        extension: String,
+                    ): Path {
+                        saveDialogCalls++
+                        error("Save dialog must not open for invalid .sdkmanrc targets.")
+                    }
+
+                    override fun confirmOverwrite(path: Path): Boolean = false
+                }
+            val service = JvmProjectToolchainService(dialogs)
+
+            assertFailsWith<IllegalArgumentException> {
+                service.chooseAndWrite(listOf(InstallTarget("java", "invalid version!")))
+            }
+            assertEquals(0, saveDialogCalls)
+        }
+
+    @Test
+    fun chooseAndWriteCountsDeduplicatedExportedTargets() =
+        runBlocking {
+            val root = Files.createTempDirectory("zephyr-sdkmanrc-dedup-")
+            try {
+                val destination = root.resolve(".sdkmanrc")
+                val dialogs =
+                    object : DocumentDialogs {
+                        override fun chooseOpen(
+                            title: String,
+                            extension: String,
+                        ): Path? = null
+
+                        override fun chooseSave(
+                            title: String,
+                            suggestedName: String,
+                            extension: String,
+                        ): Path = destination
+
+                        override fun confirmOverwrite(path: Path): Boolean = true
+                    }
+                val service = JvmProjectToolchainService(dialogs)
+                val result =
+                    requireNotNull(
+                        service.chooseAndWrite(
+                            listOf(
+                                InstallTarget("java", "21-tem"),
+                                InstallTarget("java", "17-tem"),
+                                InstallTarget("gradle", "8.14"),
+                            ),
+                        ),
+                    )
+                assertEquals(".sdkmanrc", result.fileName)
+                assertEquals(2, result.exportedTargets)
+                assertEquals(
+                    listOf(InstallTarget("gradle", "8.14"), InstallTarget("java", "21-tem")),
+                    parseSdkmanRc(".sdkmanrc", Files.readString(destination)).targets,
+                )
+            } finally {
+                root.toFile().deleteRecursively()
+            }
         }
 }

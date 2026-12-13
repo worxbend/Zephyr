@@ -72,30 +72,33 @@ internal class JvmSdkmanHomeConfigurationService(
         userHome: String,
     ): Path =
         configuredHome()
-            ?: environmentSdkmanDir?.takeIf(String::isNotBlank)?.let(::parsePathOrNull)
+            ?: environmentSdkmanDir
+                ?.takeIf(String::isNotBlank)
+                ?.let(::parseAbsolutePathOrNull)
             ?: Path.of(userHome, ".sdkman")
 
     private fun configuredHome(): Path? =
         preferences
             .get(HOME_KEY, "")
             .takeIf(String::isNotBlank)
-            ?.let(::parsePathOrNull)
-            ?.toAbsolutePath()
-            ?.normalize()
+            ?.let(::parseAbsolutePathOrNull)
 
     private companion object {
         const val HOME_KEY = "custom-sdkman-home"
     }
 }
 
-private fun parsePathOrNull(raw: String): Path? =
+private fun parseAbsolutePathOrNull(raw: String): Path? =
     try {
-        Path.of(raw)
+        Path.of(raw).takeIf(Path::isAbsolute)?.normalize()
     } catch (_: InvalidPathException) {
         null
     }
 
 internal fun validateSdkmanHome(path: Path): String? {
+    if (!path.isAbsolute) {
+        return "The selected SDKMAN home path must be absolute."
+    }
     val bin = path.resolve("bin")
     val initScript = bin.resolve("sdkman-init.sh")
     val candidates = path.resolve("candidates")

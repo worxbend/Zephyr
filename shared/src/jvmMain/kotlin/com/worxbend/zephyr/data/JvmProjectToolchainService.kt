@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import com.worxbend.zephyr.storage.UserDocumentFiles
 import kotlinx.coroutines.Dispatchers
@@ -44,14 +45,16 @@ internal class JvmProjectToolchainService(
             )
         }
 
-    override suspend fun chooseAndWrite(targets: List<com.worxbend.zephyr.domain.InstallTarget>): SdkmanRcExportResult? =
+    override suspend fun chooseAndWrite(targets: List<InstallTarget>): SdkmanRcExportResult? =
         withContext(Dispatchers.IO) {
             require(targets.isNotEmpty()) { "Select at least one default to export." }
+            val payload = renderSdkmanRc(targets)
+            val exportedTargets = targets.distinctBy(InstallTarget::candidate).size
             val path = dialogs.chooseSave("Export SDKMAN project file", ".sdkmanrc", "sdkmanrc")
             currentCoroutineContext().ensureActive()
             if (path == null) return@withContext null
-            if (!files.write(path, renderSdkmanRc(targets)) { dialogs.confirmOverwrite(path) }) return@withContext null
-            SdkmanRcExportResult(path.fileName.toString(), targets.size)
+            if (!files.write(path, payload) { dialogs.confirmOverwrite(path) }) return@withContext null
+            SdkmanRcExportResult(path.fileName.toString(), exportedTargets)
         }
 
     private suspend fun chooseSdkmanRcPath(): Path? {

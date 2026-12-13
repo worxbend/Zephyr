@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -113,6 +112,10 @@ internal fun zephyrActionHandler(viewModel: ZephyrViewModel): ZephyrActionHandle
         true
     }
 
+private class ActiveTaskTracker(
+    var lastObserved: NavigationTask?,
+)
+
 @Composable
 internal fun ZephyrScreen(
     state: ZephyrUiState.Ready,
@@ -137,24 +140,24 @@ internal fun ZephyrScreen(
     var navigationOverlayOpen by remember { mutableStateOf(false) }
     val activeTask = navigationTaskFor(state.route)
     var userExpandedTasks by remember { mutableStateOf(setOfNotNull(activeTask)) }
-    var lastObservedActiveTask by remember { mutableStateOf(activeTask) }
+    val activeTaskTracker = remember { ActiveTaskTracker(activeTask) }
     val expandedTasks =
-        if (activeTask != null && activeTask != lastObservedActiveTask) {
+        if (activeTask != null && activeTask != activeTaskTracker.lastObserved) {
             userExpandedTasks + activeTask
         } else {
             userExpandedTasks
         }
     SideEffect {
-        if (activeTask != lastObservedActiveTask) {
-            if (activeTask != null) {
+        if (activeTask != activeTaskTracker.lastObserved) {
+            if (activeTask != null && activeTask !in userExpandedTasks) {
                 userExpandedTasks = userExpandedTasks + activeTask
             }
-            lastObservedActiveTask = activeTask
+            activeTaskTracker.lastObserved = activeTask
         }
     }
     val onToggleTask: (NavigationTask) -> Unit = { task ->
         userExpandedTasks = expandedTasks.toggled(task)
-        lastObservedActiveTask = activeTask
+        activeTaskTracker.lastObserved = activeTask
     }
     val openSearch: (SearchOverlayMode) -> Unit = { mode ->
         navigationOverlayOpen = false
@@ -169,7 +172,21 @@ internal fun ZephyrScreen(
         }
     }
 
-    val overlayOpen = activeSearchMode != null || state.activityCenterOpen || navigationOverlayOpen
+    val overlayOpen =
+        activeSearchMode != null ||
+            state.activityCenterOpen ||
+            navigationOverlayOpen ||
+            state.pendingTransaction != null
+    val backgroundFocusModifier =
+        if (overlayOpen) {
+            Modifier
+                .focusProperties {
+                    canFocus = false
+                    onEnter = { cancelFocusChange() }
+                }.focusGroup()
+        } else {
+            Modifier
+        }
     var hadOverlayOpen by remember { mutableStateOf(overlayOpen) }
     LaunchedEffect(Unit) {
         if (!overlayOpen) {
@@ -300,16 +317,6 @@ internal fun ZephyrScreen(
         LaunchedEffect(shellLayout) {
             if (shellLayout.hasPersistentNavigation) navigationOverlayOpen = false
         }
-        val backgroundFocusModifier =
-            if (overlayOpen) {
-                Modifier
-                    .focusProperties {
-                        canFocus = false
-                        onEnter = { cancelFocusChange() }
-                    }.focusGroup()
-            } else {
-                Modifier
-            }
         Column(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxWidth().then(backgroundFocusModifier)) {
                 WorkbenchToolbar(
@@ -428,13 +435,16 @@ internal fun ZephyrScreen(
         )
     }
     BusyOverlay(state)
-    MessageOverlay(
-        state = state,
-        onDismiss = { eventId ->
-            if (eventId == LEGACY_MESSAGE_EVENT_ID) viewModel.clearMessages() else viewModel.dismissActivity(eventId)
-        },
-        onAction = viewModel::handleActivityAction,
-    )
+    if (!state.activityCenterOpen) {
+        MessageOverlay(
+            state = state,
+            onDismiss = { eventId ->
+                if (eventId == LEGACY_MESSAGE_EVENT_ID) viewModel.clearMessages() else viewModel.dismissActivity(eventId)
+            },
+            onAction = viewModel::handleActivityAction,
+            modifier = backgroundFocusModifier,
+        )
+    }
 }
 
 @Composable
@@ -907,12 +917,16 @@ internal fun ActivityCenterPanel(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     } else {
-                        LazyColumn(
+                        val semanticColors = LocalZephyrColors.current
+                        ZephyrLazyScrollPane(
                             modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
-                            verticalArrangement = Arrangement.spacedBy(metrics.spacing),
+                            spacing = metrics.spacing,
                         ) {
-                            items(state.activityEvents, key = { it.id }) { event ->
-                                val semanticColors = LocalZephyrColors.current
+                            items(
+                                items = state.activityEvents,
+                                key = { it.id },
+                                contentType = { "activity-event" },
+                            ) { event ->
                                 val accent =
                                     when (event.severity) {
                                         ActivitySeverity.Success -> semanticColors.success

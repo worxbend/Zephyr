@@ -76,7 +76,9 @@ class ProjectToolchainPresenter(
                     failure: Exception,
                 ) {
                     ZephyrLogger.warn("Project toolchain operation failed.", failure)
-                    mutableState.update { it.copy(error = failure.message ?: "Project toolchain operation failed.") }
+                    mutableState.update {
+                        it.copy(error = failure.message?.takeIf(String::isNotBlank) ?: "Project toolchain operation failed.")
+                    }
                 }
             }
         job.invokeOnCompletion { mutableState.update { it.copy(busy = false) } }

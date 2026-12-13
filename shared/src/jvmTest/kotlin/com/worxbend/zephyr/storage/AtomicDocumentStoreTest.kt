@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.storage
 
 import com.worxbend.zephyr.data.operationTestDirectory
+import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermission
@@ -9,6 +10,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class AtomicDocumentStoreTest {
@@ -168,6 +170,56 @@ class AtomicDocumentStoreTest {
             val failure = assertFailsWith<IOException> { store.replace("payload") }
             assertEquals("primary move failure", failure.message)
             assertEquals(listOf("cleanup failure"), failure.suppressed.map { it.message })
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun prepareParentDirectoryReturnsCanonicalRealPathForExistingDirectoryUnderAncestorSymlink() {
+        val directory = operationTestDirectory("zephyr-prepare-real-path-")
+        try {
+            val realDir = Files.createDirectories(directory.resolve("var-home/alice/existing"))
+            val linkedHome = directory.resolve("home")
+            Files.createSymbolicLink(linkedHome, directory.resolve("var-home"))
+
+            val resolved = prepareParentDirectory(linkedHome.resolve("alice/existing"))
+            assertEquals(realDir.toRealPath(), resolved)
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deleteTemporaryFileSafelySuppressesDistinctThrowableGuardsSelfSuppressionAndRethrowsFatalThrowable() {
+        val directory = operationTestDirectory("zephyr-delete-temp-safely-")
+        try {
+            val temporary = directory.resolve("temp.tmp")
+
+            val primary = IOException("primary failure")
+            val cleanupError = AssertionError("cleanup error")
+            deleteTemporaryFileSafely(temporary, primary) { throw cleanupError }
+            assertEquals(listOf(cleanupError), primary.suppressed.toList())
+
+            val shared = IOException("shared failure")
+            deleteTemporaryFileSafely(temporary, shared) { throw shared }
+            assertTrue(shared.suppressed.isEmpty())
+
+            deleteTemporaryFileSafely(temporary, primaryFailure = null) { throw IOException("logged cleanup exception") }
+
+            val fatalCleanup = AssertionError("fatal cleanup error")
+            val thrownError =
+                assertFailsWith<AssertionError> {
+                    deleteTemporaryFileSafely(temporary, primaryFailure = null) { throw fatalCleanup }
+                }
+            assertSame(fatalCleanup, thrownError)
+
+            val cancelledCleanup = CancellationException("cancelled cleanup")
+            val thrownCancel =
+                assertFailsWith<CancellationException> {
+                    deleteTemporaryFileSafely(temporary, primaryFailure = null) { throw cancelledCleanup }
+                }
+            assertSame(cancelledCleanup, thrownCancel)
         } finally {
             directory.toFile().deleteRecursively()
         }

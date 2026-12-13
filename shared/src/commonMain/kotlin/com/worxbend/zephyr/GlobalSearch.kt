@@ -5,7 +5,6 @@ import com.worxbend.zephyr.actions.ZephyrActionRequest
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
-import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 
 internal enum class GlobalSearchKind(
@@ -75,19 +74,15 @@ internal fun buildGlobalSearchIndex(
                 )
             }
 
+        val seenVersions = linkedSetOf<Pair<String, String>>()
         candidates.forEach { candidate ->
             candidate.installedVersions.forEach { version ->
+                if (!seenVersions.add(candidate.name to version.version)) return@forEach
                 val states =
                     buildList {
-                        if (version.isDefault) add("Default")
+                        if (version.isDefault || candidate.defaultVersion == version.version) add("Default")
                         if (version.isInstalled) add("Installed")
-                        add(
-                            when (version.remoteAvailability) {
-                                RemoteAvailability.Available -> "Available"
-                                RemoteAvailability.LocalOnly -> "Local-only"
-                                RemoteAvailability.Unknown -> "Availability unknown"
-                            },
-                        )
+                        add(version.remoteAvailability.label)
                     }
                 add(
                     GlobalSearchItem(

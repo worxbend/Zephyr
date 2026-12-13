@@ -3,6 +3,7 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
+import com.worxbend.zephyr.domain.installedVersionNames
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 
@@ -101,35 +102,43 @@ fun planSnapshotRestore(
     snapshot: EnvironmentSnapshot,
     currentCandidates: List<Candidate>,
 ): List<PlannedSdkmanCommand> {
-    val currentByName = currentCandidates.associateBy(Candidate::name)
+    val currentByName = currentCandidates.groupBy(Candidate::name)
+    val installedByName =
+        currentByName.mapValues { (_, entries) ->
+            entries
+                .asSequence()
+                .flatMap { it.installedVersionNames().asSequence() }
+                .toSet()
+        }
+    val defaultByName =
+        currentByName.mapValues { (_, entries) ->
+            entries.mapNotNull(Candidate::defaultVersion).distinct().singleOrNull()
+        }
+    val targets =
+        snapshot.candidates
+            .distinctBy(SnapshotCandidate::candidate)
+            .sortedBy(SnapshotCandidate::candidate)
     val installs =
-        snapshot.candidates
-            .sortedBy(SnapshotCandidate::candidate)
-            .flatMap { target ->
-                val installed =
-                    currentByName[target.candidate]
-                        ?.installedVersions
-                        .orEmpty()
-                        .filter { it.isInstalled }
-                        .map { it.version }
-                        .toSet()
-                target.installedVersions
-                    .filterNot { it in installed }
-                    .sorted()
-                    .map { version ->
-                        PlannedSdkmanCommand(SdkmanCommandAction.Install, target.candidate, version)
-                    }
-            }
+        targets.flatMap { target ->
+            val installed = installedByName[target.candidate].orEmpty()
+            target.installedVersions
+                .distinct()
+                .filterNot { it in installed }
+                .sorted()
+                .map { version ->
+                    PlannedSdkmanCommand(SdkmanCommandAction.Install, target.candidate, version)
+                }
+        }
     val defaults =
-        snapshot.candidates
-            .sortedBy(SnapshotCandidate::candidate)
-            .mapNotNull { target ->
-                target.defaultVersion
-                    ?.takeIf { it != currentByName[target.candidate]?.defaultVersion }
-                    ?.let { version ->
-                        PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, target.candidate, version)
-                    }
-            }
+        targets.mapNotNull { target ->
+            val installed = installedByName[target.candidate].orEmpty()
+            val currentDefault = defaultByName[target.candidate]
+            target.defaultVersion
+                ?.takeIf { it !in installed || it != currentDefault }
+                ?.let { version ->
+                    PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, target.candidate, version)
+                }
+        }
     return installs + defaults
 }
 

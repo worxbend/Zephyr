@@ -302,31 +302,47 @@ internal fun hasUniqueDefaultCandidates(commands: List<PlannedSdkmanCommand>): B
     return defaultCommands.distinctBy(PlannedSdkmanCommand::candidate).size == defaultCommands.size
 }
 
-internal fun isValidInstallThenDefaultPlan(commands: List<PlannedSdkmanCommand>): Boolean =
-    commands.isNotEmpty() &&
-        commands.all {
+internal fun installThenDefaultPlanViolation(
+    commands: List<PlannedSdkmanCommand>,
+    label: String = "Plan",
+): String? =
+    when {
+        commands.isEmpty() -> {
+            "$label requires at least one step."
+        }
+
+        !commands.all {
             it.action == SdkmanCommandAction.Install || it.action == SdkmanCommandAction.SetDefault
-        } &&
-        commands.distinct().size == commands.size &&
-        hasInstallBeforeDefaultOrder(commands) &&
-        hasUniqueDefaultCandidates(commands)
+        } -> {
+            "$label supports only install and default steps."
+        }
+
+        commands.distinct().size != commands.size -> {
+            "$label steps must be unique."
+        }
+
+        !hasInstallBeforeDefaultOrder(commands) -> {
+            "$label must run every install before changing defaults."
+        }
+
+        !hasUniqueDefaultCandidates(commands) -> {
+            "$label default steps must target unique candidates."
+        }
+
+        else -> {
+            null
+        }
+    }
+
+internal fun isValidInstallThenDefaultPlan(commands: List<PlannedSdkmanCommand>): Boolean =
+    installThenDefaultPlanViolation(commands) == null
 
 internal fun requireValidInstallThenDefaultPlan(
     commands: List<PlannedSdkmanCommand>,
     label: String,
 ) {
-    require(commands.isNotEmpty()) { "$label requires at least one step." }
-    require(
-        commands.all {
-            it.action == SdkmanCommandAction.Install || it.action == SdkmanCommandAction.SetDefault
-        },
-    ) { "$label supports only install and default steps." }
-    require(commands.distinct().size == commands.size) { "$label steps must be unique." }
-    require(hasInstallBeforeDefaultOrder(commands)) {
-        "$label must run every install before changing defaults."
-    }
-    require(hasUniqueDefaultCandidates(commands)) {
-        "$label default steps must target unique candidates."
+    installThenDefaultPlanViolation(commands, label)?.let { violation ->
+        throw IllegalArgumentException(violation)
     }
 }
 

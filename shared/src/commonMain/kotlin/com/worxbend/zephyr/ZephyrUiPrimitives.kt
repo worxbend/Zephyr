@@ -20,7 +20,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -32,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,6 +57,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
@@ -67,13 +68,19 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.data.isValidHttpsUrl
 import com.worxbend.zephyr.domain.ActivityAction
 import com.worxbend.zephyr.domain.ActivitySeverity
 import com.worxbend.zephyr.domain.BatchItemStatus
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.OperationStatus
+import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.painterResource
 import zephyr.shared.generated.resources.Res
 import zephyr.shared.generated.resources.ic_jdk
@@ -131,27 +138,6 @@ internal fun ZephyrKeycap(
 }
 
 @Composable
-internal fun ZephyrTableHeading(
-    columns: List<String>,
-    modifier: Modifier = Modifier,
-) {
-    Column(modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-            columns.forEach { label ->
-                Text(
-                    label,
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    }
-}
-
-@Composable
 internal fun SearchField(
     value: String,
     onValueChange: (String) -> Unit,
@@ -160,6 +146,7 @@ internal fun SearchField(
     onClearFocusChanged: (Boolean) -> Unit = {},
 ) {
     val metrics = LocalZephyrMetrics.current
+    val shape = RoundedCornerShape(metrics.cornerRadius)
     var focused by remember { mutableStateOf(false) }
     val latestOnClearFocusChanged by rememberUpdatedState(onClearFocusChanged)
     val borderColor = zephyrAnimatedColor(if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
@@ -172,10 +159,15 @@ internal fun SearchField(
         modifier =
             modifier
                 .heightIn(min = metrics.controlHeight)
-                .clip(RoundedCornerShape(metrics.cornerRadius))
+                .clip(shape)
                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                .border(if (focused) 2.dp else 1.dp, borderColor, RoundedCornerShape(metrics.cornerRadius))
-                .onFocusChanged { focused = it.isFocused },
+                .border(if (focused) 2.dp else 1.dp, borderColor, shape)
+                .onFocusChanged { focused = it.isFocused }
+                .semantics {
+                    if (value.isNotEmpty()) {
+                        contentDescription = placeholder
+                    }
+                },
         decorationBox = { innerTextField ->
             Row(
                 modifier =
@@ -265,7 +257,27 @@ internal fun LinkText(
     maxLines: Int = Int.MAX_VALUE,
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
-    val annotated = remember(text, linkColor) { text.withLinks(linkColor) }
+    val browserLauncher = LocalAppServices.current.browserLauncher
+    val coroutineScope = rememberCoroutineScope()
+    val onOpenUrl: (String) -> Unit =
+        remember(browserLauncher, coroutineScope) {
+            { url ->
+                if (isValidHttpsUrl(url)) {
+                    coroutineScope.launch {
+                        try {
+                            withContext(Dispatchers.Default) {
+                                browserLauncher.openHttpsAsync(url)
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            ZephyrLogger.warn("Unable to open validated link URL.", failure)
+                        }
+                    }
+                }
+            }
+        }
+    val annotated = remember(text, linkColor, onOpenUrl) { text.withLinks(linkColor, onOpenUrl) }
     Text(
         text = annotated,
         modifier = modifier,
@@ -342,17 +354,23 @@ internal fun ContextActionArea(
 
 private val URL_LINK_PATTERN = Regex("""https?://[^\s)]+""")
 
-private fun String.withLinks(linkColor: Color): AnnotatedString =
+private fun String.withLinks(
+    linkColor: Color,
+    onOpenUrl: (String) -> Unit,
+): AnnotatedString =
     buildAnnotatedString {
         append(this@withLinks)
         URL_LINK_PATTERN.findAll(this@withLinks).forEach { match ->
+            val trimmedUrl = match.value.trimEnd('.', ',')
+            if (!isValidHttpsUrl(trimmedUrl)) return@forEach
             addLink(
                 LinkAnnotation.Url(
-                    url = match.value.trimEnd('.', ','),
+                    url = trimmedUrl,
                     styles = TextLinkStyles(style = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)),
+                    linkInteractionListener = LinkInteractionListener { onOpenUrl(trimmedUrl) },
                 ),
-                match.range.first,
-                match.range.last + 1,
+                start = match.range.first,
+                end = match.range.first + trimmedUrl.length,
             )
         }
     }
@@ -558,6 +576,7 @@ internal fun MessageOverlay(
     state: ZephyrUiState.Ready,
     onDismiss: (Long) -> Unit,
     onAction: (ActivityAction) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val event = state.activityEvents.firstOrNull { !it.acknowledged }
     val legacyMessage = state.errorMessage ?: state.lastOutcome
@@ -578,7 +597,13 @@ internal fun MessageOverlay(
             ActivitySeverity.Info -> LocalZephyrColors.current.info
             ActivitySeverity.Success -> LocalZephyrColors.current.success
         }
-    Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.BottomEnd) {
+    val metrics = LocalZephyrMetrics.current
+    Box(
+        modifier
+            .fillMaxSize()
+            .padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = metrics.statusBarHeight + 8.dp),
+        contentAlignment = Alignment.BottomEnd,
+    ) {
         Column(
             Modifier
                 .widthIn(max = 520.dp)

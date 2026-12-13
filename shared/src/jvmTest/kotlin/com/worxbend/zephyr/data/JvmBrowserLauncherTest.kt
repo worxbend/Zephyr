@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.RecordingDispatcher
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import java.io.IOException
@@ -84,10 +85,11 @@ class JvmBrowserLauncherTest {
     @Test
     fun openHttpsDelegatesValidatedUriHandlesExceptionsAndDispatchesAsyncOnInjectedIoDispatcher() =
         runTest {
+            val ioDispatcher = RecordingDispatcher(StandardTestDispatcher(testScheduler))
             val browsed = mutableListOf<URI>()
             val launcher =
                 JvmBrowserLauncher(
-                    ioDispatcher = StandardTestDispatcher(testScheduler),
+                    ioDispatcher = ioDispatcher,
                     isDesktopSupported = { true },
                     browseUri = { uri ->
                         browsed += uri
@@ -95,7 +97,9 @@ class JvmBrowserLauncherTest {
                     },
                 )
 
+            assertEquals(0, ioDispatcher.dispatchCount)
             assertTrue(launcher.openHttpsAsync("https://docs.gradle.org/8.14/release-notes.html"))
+            assertEquals(1, ioDispatcher.dispatchCount)
             assertEquals(listOf(URI("https://docs.gradle.org/8.14/release-notes.html")), browsed)
 
             val failingLauncher =

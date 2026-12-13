@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.RecordingDispatcher
 import com.worxbend.zephyr.awaitFile
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -82,12 +83,25 @@ class JvmDesktopNotificationServiceTest {
     @Test
     fun showAsyncDispatchesViaInjectedIoDispatcher() =
         runTest {
-            val service =
-                JvmDesktopNotificationService(
-                    executable = File("/bin/true"),
-                    ioDispatcher = StandardTestDispatcher(testScheduler),
-                )
+            val scratch = Path.of(System.getenv("TMPDIR") ?: System.getProperty("java.io.tmpdir"))
+            val directory = Files.createTempDirectory(scratch, "zephyr-notify-async-test-")
+            try {
+                val notifier = directory.resolve("notify-send-fixture")
+                Files.writeString(notifier, "#!/bin/sh\nexit 0\n")
+                check(notifier.toFile().setExecutable(true))
 
-            assertTrue(service.showAsync("Update", "Ready"))
+                val ioDispatcher = RecordingDispatcher(StandardTestDispatcher(testScheduler))
+                val service =
+                    JvmDesktopNotificationService(
+                        executable = notifier.toFile(),
+                        ioDispatcher = ioDispatcher,
+                    )
+
+                assertEquals(0, ioDispatcher.dispatchCount)
+                assertTrue(service.showAsync("Update", "Ready"))
+                assertEquals(1, ioDispatcher.dispatchCount)
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
         }
 }

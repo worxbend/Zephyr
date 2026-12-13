@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from build_site import build, main, release_values, render
+from build_site import _validate_input_path, build, main, release_values, render
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -86,6 +86,37 @@ class SiteBuildTest(unittest.TestCase):
             render("{{VERSION}}", {"VERSION": '<"{{OTHER}}">'}),
             "&lt;&quot;{{OTHER}}&quot;&gt;",
         )
+
+    def test_repository_site_template_and_assets_validate_and_render_without_writing_build(self):
+        resolved_root = ROOT.resolve()
+        site_dir = _validate_input_path(resolved_root, Path("site"), expect_dir=True, label="site source directory")
+        self.assertEqual(site_dir, resolved_root / "site")
+        index_path = _validate_input_path(resolved_root, Path("site/index.html"), label="site template")
+        self.assertEqual(index_path, resolved_root / "site/index.html")
+
+        required_assets = (
+            Path("site/assets/styles.css"),
+            Path("site/assets/app.js"),
+            Path("packaging/linux/com.worxbend.zephyr.png"),
+            Path("Screenshot-1.png"),
+            Path("Screenshot-2.png"),
+            Path("Screenshot-3.png"),
+        )
+        for rel_path in required_assets:
+            with self.subTest(asset=str(rel_path)):
+                validated = _validate_input_path(resolved_root, rel_path, label="site asset")
+                self.assertEqual(validated, resolved_root / rel_path)
+
+        values = release_values(self.release)
+        rendered = render(index_path.read_text(encoding="utf-8"), values)
+        self.assertNotIn("{{", rendered)
+        self.assertNotIn("}}", rendered)
+        self.assertIn(values["VERSION"], rendered)
+        self.assertIn(values["RELEASE_URL"], rendered)
+        self.assertIn(values["CHECKSUMS_URL"], rendered)
+        for arch in ("AMD64", "ARM64"):
+            for fmt in ("APPIMAGE", "FLATPAK", "SNAP"):
+                self.assertIn(values[f"{fmt}_{arch}"], rendered)
 
     def make_source(self, root):
         (root / "site/assets").mkdir(parents=True)

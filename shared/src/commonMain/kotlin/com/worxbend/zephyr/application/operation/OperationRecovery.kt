@@ -105,7 +105,10 @@ internal class OperationRecovery(
                 )
             }
 
-            else -> {
+            OperationStepStatus.Succeeded,
+            OperationStepStatus.Failed,
+            OperationStepStatus.Skipped,
+            -> {
                 step
             }
         }
@@ -127,7 +130,12 @@ internal class OperationRecovery(
                 )
             }
 
-            else -> {
+            OperationStepStatus.Pending,
+            OperationStepStatus.Succeeded,
+            OperationStepStatus.Failed,
+            OperationStepStatus.Interrupted,
+            OperationStepStatus.Skipped,
+            -> {
                 step
             }
         }

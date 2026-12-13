@@ -3,6 +3,9 @@ package com.worxbend.zephyr.sdkman
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
 import okio.Path.Companion.toPath
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
+import java.nio.charset.StandardCharsets
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -12,6 +15,7 @@ import kotlin.io.path.deleteIfExists
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class JvmCandidateMetadataCacheStoreTest {
     @Test
@@ -291,6 +295,106 @@ class JvmCandidateMetadataCacheStoreTest {
             val error = assertFailsWith<AssertionError> { store.save(emptyList()) }
             assertEquals("fatal cache move error", error.message)
             assertEquals(listOf("cleanup failure"), error.suppressed.map { it.message })
+        } finally {
+            okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
+        }
+    }
+
+    @Test
+    fun parseCandidateCacheRejectsDisplayNameControlCharactersAndInvalidWebsiteUrls() {
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        val validName = encoder.encodeToString("gradle".toByteArray())
+        val validDisplay = encoder.encodeToString("Gradle".toByteArray())
+
+        for (badDisplay in listOf("Gradle\nNext", "Gradle\u0000", "Gradle\u007F", "Gradle\u0085")) {
+            val encodedDisplay = encoder.encodeToString(badDisplay.toByteArray())
+            assertFailsWith<IllegalArgumentException>("Expected rejection for displayName '$badDisplay'") {
+                parseCandidateCache(
+                    "zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n" +
+                        "$validName\t$encodedDisplay\t-\t-\t-\tSdk\n",
+                )
+            }
+        }
+
+        val invalidUrls =
+            listOf(
+                "javascript:alert(1)",
+                "file:///etc/passwd",
+                "ftp://gradle.org",
+                "https://",
+                "http://",
+                "https:///path",
+                "https://:8080/path",
+                "https://user@/path",
+                "https://gradle.org/with space",
+                " https://gradle.org",
+                "https://gradle.org/\nnewline",
+                "https://gradle.org/\u0000null",
+                "https://gradle.org/\u007Fdel",
+            )
+        for (badUrl in invalidUrls) {
+            val encodedUrl = encoder.encodeToString(badUrl.toByteArray())
+            assertFailsWith<IllegalArgumentException>("Expected rejection for websiteUrl '$badUrl'") {
+                parseCandidateCache(
+                    "zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n" +
+                        "$validName\t$validDisplay\t-\t-\t$encodedUrl\tSdk\n",
+                )
+            }
+        }
+
+        for (validUrl in listOf("https://gradle.org/releases", "http://sdkman.io")) {
+            val encodedUrl = encoder.encodeToString(validUrl.toByteArray())
+            val parsed =
+                parseCandidateCache(
+                    "zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n" +
+                        "$validName\t$validDisplay\t-\t-\t$encodedUrl\tSdk\n",
+                )
+            assertEquals(validUrl, parsed.items.single().websiteUrl)
+        }
+    }
+
+    @Test
+    fun saveLogsTemporaryCleanupFailureWhenSaveExceptionIsSwallowed() {
+        val root = sdkmanTestDirectory("zephyr-cache-cleanup-log-")
+        val originalErr = System.err
+        val captured = ByteArrayOutputStream()
+        try {
+            val path = root.resolve("catalog.cache")
+            JvmCandidateMetadataCacheStore(path) { 42L }.save(emptyList())
+            val store =
+                JvmCandidateMetadataCacheStore(
+                    path = path,
+                    replace = { _, _ -> throw java.io.IOException("synthetic move failure") },
+                    deleteTemporary = { throw java.io.IOException("synthetic temp cleanup failure") },
+                ) { 99L }
+
+            System.setErr(PrintStream(captured, true, StandardCharsets.UTF_8))
+            store.save(emptyList())
+
+            val output = captured.toString(StandardCharsets.UTF_8)
+            assertTrue("synthetic move failure" in output, "Expected primary move failure in warning log: $output")
+            assertTrue("synthetic temp cleanup failure" in output, "Expected cleanup failure in warning log: $output")
+            assertEquals(42L, JvmCandidateMetadataCacheStore(path).load()?.cachedAtEpochMillis)
+        } finally {
+            System.setErr(originalErr)
+            okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
+        }
+    }
+
+    @Test
+    fun saveRethrowsFatalCleanupThrowableAfterSwallowedSaveException() {
+        val root = sdkmanTestDirectory("zephyr-cache-cleanup-error-")
+        try {
+            val path = root.resolve("catalog.cache")
+            val store =
+                JvmCandidateMetadataCacheStore(
+                    path = path,
+                    replace = { _, _ -> throw java.io.IOException("synthetic move failure") },
+                    deleteTemporary = { throw AssertionError("fatal temp cleanup error") },
+                ) { 99L }
+
+            val error = assertFailsWith<AssertionError> { store.save(emptyList()) }
+            assertEquals("fatal temp cleanup error", error.message)
         } finally {
             okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
         }

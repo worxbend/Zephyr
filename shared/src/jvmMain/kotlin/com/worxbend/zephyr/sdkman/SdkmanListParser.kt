@@ -108,26 +108,44 @@ object SdkmanListParser {
     ): VersionParseReport {
         val versions = mutableMapOf<String, CandidateVersion>()
         val rejectedRows = mutableListOf<String>()
+        val unrecognizedLines = mutableListOf<String>()
         var hasVersionSection = false
         var hasPipeHeader = false
+        var hasMissingPipeStatusColumn = false
         var pipeHeaderLayout: PipeHeaderLayout? = null
         var hasLooseLegend = false
+        var hasOfflineBanner = false
         var structuralBoundaries = 0
         var hasTrailingStructuralBoundary = false
         output.lines().forEach { raw ->
             val line = raw.trim()
-            if (line.startsWith("Available ", ignoreCase = true) && line.contains(" Versions", ignoreCase = true)) {
+            if (line.isBlank()) {
+                return@forEach
+            }
+            if (isOfflineBannerLine(line)) {
+                hasOfflineBanner = true
+                return@forEach
+            }
+            if (isVersionSectionHeader(line)) {
                 hasVersionSection = true
+                return@forEach
             }
             if (isStructuralBoundary(line)) {
                 structuralBoundaries += 1
                 if (versions.isNotEmpty()) {
                     hasTrailingStructuralBoundary = true
                 }
+                return@forEach
+            }
+            if (isSeparatorLine(line)) {
+                return@forEach
             }
             val parsedHeader = parsePipeHeader(line)
             if (parsedHeader != null) {
                 hasPipeHeader = true
+                if (parsedHeader.statusIndex == null) {
+                    hasMissingPipeStatusColumn = true
+                }
                 pipeHeaderLayout = parsedHeader
                 return@forEach
             }
@@ -135,7 +153,7 @@ object SdkmanListParser {
                 hasLooseLegend = true
                 return@forEach
             }
-            if (line.isBlank() || line.startsWith("=") || line.startsWith("-") || isVersionInstructionLine(line)) {
+            if (isVersionInstructionLine(line)) {
                 return@forEach
             }
             if (line.contains('|')) {
@@ -145,11 +163,17 @@ object SdkmanListParser {
                     hasTrailingStructuralBoundary = false
                 } else if (hasPipeHeader || looksLikeRejectedVersionRow(line, emptyList())) {
                     rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
+                } else {
+                    unrecognizedLines += line.take(MAX_REJECTED_ROW_LENGTH)
                 }
             } else {
                 val loose = parseLooseRow(line)
                 if (loose.hasUnrecognizedTokens || looksLikeRejectedVersionRow(line, loose.versions)) {
-                    rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
+                    if (loose.versions.isNotEmpty() || looksLikeRejectedVersionRow(line, loose.versions)) {
+                        rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
+                    } else {
+                        unrecognizedLines += line.take(MAX_REJECTED_ROW_LENGTH)
+                    }
                 }
                 if (loose.versions.isNotEmpty()) {
                     loose.versions.forEach { version ->
@@ -162,13 +186,16 @@ object SdkmanListParser {
         val issues =
             buildList {
                 if (outputTruncated) add("SDKMAN output was truncated.")
+                if (hasOfflineBanner) add("SDKMAN reported offline or degraded connectivity.")
                 if (!hasVersionSection) add("Version section header was not recognized.")
                 if (!hasPipeHeader && !hasLooseLegend) add("Version table structure was not recognized.")
+                if (hasMissingPipeStatusColumn) add("Version table header is missing a recognized Status column.")
                 if (structuralBoundaries < MIN_STRUCTURAL_BOUNDARIES || (versions.isNotEmpty() && !hasTrailingStructuralBoundary)) {
                     add("Version table boundary was incomplete.")
                 }
                 if (versions.isEmpty()) add("No version rows were recognized.")
                 if (rejectedRows.isNotEmpty()) add("${rejectedRows.size} version-like row(s) were not recognized.")
+                if (unrecognizedLines.isNotEmpty()) add("${unrecognizedLines.size} unrecognized prose line(s) appeared in version output.")
             }
         return VersionParseReport(
             versions = versions.values.sortedWith(versionComparator()),
@@ -242,7 +269,6 @@ object SdkmanListParser {
                 }
 
                 else -> {
-                    val hadPendingMarker = nextIsInstalled || nextIsDefault || nextIsLocalOnly
                     if (isLooseVersionToken(token)) {
                         versions +=
                             CandidateVersion(
@@ -256,7 +282,7 @@ object SdkmanListParser {
                                         RemoteAvailability.Available
                                     },
                             )
-                    } else if (hadPendingMarker || token.any(Char::isDigit)) {
+                    } else {
                         hasUnrecognizedTokens = true
                     }
                     nextIsInstalled = false
@@ -278,17 +304,24 @@ object SdkmanListParser {
 
     private fun isVersionInstructionLine(line: String): Boolean {
         val lowered = line.lowercase()
-        return lowered.startsWith("available ") ||
-            lowered.startsWith("vendor ") ||
-            lowered.startsWith("omit identifier") ||
+        return lowered.startsWith("omit identifier") ||
             lowered.startsWith("use tab") ||
             lowered.startsWith("or install") ||
             lowered.startsWith("hit q") ||
-            lowered.startsWith("$") ||
-            lowered.startsWith("+ -") ||
-            lowered.startsWith("* -") ||
-            lowered.startsWith("> -")
+            lowered.startsWith("$")
     }
+
+    private fun isOfflineBannerLine(line: String): Boolean {
+        val lowered = line.lowercase()
+        return "offline:" in lowered ||
+            "internet not reachable" in lowered ||
+            "offline mode" in lowered ||
+            "only showing installed" in lowered
+    }
+
+    private fun isVersionSectionHeader(line: String): Boolean = versionSectionHeader.matches(line)
+
+    private fun isSeparatorLine(line: String): Boolean = line.all { it == '=' } || line.all { it == '-' }
 
     private fun parsePipeHeader(line: String): PipeHeaderLayout? {
         if (!line.contains('|')) return null
@@ -357,6 +390,8 @@ object SdkmanListParser {
     )
 
     private val whitespace = Regex("""\s+""")
+    private val versionSectionHeader =
+        Regex("""^available\s+[a-z0-9._-]+(?:\s+[a-z0-9._-]+)*\s+versions(?:\s+for\s+[a-z0-9._/ -]+)?$""", RegexOption.IGNORE_CASE)
 
     private fun isLooseLegendLine(line: String): Boolean {
         val lowered = line.lowercase()

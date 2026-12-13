@@ -5,9 +5,10 @@ import com.worxbend.zephyr.domain.CommandOutcome
 import com.worxbend.zephyr.domain.CommandOutcomeStatus
 import com.worxbend.zephyr.domain.OperationStepStatus
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
-import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.TypedSdkmanCommand
+import com.worxbend.zephyr.domain.toTypedCommand
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 
@@ -22,29 +23,29 @@ internal class OperationExecution(
         command: PlannedSdkmanCommand,
     ): CommandOutcome =
         try {
-            when (command.action) {
-                SdkmanCommandAction.Install -> {
-                    executor.install(requireNotNull(command.candidate), requireNotNull(command.version))
+            when (val typed = command.toTypedCommand()) {
+                is TypedSdkmanCommand.Install -> {
+                    executor.install(typed.candidate, typed.version)
                 }
 
-                SdkmanCommandAction.Uninstall -> {
+                is TypedSdkmanCommand.Uninstall -> {
                     if (transaction is SdkmanTransaction.CleanLocalOnly) {
                         // Singleton calls retain each receipt while keeping repository evidence/default/protection checks.
-                        executor.cleanLocalOnly(requireNotNull(command.candidate), listOf(requireNotNull(command.version)))
+                        executor.cleanLocalOnly(typed.candidate, listOf(typed.version))
                     } else {
-                        executor.uninstall(requireNotNull(command.candidate), requireNotNull(command.version))
+                        executor.uninstall(typed.candidate, typed.version)
                     }
                 }
 
-                SdkmanCommandAction.SetDefault -> {
-                    executor.setDefault(requireNotNull(command.candidate), requireNotNull(command.version))
+                is TypedSdkmanCommand.SetDefault -> {
+                    executor.setDefault(typed.candidate, typed.version)
                 }
 
-                SdkmanCommandAction.UpdateMetadata -> {
+                TypedSdkmanCommand.UpdateMetadata -> {
                     executor.refreshCandidateMetadata()
                 }
 
-                SdkmanCommandAction.SelfUpdate -> {
+                TypedSdkmanCommand.SelfUpdate -> {
                     executeSelfUpdate()
                 }
             }
@@ -76,7 +77,7 @@ internal class OperationExecution(
 
             is SdkmanSelfUpdateStatus.Failed -> {
                 val status =
-                    if (isTimeoutFailureMessage(result.message)) {
+                    if (isIndeterminateSelfUpdateFailureMessage(result.message)) {
                         CommandOutcomeStatus.Indeterminate
                     } else {
                         CommandOutcomeStatus.Failed
@@ -86,9 +87,12 @@ internal class OperationExecution(
         }
 }
 
-private fun isTimeoutFailureMessage(message: String): Boolean {
+private fun isIndeterminateSelfUpdateFailureMessage(message: String): Boolean {
     val normalized = message.lowercase()
-    return "timed out" in normalized || "timeout" in normalized
+    return "timed out" in normalized ||
+        "timeout" in normalized ||
+        "incomplete output" in normalized ||
+        "truncated" in normalized
 }
 
 internal fun CommandOutcome.operationStepStatus(): OperationStepStatus =

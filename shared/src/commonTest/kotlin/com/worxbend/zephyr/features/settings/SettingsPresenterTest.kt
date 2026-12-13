@@ -264,4 +264,122 @@ class SettingsPresenterTest {
             presenter.chooseHome()
             assertFalse(presenter.state.value.busy)
         }
+
+    @Test
+    fun postCancellationEnsureActivePreventsStateMutationAndProxyReload() =
+        runTest {
+            val ports = MemoryRouteServices()
+            var proxyLoads = 0
+            var savePresenter: SettingsPresenter? = null
+            val saveProxyService =
+                object : ProxyConfigurationService by ports.proxy {
+                    override suspend fun load(): ProxyConfiguration {
+                        proxyLoads++
+                        return ports.configuration
+                    }
+
+                    override suspend fun save(
+                        configuration: ProxyConfiguration,
+                        newPassword: String?,
+                    ): ProxySaveResult {
+                        savePresenter?.close()
+                        return ProxySaveResult(success = true, message = "Saved")
+                    }
+
+                    override suspend fun clearPassword(): ProxySaveResult {
+                        savePresenter?.close()
+                        return ProxySaveResult(success = true, message = "Cleared")
+                    }
+                }
+            savePresenter = SettingsPresenter(saveProxyService, ports.sdkmanHome, ports.preferences, backgroundScope)
+            runCurrent()
+            assertEquals(1, proxyLoads)
+            savePresenter.saveProxy("secret")
+            runCurrent()
+            assertEquals(1, proxyLoads)
+            assertEquals(null, savePresenter.state.value.proxyMessage)
+            assertFalse(savePresenter.state.value.busy)
+
+            var clearPresenter: SettingsPresenter? = null
+            var clearLoads = 0
+            val clearProxyService =
+                object : ProxyConfigurationService by ports.proxy {
+                    override suspend fun load(): ProxyConfiguration {
+                        clearLoads++
+                        return ports.configuration
+                    }
+
+                    override suspend fun clearPassword(): ProxySaveResult {
+                        clearPresenter?.close()
+                        return ProxySaveResult(success = true, message = "Cleared")
+                    }
+                }
+            clearPresenter = SettingsPresenter(clearProxyService, ports.sdkmanHome, ports.preferences, backgroundScope)
+            runCurrent()
+            assertEquals(1, clearLoads)
+            clearPresenter.clearPassword()
+            runCurrent()
+            assertEquals(1, clearLoads)
+            assertEquals(null, clearPresenter.state.value.proxyMessage)
+            assertFalse(clearPresenter.state.value.busy)
+
+            var chooseHomePresenter: SettingsPresenter? = null
+            val chooseHomeService =
+                object : SdkmanHomeConfigurationService by ports.sdkmanHome {
+                    override suspend fun chooseAndSave(): SdkmanHomeSelectionResult {
+                        chooseHomePresenter?.close()
+                        return SdkmanHomeSelectionResult(success = true, path = "/tmp/new-home", message = "Updated")
+                    }
+                }
+            chooseHomePresenter = SettingsPresenter(ports.proxy, chooseHomeService, ports.preferences, backgroundScope)
+            runCurrent()
+            chooseHomePresenter.chooseHome()
+            runCurrent()
+            assertEquals("memory-home", chooseHomePresenter.state.value.customSdkmanHome)
+            assertEquals(null, chooseHomePresenter.state.value.sdkmanHomeMessage)
+            assertFalse(chooseHomePresenter.state.value.busy)
+
+            var clearHomePresenter: SettingsPresenter? = null
+            val clearHomeService =
+                object : SdkmanHomeConfigurationService by ports.sdkmanHome {
+                    override suspend fun clear(): SdkmanHomeSelectionResult {
+                        clearHomePresenter?.close()
+                        return SdkmanHomeSelectionResult(success = true, path = null, message = "Cleared")
+                    }
+                }
+            clearHomePresenter = SettingsPresenter(ports.proxy, clearHomeService, ports.preferences, backgroundScope)
+            runCurrent()
+            clearHomePresenter.clearHome()
+            runCurrent()
+            assertEquals("memory-home", clearHomePresenter.state.value.customSdkmanHome)
+            assertEquals(null, clearHomePresenter.state.value.sdkmanHomeMessage)
+            assertFalse(clearHomePresenter.state.value.busy)
+
+            var exportPresenter: SettingsPresenter? = null
+            val exportPreferencesService =
+                object : PortablePreferencesService by ports.preferences {
+                    override suspend fun chooseAndWrite(preferences: PortablePreferences): String {
+                        exportPresenter?.close()
+                        return "prefs.json"
+                    }
+                }
+            exportPresenter = SettingsPresenter(ports.proxy, ports.sdkmanHome, exportPreferencesService, backgroundScope)
+            runCurrent()
+            exportPresenter.exportPreferences(AppSettings())
+            runCurrent()
+            assertEquals(null, exportPresenter.state.value.portablePreferencesMessage)
+            assertFalse(exportPresenter.state.value.busy)
+        }
+
+    @Test
+    fun blankExceptionMessageFallsBackToDefaultSettingsError() =
+        runTest {
+            val ports = MemoryRouteServices()
+            ports.proxyLoad = { throw IllegalStateException("   ") }
+            val presenter = SettingsPresenter(ports.proxy, ports.sdkmanHome, ports.preferences, backgroundScope)
+            runCurrent()
+
+            assertEquals("Settings operation failed.", presenter.state.value.loadError)
+            presenter.close()
+        }
 }

@@ -4,6 +4,8 @@ import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.UpdateActivationTarget
 import com.worxbend.zephyr.settings.UpdateNotificationPolicy
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -131,6 +133,26 @@ class UpdateCenterTest {
                 listOf(catalog("gradle", "8.14;rm -rf /")),
             ).isEmpty(),
         )
+    }
+
+    @Test
+    fun duplicateCandidatesAreDeduplicatedSoUpdateActivationRemainsValid() {
+        val first = candidate("gradle", "8.10")
+        val duplicate = candidate("gradle", "8.12")
+        val updates = availableCandidateUpdates(listOf(first, duplicate), listOf(catalog("gradle", "8.14")))
+
+        assertEquals(1, updates.size)
+        val transaction =
+            SdkmanTransaction.UpdateActivation(
+                updates.map {
+                    UpdateActivationTarget(
+                        candidate = it.candidate,
+                        version = it.targetVersion,
+                        requiresInstall = it.state == StableTargetState.Missing,
+                    )
+                },
+            )
+        assertEquals("gradle", transaction.targets.single().candidate)
     }
 
     private fun candidate(

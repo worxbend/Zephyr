@@ -47,6 +47,7 @@ internal fun desiredStateFromSnapshotOrNull(snapshot: EnvironmentSnapshot): Desi
     val allEntriesValid =
         snapshot.candidates.all { entry ->
             isValidSdkmanCandidateName(entry.candidate) &&
+                (entry.defaultVersion == null || isValidSdkmanVersion(entry.defaultVersion)) &&
                 entry.installedVersions.all(::isValidSdkmanVersion)
         }
     if (!allEntriesValid) return null

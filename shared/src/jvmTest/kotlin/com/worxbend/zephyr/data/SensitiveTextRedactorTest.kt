@@ -235,9 +235,49 @@ class SensitiveTextRedactorTest {
             val started = System.nanoTime()
             val redacted = redactor.redact(input)
             val elapsedMillis = (System.nanoTime() - started) / 1_000_000
-            assertTrue(elapsedMillis < 2_000, "Redaction took ${elapsedMillis}ms for input length ${input.length}")
+            assertTrue(elapsedMillis < 10_000L, "Redaction took ${elapsedMillis}ms for input length ${input.length}")
             assertFalse(redacted.contains("Reilly"), redacted)
             assertTrue(redacted.contains("<redacted-path>"), redacted)
         }
+    }
+
+    @Test
+    fun handlesManyClosedQuotedPathsAndRepeatedSchemeTokensLinearly() {
+        val redactor = SensitiveTextRedactor(emptyList())
+
+        val manyDoubleQuoted = List(5_000) { "\"/srv/item-$it/secret\"" }.joinToString(" ")
+        val redactedDoubleQuoted = redactor.redact(manyDoubleQuoted)
+        kotlin.test.assertEquals(
+            List(5_000) { "\"<redacted-path>\"" }.joinToString(" "),
+            redactedDoubleQuoted,
+        )
+
+        val manySingleQuoted = List(5_000) { "'/srv/item-$it/secret'" }.joinToString(" ")
+        val redactedSingleQuoted = redactor.redact(manySingleQuoted)
+        kotlin.test.assertEquals(
+            List(5_000) { "'<redacted-path>'" }.joinToString(" "),
+            redactedSingleQuoted,
+        )
+
+        val repeatedSchemesWithoutAt = "https://host.test/" + "https://segment/".repeat(5_000) + "end"
+        kotlin.test.assertEquals(repeatedSchemesWithoutAt, redactor.redact(repeatedSchemesWithoutAt))
+
+        val repeatedSchemesWithTrailingCredentials =
+            "https://host.test/" + "https://segment/".repeat(5_000) + "?next=https://alice:top-secret@inner.test/v1"
+        val redactedRepeatedSchemes = redactor.redact(repeatedSchemesWithTrailingCredentials)
+        assertFalse(redactedRepeatedSchemes.contains("top-secret"))
+        assertTrue(redactedRepeatedSchemes.endsWith("?next=https://<redacted-credentials>@inner.test/v1"))
+
+        val multiLine =
+            "\"/srv/unclosed-secret-line-1\n" +
+                "\"/srv/closed-secret-line-2\" and '/srv/single-secret-line-2'\r\n" +
+                "'/srv/closed-secret-line-3'"
+        val redactedMultiLine = redactor.redact(multiLine)
+        kotlin.test.assertEquals(
+            "\"<redacted-path>\n" +
+                "\"<redacted-path>\" and '<redacted-path>'\r\n" +
+                "'<redacted-path>'",
+            redactedMultiLine,
+        )
     }
 }

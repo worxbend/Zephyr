@@ -1082,6 +1082,9 @@ class JvmSdkmanRepositoryTest {
                 assertFailsWith<IllegalStateException> { rootRepo.installedCandidates() }
                 val rootChecks = rootRepo.integrityChecks().associateBy { it.id }
                 assertEquals(IntegrityStatus.Failed, rootChecks[IntegrityCheckId.CandidatesDirectory]?.status)
+                assertEquals(IntegrityStatus.Failed, rootChecks[IntegrityCheckId.CandidateEntries]?.status)
+                assertEquals(IntegrityStatus.Failed, rootChecks[IntegrityCheckId.VersionEntries]?.status)
+                assertEquals(IntegrityStatus.Failed, rootChecks[IntegrityCheckId.DefaultLinks]?.status)
 
                 val unreadableCandidateFs =
                     object : ForwardingFileSystem(FileSystem.SYSTEM) {
@@ -1147,15 +1150,238 @@ class JvmSdkmanRepositoryTest {
     fun resolveDefaultSdkmanHomeRejectsBlankOrNullUserHome() {
         assertFailsWith<IllegalArgumentException> { resolveDefaultSdkmanHome(sdkmanDir = null, userHome = null) }
         assertFailsWith<IllegalArgumentException> { resolveDefaultSdkmanHome(sdkmanDir = "  ", userHome = "   ") }
+        assertFailsWith<IllegalArgumentException> { resolveDefaultSdkmanHome(sdkmanDir = "relative/.sdkman", userHome = null) }
         assertEquals(
             "/home/tester/.sdkman".toPath(),
             resolveDefaultSdkmanHome(sdkmanDir = null, userHome = "/home/tester"),
+        )
+        assertEquals(
+            "/home/tester/.sdkman".toPath(),
+            resolveDefaultSdkmanHome(sdkmanDir = "relative/.sdkman", userHome = "/home/tester"),
+        )
+        assertEquals(
+            "/home/tester/.sdkman".toPath(),
+            resolveDefaultSdkmanHome(sdkmanDir = "./.sdkman", userHome = "/home/tester"),
         )
         assertEquals(
             "/custom/sdkman".toPath(),
             resolveDefaultSdkmanHome(sdkmanDir = "/custom/sdkman", userHome = null),
         )
     }
+
+    @Test
+    fun integrityChecksFailClosedOnMissingCandidatesRootMetadataIoErrorsAndCombinedVersionDefects() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-integrity-failclosed-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val canonicalHome = FileSystem.SYSTEM.canonicalize(home)
+                FileSystem.SYSTEM.createDirectories(home / "candidates" / "gradle" / "8.14")
+                FileSystem.SYSTEM.createDirectories(home / "candidates" / "java" / "invalid;version")
+
+                // 1. Metadata IOException on candidate entry fails CandidateEntries instead of warning.
+                val failingCandidateMetaFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (path == canonicalHome / "candidates" / "gradle") throw IOException("candidate stat denied")
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val candidateMetaChecks =
+                    JvmSdkmanRepository(failingCandidateMetaFs, { home }) { RecordingRunner() }
+                        .integrityChecks()
+                        .associateBy { it.id }
+                assertEquals(IntegrityStatus.Failed, candidateMetaChecks[IntegrityCheckId.CandidateEntries]?.status)
+                assertTrue(candidateMetaChecks[IntegrityCheckId.CandidateEntries]?.detail.orEmpty().contains("gradle"))
+
+                // 2. Metadata IOException on version entry fails VersionEntries and keeps malformed version detail.
+                val failingVersionMetaFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (path == canonicalHome / "candidates" / "gradle" / "8.14") throw IOException("version stat denied")
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val versionMetaChecks =
+                    JvmSdkmanRepository(failingVersionMetaFs, { home }) { RecordingRunner() }
+                        .integrityChecks()
+                        .associateBy { it.id }
+                val versionMetaDetail = versionMetaChecks[IntegrityCheckId.VersionEntries]?.detail.orEmpty()
+                assertEquals(IntegrityStatus.Failed, versionMetaChecks[IntegrityCheckId.VersionEntries]?.status)
+                assertTrue("gradle/8.14" in versionMetaDetail, versionMetaDetail)
+                assertTrue("java/invalid;version" in versionMetaDetail, versionMetaDetail)
+
+                // 3. Unreadable candidate directory AND invalid version in another candidate both appear in VersionEntries.
+                val failingCandidateListFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun list(dir: Path): List<Path> {
+                            if (dir == canonicalHome / "candidates" / "gradle") throw IOException("permission denied")
+                            return super.list(dir)
+                        }
+                    }
+                val combinedChecks =
+                    JvmSdkmanRepository(failingCandidateListFs, { home }) { RecordingRunner() }
+                        .integrityChecks()
+                        .associateBy { it.id }
+                val combinedDetail = combinedChecks[IntegrityCheckId.VersionEntries]?.detail.orEmpty()
+                assertEquals(IntegrityStatus.Failed, combinedChecks[IntegrityCheckId.VersionEntries]?.status)
+                assertTrue("gradle" in combinedDetail, combinedDetail)
+                assertTrue("java/invalid;version" in combinedDetail, combinedDetail)
+
+                // 4. Missing candidates directory fails CandidatesDirectory, CandidateEntries, VersionEntries, and DefaultLinks.
+                FileSystem.SYSTEM.deleteRecursively(home / "candidates")
+                val missingRootChecks =
+                    JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { RecordingRunner() }
+                        .integrityChecks()
+                        .associateBy { it.id }
+                assertEquals(IntegrityStatus.Failed, missingRootChecks[IntegrityCheckId.CandidatesDirectory]?.status)
+                assertEquals(IntegrityStatus.Failed, missingRootChecks[IntegrityCheckId.CandidateEntries]?.status)
+                assertEquals(IntegrityStatus.Failed, missingRootChecks[IntegrityCheckId.VersionEntries]?.status)
+                assertEquals(IntegrityStatus.Failed, missingRootChecks[IntegrityCheckId.DefaultLinks]?.status)
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun inspectCurrentLinkRejectsMultiHopAndExternalRedirectSymlinkChains() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-current-chains-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val fileSystem = FileSystem.SYSTEM
+                val javaDir = home / "candidates" / "java"
+                val currentPath = javaDir / "current"
+                val realVersion = javaDir / "21.0.5-tem"
+
+                // 1. Multi-hop local symlink chain: current -> 21.0.5-alias -> 21.0.5-tem.
+                val localAlias = javaDir / "21.0.5-alias"
+                fileSystem.createSymlink(localAlias, realVersion)
+                fileSystem.delete(currentPath)
+                fileSystem.createSymlink(currentPath, localAlias)
+
+                val multiHopRepo = JvmSdkmanRepository(fileSystem, { home }) { RecordingRunner(home) }
+                assertNull(multiHopRepo.installedCandidates().first { it.name == "java" }.defaultVersion)
+                assertEquals(
+                    IntegrityStatus.Failed,
+                    multiHopRepo.integrityChecks().associateBy { it.id }[IntegrityCheckId.DefaultLinks]?.status,
+                )
+                assertEquals(
+                    CommandSatisfaction.Unsatisfied,
+                    multiHopRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21.0.5-tem")),
+                )
+
+                // 2. External-redirect bounce-back chain: current -> outside/redirect -> candidates/java/21.0.5-tem.
+                fileSystem.delete(localAlias)
+                fileSystem.createDirectories(home / "outside")
+                val externalRedirect = home / "outside" / "21.0.5-tem"
+                fileSystem.createSymlink(externalRedirect, realVersion)
+                fileSystem.delete(currentPath)
+                fileSystem.createSymlink(currentPath, externalRedirect)
+
+                val redirectRepo = JvmSdkmanRepository(fileSystem, { home }) { RecordingRunner(home) }
+                assertNull(redirectRepo.installedCandidates().first { it.name == "java" }.defaultVersion)
+                assertEquals(
+                    IntegrityStatus.Failed,
+                    redirectRepo.integrityChecks().associateBy { it.id }[IntegrityCheckId.DefaultLinks]?.status,
+                )
+                assertEquals(
+                    CommandSatisfaction.Unsatisfied,
+                    redirectRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21.0.5-tem")),
+                )
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun cleanLocalOnlyPreservesSingleVersionOutcomeAndDistinguishesBatchFailureFromIndeterminate() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-clean-outcomes-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                FileSystem.SYSTEM.createDirectories(home / "candidates" / "java" / "11.0.2-tem")
+
+                val multiLocalOnlyOutput =
+                    """
+                    Available Java Versions for Linux 64bit
+                    ================================================================================
+                     Vendor        | Use | Version      | Dist    | Status     | Identifier
+                    --------------------------------------------------------------------------------
+                     Temurin       | >>> | 21.0.5       | tem     |            | 21.0.5-tem
+                     Temurin       |     | 17.0.1       | tem     | local only | 17.0.1-tem
+                     Temurin       |     | 11.0.2       | tem     | local only | 11.0.2-tem
+                    ================================================================================
+                    """.trimIndent()
+
+                // 1. Single-version failure preserves concrete postcondition failure message.
+                val stillPresentRunner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            when (command) {
+                                is SdkmanCommand.ListVersions -> SdkmanCommandResult(0, multiLocalOnlyOutput, "")
+                                is SdkmanCommand.Uninstall -> SdkmanCommandResult(0, "finished without deleting", "")
+                                else -> SdkmanCommandResult(0, "", "")
+                            }
+                    }
+                val singleStillPresent =
+                    JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { stillPresentRunner }
+                        .cleanLocalOnly("java", listOf("17.0.1-tem"))
+                assertFalse(singleStillPresent.success)
+                assertEquals(CommandOutcomeStatus.Failed, singleStillPresent.status)
+                assertEquals("17.0.1-tem is still installed after cleanup.", singleStillPresent.message)
+
+                // 2. Multi-version verified failure reports "Cleanup failed for ..." instead of "could not verify".
+                val batchFailed =
+                    JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { stillPresentRunner }
+                        .cleanLocalOnly("java", listOf("17.0.1-tem", "11.0.2-tem"))
+                assertFalse(batchFailed.success)
+                assertEquals(CommandOutcomeStatus.Failed, batchFailed.status)
+                assertEquals("Cleanup failed for 2 of 2 version(s).", batchFailed.message)
+
+                // 3. Single-version timeout preserves concrete indeterminate timeout message,
+                //    and multi-version batch with a timeout reports "Cleanup could not verify ...".
+                val timeoutRunner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            when (command) {
+                                is SdkmanCommand.ListVersions -> {
+                                    SdkmanCommandResult(0, multiLocalOnlyOutput, "")
+                                }
+
+                                is SdkmanCommand.Uninstall -> {
+                                    if (command.version == "17.0.1-tem") {
+                                        SdkmanCommandResult(124, "", "timed out", timedOut = true)
+                                    } else {
+                                        SdkmanCommandResult(1, "", "failed")
+                                    }
+                                }
+
+                                else -> {
+                                    SdkmanCommandResult(0, "", "")
+                                }
+                            }
+                    }
+                val timeoutRepo = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { timeoutRunner }
+                val singleTimeout = timeoutRepo.cleanLocalOnly("java", listOf("17.0.1-tem"))
+                assertFalse(singleTimeout.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, singleTimeout.status)
+                assertTrue("timed out" in singleTimeout.message, singleTimeout.message)
+
+                val batchIndeterminate = timeoutRepo.cleanLocalOnly("java", listOf("17.0.1-tem", "11.0.2-tem"))
+                assertFalse(batchIndeterminate.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, batchIndeterminate.status)
+                assertEquals("Cleanup could not verify 2 of 2 version(s).", batchIndeterminate.message)
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
 
     @Test
     fun ioExceptionsFailClosedAcrossDetectDiscoveryAndDefaultVerification() =

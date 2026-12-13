@@ -13,6 +13,7 @@ import com.worxbend.zephyr.data.currentEpochMillis
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.RecoveryAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.features.catalog.CatalogActions
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.reviewDueLocalOnly
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
@@ -31,6 +32,10 @@ internal fun Content(
     onRetrySettingsSave: () -> Unit = {},
 ) {
     val metrics = LocalZephyrMetrics.current
+    val catalogActions =
+        remember(viewModel) {
+            CatalogActions(viewModel::requestTransaction, viewModel::setVersionProtected)
+        }
     Box(Modifier.fillMaxSize().padding(metrics.pagePadding), contentAlignment = Alignment.TopCenter) {
         Box(Modifier.widthIn(max = 1280.dp).fillMaxSize(), contentAlignment = Alignment.TopCenter) {
             when (val route = state.route) {
@@ -211,8 +216,7 @@ internal fun Content(
                         state,
                         route.candidate,
                         true,
-                        com.worxbend.zephyr.features.catalog
-                            .CatalogActions(viewModel::requestTransaction, viewModel::setVersionProtected),
+                        catalogActions,
                         onClean,
                         onUninstall,
                     )
@@ -223,8 +227,7 @@ internal fun Content(
                         state,
                         route.candidate,
                         false,
-                        com.worxbend.zephyr.features.catalog
-                            .CatalogActions(viewModel::requestTransaction, viewModel::setVersionProtected),
+                        catalogActions,
                         onClean,
                         onUninstall,
                     )

@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -87,9 +86,9 @@ internal fun ProjectWorkspacesScreen(
             ) { presenter.pin(onSettingsChange) }
             return@Column
         }
-        LazyColumn(
+        ZephyrLazyScrollPane(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(metrics.spacing),
+            spacing = metrics.spacing,
         ) {
             items(settings.projectWorkspaces, key = { it.sdkmanRcPath }) { reference ->
                 val document = documents[reference.sdkmanRcPath]

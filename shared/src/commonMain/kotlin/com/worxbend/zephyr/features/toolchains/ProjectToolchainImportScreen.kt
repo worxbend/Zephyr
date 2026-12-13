@@ -1,12 +1,15 @@
 package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,94 +43,106 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
             document?.let { compareProjectToolchain(it.targets, candidatesByName) }.orEmpty()
         }
     val chooseDocument: () -> Unit = presenter::chooseDocument
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
-    ) {
-        ZephyrRecordLayout(
-            modifier = Modifier.fillMaxWidth(),
-            content = {
-                PageTitle(
-                    "Project Toolchain Import",
-                    "Read a project .sdkmanrc and review its required local changes without modifying SDKMAN.",
-                )
-            },
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val warningsMaxHeight = maxHeight * 0.28f
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
         ) {
-            ZephyrToolbarButton(
-                label = if (loading) "Choosing…" else "Choose .sdkmanrc",
-                onClick = chooseDocument,
-                enabled = !loading,
-            )
-        }
-        error?.let { InlineFeedbackText(message = it, isError = true) }
-        val current = document
-        if (current == null) {
-            EmptyState(
-                "Choose a project toolchain",
-                "Zephyr reads candidate=version entries locally and shows a reviewable diff.",
-                "Choose .sdkmanrc",
-                chooseDocument,
-            )
-            return@Column
-        }
-        ZephyrPanel(Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding)) {
-                Text(current.fileName, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "${current.targets.size} target(s) • ${current.warnings.size} warning(s)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            ZephyrRecordLayout(
+                modifier = Modifier.fillMaxWidth(),
+                content = {
+                    PageTitle(
+                        "Project Toolchain Import",
+                        "Read a project .sdkmanrc and review its required local changes without modifying SDKMAN.",
+                    )
+                },
+            ) {
+                ZephyrToolbarButton(
+                    label = if (loading) "Choosing…" else "Choose .sdkmanrc",
+                    onClick = chooseDocument,
+                    enabled = !loading,
                 )
             }
-        }
-        if (current.warnings.isNotEmpty()) {
+            error?.let { InlineFeedbackText(message = it, isError = true) }
+            val current = document
+            if (current == null) {
+                EmptyState(
+                    "Choose a project toolchain",
+                    "Zephyr reads candidate=version entries locally and shows a reviewable diff.",
+                    "Choose .sdkmanrc",
+                    chooseDocument,
+                )
+                return@Column
+            }
             ZephyrPanel(Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(metrics.panelPadding),
-                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    PanelHeading("Parser warnings", "Ignored lines do not enter the review")
-                    current.warnings.forEach { warning ->
-                        Text("• $warning", style = MaterialTheme.typography.bodySmall)
+                Column(modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding)) {
+                    Text(current.fileName, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "${current.targets.size} target(s) • ${current.warnings.size} warning(s)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (current.warnings.isNotEmpty()) {
+                ZephyrPanel(Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        PanelHeading("Parser warnings", "Ignored lines do not enter the review")
+                        Column(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = warningsMaxHeight)
+                                    .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            current.warnings.forEach { warning ->
+                                Text("• $warning", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
                 }
             }
-        }
-        if (diff.isEmpty()) {
-            EmptyState(
-                "No valid targets",
-                "The selected file contains no valid candidate=version entries.",
-                "Choose another file",
-                chooseDocument,
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(metrics.spacing),
-            ) {
-                items(diff, key = { "${it.target.candidate}:${it.target.version}" }) { item ->
-                    ZephyrPanel(Modifier.fillMaxWidth()) {
-                        ZephyrRecordLayout(
-                            modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                            content = {
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text(
-                                        "${item.target.candidate} ${item.target.version}",
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        candidatesByName[item.target.candidate]?.displayName
-                                            ?: displayNameFor(item.target.candidate),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            },
-                        ) {
-                            Badge(
-                                item.status.label,
-                                item.status.badgeTone(),
-                            )
+            if (diff.isEmpty()) {
+                EmptyState(
+                    "No valid targets",
+                    "The selected file contains no valid candidate=version entries.",
+                    "Choose another file",
+                    chooseDocument,
+                )
+            } else {
+                ZephyrLazyScrollPane(
+                    modifier = Modifier.fillMaxSize(),
+                    spacing = metrics.spacing,
+                ) {
+                    items(diff, key = { "${it.target.candidate}:${it.target.version}" }) { item ->
+                        ZephyrPanel(Modifier.fillMaxWidth()) {
+                            ZephyrRecordLayout(
+                                modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                                content = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            "${item.target.candidate} ${item.target.version}",
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            candidatesByName[item.target.candidate]?.displayName
+                                                ?: displayNameFor(item.target.candidate),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                },
+                            ) {
+                                Badge(
+                                    item.status.label,
+                                    item.status.badgeTone(),
+                                )
+                            }
                         }
                     }
                 }

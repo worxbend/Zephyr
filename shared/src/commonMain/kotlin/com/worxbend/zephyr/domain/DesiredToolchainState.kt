@@ -69,24 +69,45 @@ data class DesiredStateDrift(
                 }
 }
 
+private data class MergedCandidateState(
+    val candidate: String,
+    val defaultVersion: String?,
+    val installedVersions: Set<String>,
+    val installedLocalOnlyVersions: Set<String>,
+)
+
 fun calculateDesiredStateDrift(
     desired: DesiredToolchainState,
     currentCandidates: List<Candidate>,
 ): DesiredStateDrift {
-    val currentByName = currentCandidates.associateBy(Candidate::name)
-    val installedByName =
-        currentByName.mapValues { (_, candidate) ->
-            candidate.installedVersions
-                .asSequence()
-                .filter(CandidateVersion::isInstalled)
-                .map(CandidateVersion::version)
-                .toSet()
-        }
+    val currentByName =
+        currentCandidates
+            .groupBy(Candidate::name)
+            .mapValues { (name, entries) ->
+                val installedVersions =
+                    entries
+                        .asSequence()
+                        .flatMap { it.installedVersionNames().asSequence() }
+                        .toSet()
+                val installedLocalOnlyVersions =
+                    entries
+                        .asSequence()
+                        .flatMap { it.installedVersions.asSequence() }
+                        .filter { it.isInstalled && it.isConfirmedLocalOnly }
+                        .map(CandidateVersion::version)
+                        .toSet()
+                MergedCandidateState(
+                    candidate = name,
+                    defaultVersion = entries.mapNotNull(Candidate::defaultVersion).distinct().singleOrNull(),
+                    installedVersions = installedVersions,
+                    installedLocalOnlyVersions = installedLocalOnlyVersions,
+                )
+            }
     val desiredByName = desired.candidates.associateBy(DesiredCandidateState::candidate)
     val sortedDesired = desired.candidates.sortedBy(DesiredCandidateState::candidate)
     val missing =
         sortedDesired.flatMap { target ->
-            val installed = installedByName[target.candidate].orEmpty()
+            val installed = currentByName[target.candidate]?.installedVersions.orEmpty()
             target.installedVersions
                 .filterNot { it in installed }
                 .sorted()
@@ -94,35 +115,28 @@ fun calculateDesiredStateDrift(
         }
     val defaults =
         sortedDesired.mapNotNull { target ->
-            val currentDefault = currentByName[target.candidate]?.defaultVersion
-            val installed = installedByName[target.candidate].orEmpty()
+            val current = currentByName[target.candidate]
+            val currentDefault = current?.defaultVersion
+            val installed = current?.installedVersions.orEmpty()
             target.defaultVersion
                 ?.takeIf { it !in installed || it != currentDefault }
                 ?.let { InstallTarget(target.candidate, it) }
         }
     val extras =
-        currentCandidates
-            .sortedBy(Candidate::name)
+        currentByName.values
+            .asSequence()
+            .filter { isValidSdkmanCandidateName(it.candidate) }
             .flatMap { current ->
-                val desiredVersions = desiredByName[current.name]?.installedVersions.orEmpty().toSet()
+                val desiredVersions = desiredByName[current.candidate]?.installedVersions.orEmpty().toSet()
                 current.installedVersions
                     .asSequence()
-                    .filter { it.isInstalled && it.version !in desiredVersions }
-                    .map { InstallTarget(current.name, it.version) }
-                    .distinct()
-                    .sortedBy(InstallTarget::version)
-                    .toList()
-            }.distinct()
+                    .filter { isValidSdkmanVersion(it) && it !in desiredVersions }
+                    .map { InstallTarget(current.candidate, it) }
+            }.sortedWith(compareBy(InstallTarget::candidate, InstallTarget::version))
+            .toList()
     val localOnlyDesired =
         sortedDesired.flatMap { target ->
-            val installedLocalOnly =
-                currentByName[target.candidate]
-                    ?.installedVersions
-                    .orEmpty()
-                    .asSequence()
-                    .filter { it.isInstalled && it.remoteAvailability == RemoteAvailability.LocalOnly }
-                    .map(CandidateVersion::version)
-                    .toSet()
+            val installedLocalOnly = currentByName[target.candidate]?.installedLocalOnlyVersions.orEmpty()
             target.installedVersions
                 .filter { it in installedLocalOnly }
                 .sorted()

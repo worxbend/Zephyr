@@ -16,6 +16,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -46,6 +48,7 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.rightClick
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import androidx.compose.ui.test.withKeyDown
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.actions.ZephyrActionIds
 import com.worxbend.zephyr.actions.ZephyrActionRequest
@@ -60,6 +63,9 @@ import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.ConnectivityState
 import com.worxbend.zephyr.domain.ConnectivityStatus
+import com.worxbend.zephyr.domain.DiskImpactEstimate
+import com.worxbend.zephyr.domain.DiskImpactKind
+import com.worxbend.zephyr.domain.EstimateConfidence
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.SdkmanCommandAction
@@ -75,6 +81,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import java.lang.reflect.Proxy
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -896,6 +903,220 @@ class ZephyrShellUiTest {
         }
     }
 
+    @Test
+    fun linkTextFiltersToValidHttpsUrlsExcludesTrailingPunctuationAndDelegatesToBrowserLauncher() =
+        runDesktopComposeUiTest(width = 1000, height = 600) {
+            val ports = MemoryRouteServices()
+            val openedUrls = CopyOnWriteArrayList<String>()
+            val uriHandlerCalls = CopyOnWriteArrayList<String>()
+            val failingUriHandler =
+                object : UriHandler {
+                    override fun openUri(uri: String) {
+                        uriHandlerCalls += uri
+                    }
+                }
+            val launcher =
+                object : BrowserLauncher {
+                    override fun openHttps(url: String): Boolean = error("Expected openHttpsAsync to be invoked")
+
+                    override suspend fun openHttpsAsync(url: String): Boolean {
+                        openedUrls += url
+                        if (url.contains("boom")) {
+                            throw IllegalStateException("Simulated browser launch failure")
+                        }
+                        return true
+                    }
+                }
+            val mixedText =
+                "Docs: https://sdkman.io/usage., guide https://example.com/docs, " +
+                    "insecure http://insecure.example.com/path and https://user@example.com/secret"
+            setContent {
+                CompositionLocalProvider(
+                    LocalAppServices provides ports.services.copy(browserLauncher = launcher),
+                    LocalUriHandler provides failingUriHandler,
+                ) {
+                    ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                        Column {
+                            LinkText(mixedText, modifier = Modifier.testTag("mixed-links"))
+                            LinkText("https://sdkman.io/.", modifier = Modifier.testTag("valid-https-link"))
+                            LinkText("http://insecure.example.com", modifier = Modifier.testTag("http-link"))
+                            LinkText("https://boom.example.com/", modifier = Modifier.testTag("failing-https-link"))
+                        }
+                    }
+                }
+            }
+
+            val mixedAnnotated =
+                onNodeWithTag("mixed-links")
+                    .fetchSemanticsNode()
+                    .config[SemanticsProperties.Text]
+                    .single()
+            val links = mixedAnnotated.getLinkAnnotations(0, mixedAnnotated.length)
+            assertEquals(2, links.size, "Only valid HTTPS URLs should become LinkAnnotations")
+            val firstLink = links[0].item as LinkAnnotation.Url
+            val secondLink = links[1].item as LinkAnnotation.Url
+            assertEquals("https://sdkman.io/usage", firstLink.url)
+            assertEquals("https://sdkman.io/usage", mixedAnnotated.text.substring(links[0].start, links[0].end))
+            assertEquals("https://example.com/docs", secondLink.url)
+            assertEquals("https://example.com/docs", mixedAnnotated.text.substring(links[1].start, links[1].end))
+
+            onNodeWithTag("http-link").performClick()
+            waitForIdle()
+            assertTrue(openedUrls.isEmpty(), "HTTP links must not dispatch to BrowserLauncher")
+            assertTrue(uriHandlerCalls.isEmpty(), "LinkText must never invoke LocalUriHandler")
+
+            onNodeWithTag("valid-https-link").performClick()
+            waitUntil(timeoutMillis = 5_000) { "https://sdkman.io/" in openedUrls }
+            assertEquals(listOf("https://sdkman.io/"), openedUrls.toList())
+            assertTrue(uriHandlerCalls.isEmpty(), "Valid HTTPS links must not invoke LocalUriHandler")
+
+            onNodeWithTag("failing-https-link").performClick()
+            waitUntil(timeoutMillis = 5_000) { "https://boom.example.com/" in openedUrls }
+            assertTrue(uriHandlerCalls.isEmpty())
+        }
+
+    @Test
+    fun transactionPreviewDialogIsolatesBackgroundFocusAndRestoresShellFocusOnDismiss() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val viewModel = readyViewModel()
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                runOnIdle { viewModel.requestTransaction(SdkmanTransaction.SetDefault("gradle", "8.14")) }
+                waitForIdle()
+                onNodeWithText("Typed command plan").assertExists()
+
+                repeat(6) {
+                    onAllNodes(isRoot())[0].performKeyInput { pressKey(Key.Tab) }
+                    waitForIdle()
+                    onNodeWithContentDescription("Search / commands (Ctrl/⌘ K)").assertIsNotFocused()
+                }
+
+                onNodeWithText("Cancel").performClick()
+                waitForIdle()
+                onNodeWithText("Typed command plan").assertDoesNotExist()
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun messageOverlayIsSuppressedWhenActivityCenterIsOpenAndFocusIsolatedBehindOtherOverlays() =
+        runDesktopComposeUiTest(width = 500, height = 800) {
+            val viewModel = idleViewModel()
+            val ports = MemoryRouteServices()
+            val event = ActivityEvent(7L, 1_000L, ActivitySeverity.Warning, "Pending toast notice")
+            var activityOpen by mutableStateOf(false)
+            try {
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state =
+                                    memoryReady().copy(
+                                        route = ZephyrRoute.About,
+                                        activityCenterOpen = activityOpen,
+                                        activityEvents = listOf(event),
+                                    ),
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                onNodeWithText("Pending toast notice").assertExists()
+                onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertExists()
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertExists()
+                repeat(8) {
+                    onRoot().performKeyInput { pressKey(Key.Tab) }
+                    waitForIdle()
+                    onNodeWithText("Dismiss").assertIsNotFocused()
+                }
+                onRoot().performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertDoesNotExist()
+
+                runOnIdle { activityOpen = true }
+                waitForIdle()
+                onNode(hasText("Activity") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertExists()
+                onAllNodesWithText("Pending toast notice").assertCountEquals(1)
+                onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertCountEquals(0)
+
+                runOnIdle { activityOpen = false }
+                waitForIdle()
+                onNodeWithText("Pending toast notice").assertExists()
+                onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun accessibilitySemanticsCoverSearchFieldPlaceholderReducedMotionProgressAndShutdownFailure() =
+        runDesktopComposeUiTest(width = 1000, height = 700) {
+            var query by mutableStateOf("kotlin")
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    Column {
+                        SearchField(
+                            value = query,
+                            onValueChange = { query = it },
+                            placeholder = "Filter candidates",
+                        )
+                        ZephyrProgressIndicator()
+                        AppShutdownScreen(
+                            failure = "Settings flush failed",
+                            onRetry = {},
+                            onExitWithoutAcknowledgement = {},
+                            reducedMotion = true,
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+
+            onNodeWithContentDescription("Filter candidates").assertExists()
+            onNodeWithContentDescription("In progress; reduced motion").assertExists()
+            onAllNodesWithContentDescription("In progress status").assertCountEquals(0)
+            onNode(
+                hasText("Settings flush failed") and
+                    SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite),
+            ).assertExists()
+        }
+
     private fun readyViewModel(): ZephyrViewModel {
         val repository =
             Proxy.newProxyInstance(
@@ -911,6 +1132,7 @@ class ZephyrShellUiTest {
                     "checkConnectivity" -> ConnectivityStatus(ConnectivityState.Unknown)
                     "integrityChecks" -> emptyList<Any>()
                     "protectedVersions" -> emptySet<Any>()
+                    "estimateDiskImpact" -> DiskImpactEstimate(DiskImpactKind.None, null, null, EstimateConfidence.Exact, "No disk change")
                     else -> error("Unexpected repository call: ${method.name}")
                 }
             } as SdkmanRepository

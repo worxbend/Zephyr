@@ -48,6 +48,18 @@ data class Candidate(
     val remoteEvidence: RemoteEvidenceState = RemoteEvidenceState.Unknown,
 )
 
+internal fun Candidate.installedVersionNames(): Set<String> =
+    installedVersions
+        .asSequence()
+        .filter(CandidateVersion::isInstalled)
+        .map(CandidateVersion::version)
+        .toSet()
+
+internal fun Candidate.isActiveDefault(
+    version: String,
+    installedNames: Set<String> = installedVersionNames(),
+): Boolean = defaultVersion == version && version in installedNames
+
 enum class CandidateKind {
     Sdk,
     Jdk,

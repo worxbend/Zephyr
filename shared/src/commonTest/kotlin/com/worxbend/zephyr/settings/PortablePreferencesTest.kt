@@ -223,4 +223,75 @@ class PortablePreferencesTest {
             )
         assertEquals(2, validMultiProfile.toolchainProfiles.size)
     }
+
+    @Test
+    fun renderRejectsUnparseableFavoritesRecentsFiltersAndProfiles() {
+        val invalidPreferences =
+            listOf(
+                AppSettings(favoriteCandidates = setOf("")),
+                AppSettings(favoriteCandidates = setOf("   ")),
+                AppSettings(favoriteJdkVendors = setOf("")),
+                AppSettings(favoriteJdkVendors = setOf(" \t ")),
+                AppSettings(recentCandidates = listOf("java", "")),
+                AppSettings(recentCandidates = listOf("   ")),
+                AppSettings(savedJdkFilters = listOf(SavedJdkFilter("  ", "21", "Installed", null, "Version"))),
+                AppSettings(toolchainProfiles = listOf(ToolchainProfile("", listOf(InstallTarget("java", "21-tem"))))),
+                AppSettings(toolchainProfiles = listOf(ToolchainProfile("Backend\nJVM", listOf(InstallTarget("java", "21-tem"))))),
+                AppSettings(toolchainProfiles = listOf(ToolchainProfile("Backend\u0085JVM", listOf(InstallTarget("java", "21-tem"))))),
+                AppSettings(toolchainProfiles = listOf(ToolchainProfile("Empty", emptyList()))),
+                AppSettings(
+                    toolchainProfiles =
+                        listOf(
+                            ToolchainProfile("Backend", listOf(InstallTarget("java", "21-tem"))),
+                            ToolchainProfile("Backend", listOf(InstallTarget("gradle", "8.14"))),
+                        ),
+                ),
+                AppSettings(
+                    toolchainProfiles =
+                        listOf(
+                            ToolchainProfile("Backend", listOf(InstallTarget("../java", "21-tem"))),
+                        ),
+                ),
+                AppSettings(
+                    toolchainProfiles =
+                        listOf(
+                            ToolchainProfile("Backend", listOf(InstallTarget("java", "current"))),
+                        ),
+                ),
+                AppSettings(
+                    toolchainProfiles =
+                        listOf(
+                            ToolchainProfile(
+                                "Backend",
+                                listOf(
+                                    InstallTarget("java", "21-tem"),
+                                    InstallTarget("java", "17-tem"),
+                                ),
+                            ),
+                        ),
+                ),
+            )
+
+        invalidPreferences.forEach { settings ->
+            assertFailsWith<IllegalArgumentException>("Expected render rejection for $settings") {
+                renderPortablePreferences(settings.portablePreferences())
+            }
+        }
+    }
+
+    @Test
+    fun parseAndRenderDeduplicateRecentCandidatesPreservingInsertionOrder() {
+        val base = renderPortablePreferences(AppSettings().portablePreferences())
+        val parsed =
+            parsePortablePreferences(
+                "${base}recent\tjava\nrecent\tkotlin\nrecent\tjava\nrecent\tgradle\nrecent\tkotlin\n",
+            )
+        assertEquals(listOf("java", "kotlin", "gradle"), parsed.recentCandidates)
+
+        val rendered =
+            renderPortablePreferences(
+                AppSettings(recentCandidates = listOf("java", "kotlin", "java", "gradle")).portablePreferences(),
+            )
+        assertEquals(listOf("java", "kotlin", "gradle"), parsePortablePreferences(rendered).recentCandidates)
+    }
 }

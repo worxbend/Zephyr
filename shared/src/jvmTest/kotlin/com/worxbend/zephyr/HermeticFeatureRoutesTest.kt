@@ -19,6 +19,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.isToggleable
@@ -38,10 +39,13 @@ import com.worxbend.zephyr.data.EnvironmentSnapshotExportResult
 import com.worxbend.zephyr.data.EnvironmentSnapshotService
 import com.worxbend.zephyr.data.OperationStore
 import com.worxbend.zephyr.data.ProxyConfiguration
+import com.worxbend.zephyr.data.SdkmanRcDocument
 import com.worxbend.zephyr.data.SdkmanRepository
 import com.worxbend.zephyr.data.SnapshotCandidate
 import com.worxbend.zephyr.data.TerminalLaunchResult
 import com.worxbend.zephyr.data.TerminalLauncher
+import com.worxbend.zephyr.domain.BatchItemStatus
+import com.worxbend.zephyr.domain.BatchUninstallProgress
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
@@ -68,6 +72,7 @@ import com.worxbend.zephyr.domain.RemoteEvidenceState
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.UninstallTarget
 import com.worxbend.zephyr.domain.recoveryGuidance
 import com.worxbend.zephyr.domain.resumableCommands
 import com.worxbend.zephyr.features.catalog.CatalogActions
@@ -88,8 +93,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import java.lang.reflect.Proxy
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -938,27 +941,33 @@ class HermeticFeatureRoutesTest {
         runDesktopComposeUiTest(width = 1200, height = 900) {
             val ports = MemoryRouteServices()
             val launchCount = AtomicInteger(0)
-            val versionRowStarted = CountDownLatch(1)
-            val versionRowRelease = CountDownLatch(1)
-            val installedStarted = CountDownLatch(1)
-            val installedRelease = CountDownLatch(1)
+            val versionRowStarted = CompletableDeferred<Unit>()
+            val versionRowRelease = CompletableDeferred<Unit>()
+            val installedStarted = CompletableDeferred<Unit>()
+            val installedRelease = CompletableDeferred<Unit>()
             val launcher =
                 object : TerminalLauncher {
                     override fun launch(
                         sdkmanHome: String,
                         candidate: String,
                         version: String,
+                    ): TerminalLaunchResult = error("UI must use suspending launchAsync")
+
+                    override suspend fun launchAsync(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
                     ): TerminalLaunchResult =
                         when (launchCount.incrementAndGet()) {
                             1 -> {
-                                versionRowStarted.countDown()
-                                assertTrue(versionRowRelease.await(5, TimeUnit.SECONDS))
+                                versionRowStarted.complete(Unit)
+                                versionRowRelease.await()
                                 TerminalLaunchResult(true, "Opened $candidate $version")
                             }
 
                             2 -> {
-                                installedStarted.countDown()
-                                assertTrue(installedRelease.await(5, TimeUnit.SECONDS))
+                                installedStarted.complete(Unit)
+                                installedRelease.await()
                                 throw IllegalStateException("Terminal binary crashed")
                             }
 
@@ -1014,9 +1023,9 @@ class HermeticFeatureRoutesTest {
                     }
                 }
                 onNodeWithText("Terminal").performClick()
-                waitUntil(timeoutMillis = 5_000) { versionRowStarted.count == 0L }
+                waitUntil(timeoutMillis = 5_000) { versionRowStarted.isCompleted }
                 onNodeWithText("Terminal").assertIsNotEnabled().performClick()
-                versionRowRelease.countDown()
+                versionRowRelease.complete(Unit)
                 waitUntil(timeoutMillis = 5_000) {
                     onAllNodesWithText("Opened java 21.0.5-tem").fetchSemanticsNodes().isNotEmpty()
                 }
@@ -1025,9 +1034,9 @@ class HermeticFeatureRoutesTest {
 
                 runOnIdle { showInstalled = true }
                 onNodeWithText("Terminal").performClick()
-                waitUntil(timeoutMillis = 5_000) { installedStarted.count == 0L }
+                waitUntil(timeoutMillis = 5_000) { installedStarted.isCompleted }
                 onNodeWithText("Terminal").assertIsNotEnabled().performClick()
-                installedRelease.countDown()
+                installedRelease.complete(Unit)
                 waitUntil(timeoutMillis = 5_000) {
                     onAllNodesWithText("Terminal binary crashed").fetchSemanticsNodes().isNotEmpty()
                 }
@@ -1038,8 +1047,8 @@ class HermeticFeatureRoutesTest {
                     .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
                     .assertTextColor(expectedErrorColor)
             } finally {
-                versionRowRelease.countDown()
-                installedRelease.countDown()
+                versionRowRelease.complete(Unit)
+                installedRelease.complete(Unit)
             }
         }
 
@@ -1296,13 +1305,15 @@ class HermeticFeatureRoutesTest {
         runDesktopComposeUiTest(width = 1200, height = 900) {
             val ports = MemoryRouteServices()
             val viewModel = idleViewModel()
-            val started = CountDownLatch(1)
-            val release = CountDownLatch(1)
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
             val launcher =
                 object : BrowserLauncher {
-                    override fun openHttps(url: String): Boolean {
-                        started.countDown()
-                        assertTrue(release.await(5, TimeUnit.SECONDS))
+                    override fun openHttps(url: String): Boolean = error("UI must use suspending openHttpsAsync")
+
+                    override suspend fun openHttpsAsync(url: String): Boolean {
+                        started.complete(Unit)
+                        release.await()
                         return true
                     }
                 }
@@ -1343,13 +1354,13 @@ class HermeticFeatureRoutesTest {
                     }
                 }
                 onNodeWithText("Release notes").performClick()
-                waitUntil(timeoutMillis = 5_000) { started.count == 0L }
-                release.countDown()
+                waitUntil(timeoutMillis = 5_000) { started.isCompleted }
+                release.complete(Unit)
                 waitUntil(timeoutMillis = 5_000) {
                     onAllNodesWithText("Opened upstream release notes for Gradle.").fetchSemanticsNodes().isNotEmpty()
                 }
             } finally {
-                release.countDown()
+                release.complete(Unit)
                 viewModel.close()
             }
         }
@@ -1867,6 +1878,281 @@ class HermeticFeatureRoutesTest {
             runOnIdle { screen = "snapshot" }
             onNodeWithText("Import restore…").performClick()
             onNodeWithText("Loaded snapshot with 1 candidate(s).").assertExists().assert(politeLiveRegion)
+        }
+
+    @Test
+    fun actualToolchainProfilesDistinguishesEmptyInvalidAndValidActiveProfiles() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            val activeGradle =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("9.0", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "9.0",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            var profiles by mutableStateOf(
+                listOf(ToolchainProfile("Empty profile", emptyList())),
+            )
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        ToolchainProfilesScreen(
+                            state = memoryReady(listOf(activeGradle)),
+                            viewModel = viewModel,
+                            settings = AppSettings(toolchainProfiles = profiles),
+                            onSettingsChange = {},
+                        )
+                    }
+                }
+                onNodeWithText("No valid targets").assertExists()
+                onNodeWithContentDescription("Success: Active").assertDoesNotExist()
+                onNodeWithText("Use as desired").assertIsNotEnabled()
+
+                runOnIdle {
+                    profiles = listOf(ToolchainProfile("Broken profile", listOf(InstallTarget("gradle", "9.0;bad"))))
+                }
+                onNodeWithContentDescription("Attention: Invalid targets").assertExists()
+                onNodeWithContentDescription("Success: Active").assertDoesNotExist()
+                onNodeWithText("Use as desired").assertIsNotEnabled()
+
+                runOnIdle {
+                    profiles = listOf(ToolchainProfile("Valid active", listOf(InstallTarget("gradle", "9.0"))))
+                }
+                onNodeWithContentDescription("Success: Active").assertExists()
+                onNodeWithText("1 target(s) active").assertExists()
+                onNodeWithText("Use as desired").assertIsEnabled()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun actualDynamicUpperPanelsRemainBoundedWithoutCollapsingPrimaryLists() =
+        runDesktopComposeUiTest(width = 1150, height = 700) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            val manyVersions =
+                (1..60).map { index ->
+                    CandidateVersion(
+                        version = "21.0.$index-tem",
+                        isInstalled = index <= 2,
+                        isDefault = index == 1,
+                        remoteAvailability = RemoteAvailability.Available,
+                    )
+                }
+            val manyJavaCandidate =
+                Candidate(
+                    name = "java",
+                    displayName = "Java",
+                    kind = CandidateKind.Jdk,
+                    installedVersions = manyVersions,
+                    defaultVersion = "21.0.1-tem",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            ports.project =
+                SdkmanRcDocument(
+                    fileName = "noisy.sdkmanrc",
+                    targets = listOf(InstallTarget("gradle", "9.0")),
+                    warnings = (1..50).map { line -> "Line $line: ignored malformed entry" },
+                )
+            ports.snapshot =
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 99,
+                    candidates =
+                        (1..20).map { index ->
+                            SnapshotCandidate(
+                                candidate = "sdk$index",
+                                defaultVersion = "1.0.$index",
+                                installedVersions = listOf("1.0.$index", "2.0.$index"),
+                            )
+                        },
+                )
+            val batchProgress =
+                (1..40).map { index ->
+                    BatchUninstallProgress(
+                        target = UninstallTarget("gradle", "8.$index.0"),
+                        status = if (index == 1) BatchItemStatus.Running else BatchItemStatus.Pending,
+                        outcome = "Step $index",
+                    )
+                }
+            val installedGradle = memoryLocalOnlyCandidate()
+            var route by mutableStateOf("compare")
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        when (route) {
+                            "compare" -> {
+                                CandidateComparisonScreen(
+                                    state = memoryReady(listOf(manyJavaCandidate)),
+                                    viewModel = viewModel,
+                                )
+                            }
+
+                            "import" -> {
+                                ProjectToolchainImportScreen(memoryReady())
+                            }
+
+                            "snapshot" -> {
+                                EnvironmentSnapshotScreen(
+                                    state = memoryReady(listOf(installedGradle)),
+                                    onReviewRestore = {},
+                                    onBrowse = {},
+                                    onSettingsChange = {},
+                                )
+                            }
+
+                            else -> {
+                                BatchUninstallScreen(
+                                    state = memoryReady(listOf(installedGradle)).copy(batchUninstallProgress = batchProgress),
+                                    viewModel = viewModel,
+                                )
+                            }
+                        }
+                    }
+                }
+                // Comparison table remains visible despite 60 version checkboxes above it.
+                onNodeWithText("Vendor").assertIsDisplayed()
+                onNodeWithText("Protected").assertIsDisplayed()
+                assertTrue(onNodeWithText("Vendor").fetchSemanticsNode().boundsInRoot.height > 0f)
+
+                runOnIdle { route = "import" }
+                onAllNodesWithText("Choose .sdkmanrc")[0].performClick()
+                waitUntil { ports.projectChooseCount == 1 }
+                onNodeWithText("Parser warnings").assertIsDisplayed()
+                onNodeWithText("gradle 9.0").assertIsDisplayed()
+
+                runOnIdle { route = "snapshot" }
+                onNodeWithText("Import restore…").performClick()
+                onNodeWithText("Restore preview").assertIsDisplayed()
+                onNodeWithText("Gradle").assertIsDisplayed()
+
+                runOnIdle { route = "batch" }
+                onNodeWithText("Batch progress").assertIsDisplayed()
+                onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertExists()
+                onNodeWithText("removable").assertIsDisplayed()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun actualBrowseJdksUsesSelectedJdkPackageForCleanupEligibility() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            val staleSummaryJava =
+                Candidate(
+                    name = "java",
+                    displayName = "Java",
+                    kind = CandidateKind.Jdk,
+                    installedVersions = listOf(CandidateVersion("21.0.5-tem", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "21.0.5-tem",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                    remoteEvidence = RemoteEvidenceState.LiveComplete,
+                )
+            val detailedLocalOnlyJava =
+                Candidate(
+                    name = "java",
+                    displayName = "Java",
+                    kind = CandidateKind.Jdk,
+                    installedVersions =
+                        listOf(
+                            CandidateVersion("21.0.5-tem", true, true, RemoteAvailability.Available),
+                            CandidateVersion("17.0.1-local", true, false, RemoteAvailability.LocalOnly),
+                        ),
+                    defaultVersion = "21.0.5-tem",
+                    hasLocalOnlyVersions = true,
+                    localOnlyVersionCount = 1,
+                    localOnlyVersions = listOf("17.0.1-local"),
+                    remoteEvidence = RemoteEvidenceState.LiveComplete,
+                )
+            val promotedDefaultJava =
+                detailedLocalOnlyJava.copy(
+                    installedVersions =
+                        listOf(
+                            CandidateVersion("21.0.5-tem", true, false, RemoteAvailability.Available),
+                            CandidateVersion("17.0.1-local", true, true, RemoteAvailability.LocalOnly),
+                        ),
+                    defaultVersion = "17.0.1-local",
+                )
+            val scanProgress =
+                LocalOnlyScanProgress(
+                    listOf(LocalOnlyCandidateScanProgress("java", LocalOnlyCandidateScanStatus.Completed, detailedLocalOnlyJava)),
+                    false,
+                )
+            var readyState by mutableStateOf(
+                memoryReady(listOf(staleSummaryJava)).copy(
+                    selectedCandidate = detailedLocalOnlyJava,
+                    localOnlyScanProgress = scanProgress,
+                ),
+            )
+            var cleaned = emptyList<String>()
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        BrowseScreen(
+                            state = readyState,
+                            viewModel = viewModel,
+                            settings = AppSettings(),
+                            onSettingsChange = {},
+                            onClean = { _, versions -> cleaned = versions },
+                            onUninstall = { _, _ -> },
+                        )
+                    }
+                }
+                onNodeWithText("Clean").assertExists().performClick()
+                runOnIdle { assertEquals(listOf("17.0.1-local"), cleaned) }
+
+                // Even if state.candidates still lists 17.0.1-local as removable, selectedCandidate governs cleanup eligibility.
+                runOnIdle {
+                    readyState =
+                        memoryReady(listOf(detailedLocalOnlyJava)).copy(
+                            selectedCandidate = promotedDefaultJava,
+                            localOnlyScanProgress = scanProgress,
+                        )
+                }
+                onNodeWithText("Clean").assertDoesNotExist()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun actualSettingsDoesNotDisplayAutomaticDiscoveryBeforeServiceSettingsLoad() =
+        runDesktopComposeUiTest(width = 1000, height = 900) {
+            val ports = MemoryRouteServices()
+            ports.home = null
+            val loadGate = CompletableDeferred<ProxyConfiguration>()
+            ports.proxyLoad = { loadGate.await() }
+            setContent {
+                MemoryRouteHost(ports) {
+                    SettingsScreen(
+                        settings = AppSettings(),
+                        onSettingsChange = {},
+                    )
+                }
+            }
+            onNodeWithText("Loading…").performScrollTo().assertExists()
+            onNodeWithText("Automatic discovery").assertDoesNotExist()
+
+            loadGate.completeExceptionally(IllegalStateException("Vault unavailable"))
+            onNodeWithText("Unavailable").performScrollTo().assertExists()
+            onNodeWithText("Automatic discovery").assertDoesNotExist()
+
+            ports.proxyLoad = null
+            onNodeWithText("Retry loading service settings").performScrollTo().performClick()
+            waitUntil { ports.proxyLoadCount >= 2 }
+            onNodeWithText("Automatic discovery").performScrollTo().assertExists()
         }
 
     private fun idleViewModel(): ZephyrViewModel {

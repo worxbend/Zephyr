@@ -22,11 +22,12 @@ internal class JvmPortablePreferencesService(
 
     override suspend fun chooseAndWrite(preferences: PortablePreferences): String? =
         withContext(Dispatchers.IO) {
+            val payload = renderPortablePreferences(preferences)
             val path =
                 dialogs.chooseSave("Export portable Zephyr preferences", "zephyr.zephyr-prefs", "zephyr-prefs")
             currentCoroutineContext().ensureActive()
             if (path == null) return@withContext null
-            if (!files.write(path, renderPortablePreferences(preferences)) { dialogs.confirmOverwrite(path) }) return@withContext null
+            if (!files.write(path, payload) { dialogs.confirmOverwrite(path) }) return@withContext null
             path.fileName.toString()
         }
 }

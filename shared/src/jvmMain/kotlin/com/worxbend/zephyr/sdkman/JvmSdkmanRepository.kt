@@ -20,18 +20,19 @@ import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.RemoteEvidenceState
-import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageInventory
 import com.worxbend.zephyr.domain.StorageMeasurement
 import com.worxbend.zephyr.domain.StorageUnknownReason
+import com.worxbend.zephyr.domain.TypedSdkmanCommand
 import com.worxbend.zephyr.domain.VersionStorage
 import com.worxbend.zephyr.domain.candidateKindFor
 import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
+import com.worxbend.zephyr.domain.toTypedCommand
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -292,7 +293,7 @@ class JvmSdkmanRepository internal constructor(
         val (localVersions, default) =
             withContext(ioDispatcher) {
                 requireSafeCandidateDirectory(sdkmanHome, candidate)
-                installedVersionsFor(sdkmanHome, candidate) to defaultVersionFor(sdkmanHome, candidate)
+                installedVersionsFor(sdkmanHome, candidate).toSet() to defaultVersionFor(sdkmanHome, candidate)
             }
         val report = versionReport(candidate)
         val remote =
@@ -375,14 +376,26 @@ class JvmSdkmanRepository internal constructor(
             val unsafeScriptParents =
                 REQUIRED_SDKMAN_SCRIPT_DIRS
                     .filter { dir ->
-                        val metadata = safeMetadataOrNull(sdkmanHome / dir)
+                        val metadata =
+                            try {
+                                fileSystem.metadataOrNull(sdkmanHome / dir)
+                            } catch (exception: IOException) {
+                                ZephyrLogger.warn("Unable to inspect SDKMAN script directory $dir during integrity check.", exception)
+                                null
+                            }
                         metadata == null || !metadata.isDirectory || metadata.symlinkTarget != null
                     }.toSet()
             val missingScripts =
                 REQUIRED_SDKMAN_SCRIPTS.filter { relative ->
                     val parentDir = relative.substringBefore('/')
                     if (parentDir in unsafeScriptParents) return@filter true
-                    val metadata = safeMetadataOrNull(sdkmanHome / relative)
+                    val metadata =
+                        try {
+                            fileSystem.metadataOrNull(sdkmanHome / relative)
+                        } catch (exception: IOException) {
+                            ZephyrLogger.warn("Unable to inspect SDKMAN script $relative during integrity check.", exception)
+                            null
+                        }
                     metadata == null || !metadata.isRegularFile || metadata.symlinkTarget != null
                 }
             val rootInspection = inspector(sdkmanHome).safeRoot()
@@ -403,13 +416,29 @@ class JvmSdkmanRepository internal constructor(
                     }
                     emptyList()
                 }
-            val invalidCandidates =
-                candidateEntries.filter { path ->
-                    val metadata = safeMetadataOrNull(path)
-                    !isValidCandidate(path.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null
+            val validCandidates = mutableListOf<Path>()
+            val invalidCandidates = mutableListOf<String>()
+            val unreadableCandidateEntries = mutableListOf<String>()
+            candidateEntries.forEach { path ->
+                val metadata =
+                    try {
+                        fileSystem.metadataOrNull(path)
+                    } catch (exception: IOException) {
+                        ZephyrLogger.warn(
+                            "Unable to inspect SDKMAN candidate entry ${path.name} during integrity check.",
+                            exception,
+                        )
+                        unreadableCandidateEntries += path.name
+                        return@forEach
+                    }
+                if (!isValidCandidate(path.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null) {
+                    invalidCandidates += path.name
+                } else {
+                    validCandidates += path
                 }
-            val validCandidates = candidateEntries - invalidCandidates.toSet()
+            }
             val unreadableCandidates = mutableListOf<String>()
+            val unreadableVersionEntries = mutableListOf<String>()
             val invalidVersions = mutableListOf<String>()
             validCandidates.forEach { candidatePath ->
                 val versionEntries =
@@ -425,10 +454,23 @@ class JvmSdkmanRepository internal constructor(
                     }
                 versionEntries
                     .filter { it.name != "current" }
-                    .filter { versionPath ->
-                        val metadata = safeMetadataOrNull(versionPath)
-                        !isValidVersion(versionPath.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null
-                    }.mapTo(invalidVersions) { "${candidatePath.name}/${it.name}" }
+                    .forEach { versionPath ->
+                        val entryLabel = "${candidatePath.name}/${versionPath.name}"
+                        val metadata =
+                            try {
+                                fileSystem.metadataOrNull(versionPath)
+                            } catch (exception: IOException) {
+                                ZephyrLogger.warn(
+                                    "Unable to inspect SDKMAN version entry $entryLabel during integrity check.",
+                                    exception,
+                                )
+                                unreadableVersionEntries += entryLabel
+                                return@forEach
+                            }
+                        if (!isValidVersion(versionPath.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null) {
+                            invalidVersions += entryLabel
+                        }
+                    }
             }
             val invalidDefaultLinks =
                 validCandidates.mapNotNull { candidatePath ->
@@ -442,6 +484,114 @@ class JvmSdkmanRepository internal constructor(
                         DefaultVersionLookup.Unverifiable,
                         -> candidatePath.name
                     }
+                }
+
+            val candidateEntriesCheck =
+                when {
+                    !candidatesDirectoryReadable -> {
+                        unreadableCandidatesRootCheck(
+                            id = IntegrityCheckId.CandidateEntries,
+                            title = "Candidate entries",
+                            subject = "Candidate entries",
+                        )
+                    }
+
+                    unreadableCandidateEntries.isNotEmpty() -> {
+                        val details =
+                            buildList {
+                                add(
+                                    "Unreadable candidate entr${if (unreadableCandidateEntries.size == 1) "y" else "ies"}: " +
+                                        "${unreadableCandidateEntries.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}.",
+                                )
+                                if (invalidCandidates.isNotEmpty()) {
+                                    add(formatMalformedIntegrityDetail(invalidCandidates))
+                                }
+                            }
+                        IntegrityCheck(
+                            id = IntegrityCheckId.CandidateEntries,
+                            title = "Candidate entries",
+                            status = IntegrityStatus.Failed,
+                            detail = details.joinToString(" "),
+                        )
+                    }
+
+                    else -> {
+                        integrityEntryCheck(
+                            id = IntegrityCheckId.CandidateEntries,
+                            title = "Candidate entries",
+                            invalid = invalidCandidates,
+                            successDetail =
+                                "${validCandidates.size} candidate director${if (validCandidates.size == 1) "y" else "ies"} passed validation.",
+                        )
+                    }
+                }
+
+            val versionEntriesCheck =
+                when {
+                    !candidatesDirectoryReadable -> {
+                        unreadableCandidatesRootCheck(
+                            id = IntegrityCheckId.VersionEntries,
+                            title = "Version entries",
+                            subject = "Version entries",
+                        )
+                    }
+
+                    unreadableCandidates.isNotEmpty() || unreadableVersionEntries.isNotEmpty() -> {
+                        val details =
+                            buildList {
+                                if (unreadableCandidates.isNotEmpty()) {
+                                    add(
+                                        "Unreadable candidate director${if (unreadableCandidates.size == 1) "y" else "ies"}: " +
+                                            "${unreadableCandidates.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}.",
+                                    )
+                                }
+                                if (unreadableVersionEntries.isNotEmpty()) {
+                                    add(
+                                        "Unreadable version entr${if (unreadableVersionEntries.size == 1) "y" else "ies"}: " +
+                                            "${unreadableVersionEntries.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}.",
+                                    )
+                                }
+                                if (invalidVersions.isNotEmpty()) {
+                                    add(formatMalformedIntegrityDetail(invalidVersions))
+                                }
+                            }
+                        IntegrityCheck(
+                            id = IntegrityCheckId.VersionEntries,
+                            title = "Version entries",
+                            status = IntegrityStatus.Failed,
+                            detail = details.joinToString(" "),
+                        )
+                    }
+
+                    else -> {
+                        integrityEntryCheck(
+                            id = IntegrityCheckId.VersionEntries,
+                            title = "Version entries",
+                            invalid = invalidVersions,
+                            successDetail = "Installed version directories use valid identifiers and do not escape through symlinks.",
+                        )
+                    }
+                }
+
+            val defaultLinksCheck =
+                if (!candidatesDirectoryReadable) {
+                    unreadableCandidatesRootCheck(
+                        id = IntegrityCheckId.DefaultLinks,
+                        title = "Default links",
+                        subject = "Default links",
+                    )
+                } else {
+                    IntegrityCheck(
+                        id = IntegrityCheckId.DefaultLinks,
+                        title = "Default links",
+                        status = if (invalidDefaultLinks.isEmpty()) IntegrityStatus.Passed else IntegrityStatus.Failed,
+                        detail =
+                            if (invalidDefaultLinks.isEmpty()) {
+                                "Every current link resolves to a local version directory."
+                            } else {
+                                "Broken or escaping current links: ${invalidDefaultLinks.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}."
+                            },
+                    )
                 }
 
             listOf(
@@ -472,41 +622,9 @@ class JvmSdkmanRepository internal constructor(
                             "The SDKMAN candidates directory is missing or unreadable."
                         },
                 ),
-                integrityEntryCheck(
-                    id = IntegrityCheckId.CandidateEntries,
-                    title = "Candidate entries",
-                    invalid = invalidCandidates.map(Path::name),
-                    successDetail =
-                        "${validCandidates.size} candidate director${if (validCandidates.size == 1) "y" else "ies"} passed validation.",
-                ),
-                if (unreadableCandidates.isNotEmpty()) {
-                    IntegrityCheck(
-                        id = IntegrityCheckId.VersionEntries,
-                        title = "Version entries",
-                        status = IntegrityStatus.Failed,
-                        detail =
-                            "Unreadable candidate director${if (unreadableCandidates.size == 1) "y" else "ies"}: " +
-                                "${unreadableCandidates.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}.",
-                    )
-                } else {
-                    integrityEntryCheck(
-                        id = IntegrityCheckId.VersionEntries,
-                        title = "Version entries",
-                        invalid = invalidVersions,
-                        successDetail = "Installed version directories use valid identifiers and do not escape through symlinks.",
-                    )
-                },
-                IntegrityCheck(
-                    id = IntegrityCheckId.DefaultLinks,
-                    title = "Default links",
-                    status = if (invalidDefaultLinks.isEmpty()) IntegrityStatus.Passed else IntegrityStatus.Failed,
-                    detail =
-                        if (invalidDefaultLinks.isEmpty()) {
-                            "Every current link resolves to a local version directory."
-                        } else {
-                            "Broken or escaping current links: ${invalidDefaultLinks.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}."
-                        },
-                ),
+                candidateEntriesCheck,
+                versionEntriesCheck,
+                defaultLinksCheck,
             )
         }
 
@@ -564,10 +682,13 @@ class JvmSdkmanRepository internal constructor(
                 is SdkmanTransaction.ToolchainActivation,
                 is SdkmanTransaction.UpdateActivation,
                 -> {
-                    val installCommands = transaction.commands.filter { it.action == SdkmanCommandAction.Install }
+                    val installCommands =
+                        transaction.commands
+                            .map(PlannedSdkmanCommand::toTypedCommand)
+                            .filterIsInstance<TypedSdkmanCommand.Install>()
                     val estimates =
                         installCommands.map { command ->
-                            siblingInstallEstimate(sdkmanHome, requireNotNull(command.candidate), siblingCache).medianBytes
+                            siblingInstallEstimate(sdkmanHome, command.candidate, siblingCache).medianBytes
                         }
                     val total = exactStorageSum(estimates)
                     DiskImpactEstimate(
@@ -981,14 +1102,23 @@ class JvmSdkmanRepository internal constructor(
         } finally {
             invalidateCatalogCache()
         }
+        if (eligible.size == 1) {
+            return outcomes.single()
+        }
         val unsuccessful = outcomes.filterNot { it.success }
         return when {
             unsuccessful.isNotEmpty() -> {
+                val hasIndeterminate = unsuccessful.any { it.status == CommandOutcomeStatus.Indeterminate }
                 CommandOutcome(
                     success = false,
-                    message = "Cleanup could not verify ${unsuccessful.size} of ${eligible.size} version(s).",
+                    message =
+                        if (hasIndeterminate) {
+                            "Cleanup could not verify ${unsuccessful.size} of ${eligible.size} version(s)."
+                        } else {
+                            "Cleanup failed for ${unsuccessful.size} of ${eligible.size} version(s)."
+                        },
                     status =
-                        if (unsuccessful.any { it.status == CommandOutcomeStatus.Indeterminate }) {
+                        if (hasIndeterminate) {
                             CommandOutcomeStatus.Indeterminate
                         } else {
                             CommandOutcomeStatus.Failed
@@ -1016,38 +1146,36 @@ class JvmSdkmanRepository internal constructor(
 
     override suspend fun commandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction =
         withContext(ioDispatcher) {
-            val candidate = command.candidate
-            val version = command.version
-            if (candidate != null && version != null) {
-                invalidCommandInput(candidate, version)?.let { return@withContext CommandSatisfaction.Indeterminate }
-            }
-            val sdkmanHome = resolvedEnvironment().home
             val condition =
-                when (command.action) {
-                    SdkmanCommandAction.Install -> {
-                        versionPathState(
-                            sdkmanHome,
-                            versionPath(sdkmanHome, requireNotNull(candidate), requireNotNull(version)),
-                        )
+                when (val typed = command.toTypedCommand()) {
+                    is TypedSdkmanCommand.Install -> {
+                        if (invalidCommandInput(typed.candidate, typed.version) != null) {
+                            PathPostcondition.Indeterminate
+                        } else {
+                            val sdkmanHome = resolvedEnvironment().home
+                            versionPathState(sdkmanHome, versionPath(sdkmanHome, typed.candidate, typed.version))
+                        }
                     }
 
-                    SdkmanCommandAction.Uninstall -> {
-                        versionPathState(
-                            sdkmanHome,
-                            versionPath(sdkmanHome, requireNotNull(candidate), requireNotNull(version)),
-                        ).inverted()
+                    is TypedSdkmanCommand.Uninstall -> {
+                        if (invalidCommandInput(typed.candidate, typed.version) != null) {
+                            PathPostcondition.Indeterminate
+                        } else {
+                            val sdkmanHome = resolvedEnvironment().home
+                            versionPathState(sdkmanHome, versionPath(sdkmanHome, typed.candidate, typed.version)).inverted()
+                        }
                     }
 
-                    SdkmanCommandAction.SetDefault -> {
-                        defaultPostcondition(
-                            sdkmanHome,
-                            requireNotNull(candidate),
-                            requireNotNull(version),
-                        )
+                    is TypedSdkmanCommand.SetDefault -> {
+                        if (invalidCommandInput(typed.candidate, typed.version) != null) {
+                            PathPostcondition.Indeterminate
+                        } else {
+                            defaultPostcondition(resolvedEnvironment().home, typed.candidate, typed.version)
+                        }
                     }
 
-                    SdkmanCommandAction.UpdateMetadata,
-                    SdkmanCommandAction.SelfUpdate,
+                    TypedSdkmanCommand.UpdateMetadata,
+                    TypedSdkmanCommand.SelfUpdate,
                     -> {
                         PathPostcondition.Indeterminate
                     }
@@ -1335,9 +1463,11 @@ class JvmSdkmanRepository internal constructor(
             } else {
                 candidateNio.resolve(rawTarget).normalize()
             }
-        val canonicalTarget =
+        val resolvedParent = resolvedTarget.parent ?: return DefaultVersionLookup.BrokenOrEscaping
+        val version = resolvedTarget.fileName?.toString()?.takeIf(::isValidVersion) ?: return DefaultVersionLookup.BrokenOrEscaping
+        val canonicalParent =
             try {
-                fileSystem.canonicalize(resolvedTarget.toString().toPath())
+                fileSystem.canonicalize(resolvedParent.toString().toPath())
             } catch (exception: IOException) {
                 return if (exception.isMissingFileError()) {
                     DefaultVersionLookup.BrokenOrEscaping
@@ -1345,14 +1475,11 @@ class JvmSdkmanRepository internal constructor(
                     DefaultVersionLookup.Unverifiable
                 }
             }
-        val targetNio =
-            parseNioPathOrNull(canonicalTarget.toString())?.toAbsolutePath()?.normalize()
-                ?: return DefaultVersionLookup.BrokenOrEscaping
-        if (targetNio.parent != candidateNio) return DefaultVersionLookup.BrokenOrEscaping
-        val version = targetNio.fileName?.toString()?.takeIf(::isValidVersion) ?: return DefaultVersionLookup.BrokenOrEscaping
+        if (canonicalParent != candidatePath) return DefaultVersionLookup.BrokenOrEscaping
+        val resolvedTargetPath = resolvedTarget.toString().toPath()
         val targetMetadata =
             try {
-                fileSystem.metadataOrNull(candidatePath / version)
+                fileSystem.metadataOrNull(resolvedTargetPath)
             } catch (exception: IOException) {
                 return if (exception.isMissingFileError()) {
                     DefaultVersionLookup.BrokenOrEscaping
@@ -1360,7 +1487,20 @@ class JvmSdkmanRepository internal constructor(
                     DefaultVersionLookup.Unverifiable
                 }
             } ?: return DefaultVersionLookup.BrokenOrEscaping
-        return if (targetMetadata.isDirectory && targetMetadata.symlinkTarget == null) {
+        if (targetMetadata.symlinkTarget != null || !targetMetadata.isDirectory) {
+            return DefaultVersionLookup.BrokenOrEscaping
+        }
+        val canonicalTarget =
+            try {
+                fileSystem.canonicalize(resolvedTargetPath)
+            } catch (exception: IOException) {
+                return if (exception.isMissingFileError()) {
+                    DefaultVersionLookup.BrokenOrEscaping
+                } else {
+                    DefaultVersionLookup.Unverifiable
+                }
+            }
+        return if (canonicalTarget == candidatePath / version) {
             DefaultVersionLookup.Resolved(version)
         } else {
             DefaultVersionLookup.BrokenOrEscaping
@@ -1428,13 +1568,6 @@ class JvmSdkmanRepository internal constructor(
             catalogCache = null
         }
     }
-
-    private fun safeMetadataOrNull(path: Path): okio.FileMetadata? =
-        try {
-            fileSystem.metadataOrNull(path)
-        } catch (_: IOException) {
-            null
-        }
 
     private fun resolvedEnvironment(): ResolvedSdkmanEnvironment {
         environment.get()?.let { return it }
@@ -1730,6 +1863,22 @@ private fun medianSize(sortedSizes: List<Long>): Long {
     }
 }
 
+private fun formatMalformedIntegrityDetail(invalid: List<String>): String =
+    "Ignored ${invalid.size} malformed or symlinked entr${if (invalid.size == 1) "y" else "ies"}: " +
+        "${invalid.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}."
+
+private fun unreadableCandidatesRootCheck(
+    id: IntegrityCheckId,
+    title: String,
+    subject: String,
+): IntegrityCheck =
+    IntegrityCheck(
+        id = id,
+        title = title,
+        status = IntegrityStatus.Failed,
+        detail = "$subject could not be checked because the SDKMAN candidates directory is missing or unreadable.",
+    )
+
 private fun integrityEntryCheck(
     id: IntegrityCheckId,
     title: String,
@@ -1744,8 +1893,7 @@ private fun integrityEntryCheck(
             if (invalid.isEmpty()) {
                 successDetail
             } else {
-                "Ignored ${invalid.size} malformed or symlinked entr${if (invalid.size == 1) "y" else "ies"}: " +
-                    "${invalid.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}."
+                formatMalformedIntegrityDetail(invalid)
             },
     )
 
@@ -1771,8 +1919,16 @@ internal fun resolveDefaultSdkmanHome(
     sdkmanDir: String? = System.getenv("SDKMAN_DIR"),
     userHome: String? = System.getProperty("user.home"),
 ): Path {
-    val configured = sdkmanDir?.takeIf(String::isNotBlank)
-    if (configured != null) return configured.toPath()
+    val configured =
+        sdkmanDir
+            ?.takeIf(String::isNotBlank)
+            ?.let(::parseNioPathOrNull)
+            ?.takeIf(java.nio.file.Path::isAbsolute)
+            ?.normalize()
+    if (configured != null) return configured.toString().toPath()
+    if (!sdkmanDir.isNullOrBlank()) {
+        ZephyrLogger.warn("Ignoring relative or invalid SDKMAN_DIR environment value; falling back to user.home.")
+    }
     val resolvedUserHome =
         requireNotNull(userHome?.takeIf(String::isNotBlank)) {
             "Unable to determine SDKMAN home directory because user.home is unavailable."

@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -49,98 +51,113 @@ internal fun CandidateComparisonScreen(
             chosenVersions.intersect(availableVersionIds)
         }
 
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
-    ) {
-        PageTitle(
-            "Candidate Comparison",
-            "Select two or more versions and compare runtime, availability, and safety status.",
-        )
-        if (candidates.isEmpty()) {
-            EmptyState(
-                "Nothing to compare",
-                "At least one candidate needs two loaded versions. Open Browse or a candidate detail first.",
-                "Browse SDKs",
-            ) {
-                viewModel.navigate(ZephyrRoute.BrowseSdks)
-            }
-            return@Column
-        }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val candidateSelectorMaxHeight = maxHeight * 0.16f
+        val versionSelectorMaxHeight = maxHeight * 0.3f
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
         ) {
-            candidates.forEach { item ->
-                ZephyrToolbarButton(
-                    label = item.displayName,
-                    detail = item.installedVersions.size.toString(),
-                    onClick = { preferredCandidateName = item.name },
-                )
+            PageTitle(
+                "Candidate Comparison",
+                "Select two or more versions and compare runtime, availability, and safety status.",
+            )
+            if (candidates.isEmpty()) {
+                EmptyState(
+                    "Nothing to compare",
+                    "At least one candidate needs two loaded versions. Open Browse or a candidate detail first.",
+                    "Browse SDKs",
+                ) {
+                    viewModel.navigate(ZephyrRoute.BrowseSdks)
+                }
+                return@Column
             }
-        }
-        ZephyrPanel(Modifier.fillMaxWidth()) {
             FlowRow(
-                modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = candidateSelectorMaxHeight)
+                        .verticalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                versions.forEach { version ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = version.version in selected,
-                            onCheckedChange = { checked ->
-                                chosenVersions = if (checked) selected + version.version else selected - version.version
-                            },
-                        )
-                        Text(version.version)
+                candidates.forEach { item ->
+                    ZephyrToolbarButton(
+                        label = item.displayName,
+                        detail = item.installedVersions.size.toString(),
+                        onClick = { preferredCandidateName = item.name },
+                    )
+                }
+            }
+            ZephyrPanel(Modifier.fillMaxWidth()) {
+                FlowRow(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = versionSelectorMaxHeight)
+                            .verticalScroll(rememberScrollState())
+                            .padding(metrics.panelPadding),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    versions.forEach { version ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = version.version in selected,
+                                onCheckedChange = { checked ->
+                                    chosenVersions = if (checked) selected + version.version else selected - version.version
+                                },
+                            )
+                            Text(version.version)
+                        }
                     }
                 }
             }
-        }
-        if (selected.size < 2) {
-            EmptyState(
-                "Select at least two versions",
-                "Comparison remains hidden until two or more versions are selected.",
-                "Select first two",
-            ) {
-                chosenVersions = versions.take(2).map { it.version }.toSet()
+            if (selected.size < 2) {
+                EmptyState(
+                    "Select at least two versions",
+                    "Comparison remains hidden until two or more versions are selected.",
+                    "Select first two",
+                ) {
+                    chosenVersions = versions.take(2).map { it.version }.toSet()
+                }
+                return@Column
             }
-            return@Column
-        }
-        val rows =
-            remember(candidate, selected, state.protectedVersions) {
-                candidate?.comparisonRows(selected, state.protectedVersions).orEmpty()
-            }
-        ZephyrPanel(Modifier.fillMaxSize()) {
-            BoxWithConstraints(Modifier.fillMaxSize().padding(metrics.panelPadding)) {
-                val compact = maxWidth < 900.dp * zephyrContentScale()
-                Column(Modifier.fillMaxSize()) {
-                    if (!compact) {
-                        ComparisonTableRow(
-                            values = COMPARISON_HEADERS,
-                            compact = false,
-                            header = true,
-                        )
-                    }
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        items(rows, key = VersionComparisonRow::version) { row ->
+            val rows =
+                remember(candidate, selected, state.protectedVersions) {
+                    candidate?.comparisonRows(selected, state.protectedVersions).orEmpty()
+                }
+            ZephyrPanel(Modifier.fillMaxSize()) {
+                BoxWithConstraints(Modifier.fillMaxSize().padding(metrics.panelPadding)) {
+                    val compact = maxWidth < 900.dp * zephyrContentScale()
+                    Column(Modifier.fillMaxSize()) {
+                        if (!compact) {
                             ComparisonTableRow(
-                                values =
-                                    listOf(
-                                        row.version,
-                                        row.vendor,
-                                        row.installed.yesNo(),
-                                        row.default.yesNo(),
-                                        row.available.yesNo(),
-                                        row.localOnly.yesNo(),
-                                        row.protected.yesNo(),
-                                    ),
-                                compact = compact,
+                                values = COMPARISON_HEADERS,
+                                compact = false,
+                                header = true,
+                                modifier = Modifier.padding(end = 14.dp),
                             )
+                        }
+                        ZephyrLazyScrollPane(
+                            modifier = Modifier.fillMaxSize(),
+                            spacing = 4.dp,
+                        ) {
+                            items(rows, key = VersionComparisonRow::version) { row ->
+                                ComparisonTableRow(
+                                    values =
+                                        listOf(
+                                            row.version,
+                                            row.vendor,
+                                            row.installed.yesNo(),
+                                            row.default.yesNo(),
+                                            row.available.yesNo(),
+                                            row.localOnly.yesNo(),
+                                            row.protected.yesNo(),
+                                        ),
+                                    compact = compact,
+                                )
+                            }
                         }
                     }
                 }
@@ -156,11 +173,12 @@ private fun ComparisonTableRow(
     values: List<String>,
     compact: Boolean,
     header: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     if (compact) {
         if (!header) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp),
+                modifier = modifier.fillMaxWidth().padding(vertical = 7.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(values.first(), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -180,7 +198,7 @@ private fun ComparisonTableRow(
         }
     } else {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp),
+            modifier = modifier.fillMaxWidth().padding(vertical = 7.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

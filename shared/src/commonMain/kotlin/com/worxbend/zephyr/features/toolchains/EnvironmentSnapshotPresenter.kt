@@ -115,7 +115,9 @@ class EnvironmentSnapshotPresenter(
                     failure: Exception,
                 ) {
                     ZephyrLogger.warn("Environment snapshot operation failed.", failure)
-                    mutableState.update { it.copy(error = failure.message ?: "Environment snapshot operation failed.") }
+                    mutableState.update {
+                        it.copy(error = failure.message?.takeIf(String::isNotBlank) ?: "Environment snapshot operation failed.")
+                    }
                 }
             }
         job.invokeOnCompletion { mutableState.update { it.copy(choosing = false, exporting = false) } }

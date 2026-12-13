@@ -90,8 +90,16 @@ fun SdkmanTransaction.withCommands(commands: List<PlannedSdkmanCommand>): Sdkman
     val typedCommands = commands.map(PlannedSdkmanCommand::toTypedCommand)
     return when (this) {
         is SdkmanTransaction.Install -> {
-            (typedCommands.singleOrNull() as? TypedSdkmanCommand.Install)
-                ?.let { SdkmanTransaction.Install(it.candidate, it.version) }
+            when (val single = typedCommands.singleOrNull()) {
+                is TypedSdkmanCommand.Install -> SdkmanTransaction.Install(single.candidate, single.version)
+
+                is TypedSdkmanCommand.Uninstall,
+                is TypedSdkmanCommand.SetDefault,
+                TypedSdkmanCommand.UpdateMetadata,
+                TypedSdkmanCommand.SelfUpdate,
+                null,
+                -> null
+            }
         }
 
         is SdkmanTransaction.BatchInstall -> {
@@ -150,8 +158,16 @@ fun SdkmanTransaction.withCommands(commands: List<PlannedSdkmanCommand>): Sdkman
         }
 
         is SdkmanTransaction.Uninstall -> {
-            (typedCommands.singleOrNull() as? TypedSdkmanCommand.Uninstall)
-                ?.let { SdkmanTransaction.Uninstall(it.candidate, it.version) }
+            when (val single = typedCommands.singleOrNull()) {
+                is TypedSdkmanCommand.Uninstall -> SdkmanTransaction.Uninstall(single.candidate, single.version)
+
+                is TypedSdkmanCommand.Install,
+                is TypedSdkmanCommand.SetDefault,
+                TypedSdkmanCommand.UpdateMetadata,
+                TypedSdkmanCommand.SelfUpdate,
+                null,
+                -> null
+            }
         }
 
         is SdkmanTransaction.BatchUninstall -> {
@@ -172,8 +188,16 @@ fun SdkmanTransaction.withCommands(commands: List<PlannedSdkmanCommand>): Sdkman
         }
 
         is SdkmanTransaction.SetDefault -> {
-            (typedCommands.singleOrNull() as? TypedSdkmanCommand.SetDefault)
-                ?.let { SdkmanTransaction.SetDefault(it.candidate, it.version) }
+            when (val single = typedCommands.singleOrNull()) {
+                is TypedSdkmanCommand.SetDefault -> SdkmanTransaction.SetDefault(single.candidate, single.version)
+
+                is TypedSdkmanCommand.Install,
+                is TypedSdkmanCommand.Uninstall,
+                TypedSdkmanCommand.UpdateMetadata,
+                TypedSdkmanCommand.SelfUpdate,
+                null,
+                -> null
+            }
         }
 
         is SdkmanTransaction.CleanLocalOnly -> {

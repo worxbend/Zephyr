@@ -32,6 +32,7 @@ import kotlin.time.Duration
  */
 internal class SdkmanProcessSession(
     private val isolatedGroup: Boolean = Files.isExecutable(Path.of("/usr/bin/setsid")),
+    private val signalLauncher: (ProcessBuilder) -> Process = ProcessBuilder::start,
     private val launch: (ProcessBuilder) -> Process = ProcessBuilder::start,
 ) {
     private val stopping = AtomicBoolean()
@@ -190,56 +191,75 @@ internal class SdkmanProcessSession(
                                     null
                                 }
                             }
-                        if (running != null) {
-                            runCatchingException { terminate(running, grouped, descendants) }
-                        }
-                        val drainDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DRAIN_TIMEOUT_MILLIS)
-                        pumps.forEach { reader ->
-                            val remaining = drainDeadline - System.nanoTime()
-                            if (remaining > 0) {
-                                reader.join(TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1))
+                        val resumed = AtomicBoolean(false)
+                        try {
+                            if (running != null) {
+                                runCatchingException { terminate(running, grouped, descendants) }
                             }
-                        }
-                        val drainExceeded = pumps.any(Thread::isAlive)
-                        if (running != null) {
-                            closeStreamsAsync(running)
-                        }
-                        failure?.let { error ->
-                            ZephyrLogger.warn(
-                                "SDKMAN process session failed (${error::class.simpleName ?: "Throwable"}).",
-                            )
-                        }
-                        val messages =
-                            buildList {
-                                stderr.text().takeIf(String::isNotBlank)?.let(::add)
-                                if (timedOut) add("Command timed out after $timeout.")
-                                if (stdout.truncated || stderr.truncated) add("Command output was truncated.")
-                                if (drainExceeded) add("Command output draining exceeded its cleanup deadline.")
-                                if (stdout.readFailed || stderr.readFailed) {
-                                    add("Command output could not be read completely.")
+                            val drainDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DRAIN_TIMEOUT_MILLIS)
+                            for (reader in pumps) {
+                                val remaining = drainDeadline - System.nanoTime()
+                                if (remaining <= 0L) break
+                                try {
+                                    reader.join(TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1L))
+                                } catch (_: InterruptedException) {
+                                    Thread.currentThread().interrupt()
+                                    break
                                 }
-                                if (failure != null) add("Command could not be launched or completed.")
                             }
-                        val outputIncomplete =
-                            stdout.truncated ||
-                                stderr.truncated ||
-                                drainExceeded ||
-                                stdout.readFailed ||
-                                stderr.readFailed
-                        stopped.complete(Unit)
-                        val fatalFailure = failure?.takeIf { it !is Exception }
-                        if (fatalFailure != null) {
-                            continuation.resumeWithException(fatalFailure)
-                        } else {
-                            continuation.resume(
-                                SdkmanCommandResult(
-                                    exitCode = if (timedOut) -1 else exitCode,
-                                    stdout = stdout.text(),
-                                    stderr = messages.joinToString("\n"),
-                                    timedOut = timedOut,
-                                    outputIncomplete = outputIncomplete,
-                                ),
-                            )
+                        } catch (cleanupFailure: Throwable) {
+                            if (failure == null) {
+                                failure = cleanupFailure
+                            }
+                        } finally {
+                            val drainExceeded = pumps.any(Thread::isAlive)
+                            try {
+                                if (running != null) {
+                                    closeStreamsAsync(running)
+                                }
+                                failure?.let { error ->
+                                    runCatchingException {
+                                        ZephyrLogger.warn(
+                                            "SDKMAN process session failed (${error::class.simpleName ?: "Throwable"}).",
+                                        )
+                                    }
+                                }
+                            } finally {
+                                val messages =
+                                    buildList {
+                                        stderr.text().takeIf(String::isNotBlank)?.let(::add)
+                                        if (timedOut) add("Command timed out after $timeout.")
+                                        if (stdout.truncated || stderr.truncated) add("Command output was truncated.")
+                                        if (drainExceeded) add("Command output draining exceeded its cleanup deadline.")
+                                        if (stdout.readFailed || stderr.readFailed) {
+                                            add("Command output could not be read completely.")
+                                        }
+                                        if (failure != null) add("Command could not be launched or completed.")
+                                    }
+                                val outputIncomplete =
+                                    stdout.truncated ||
+                                        stderr.truncated ||
+                                        drainExceeded ||
+                                        stdout.readFailed ||
+                                        stderr.readFailed
+                                stopped.complete(Unit)
+                                if (resumed.compareAndSet(false, true)) {
+                                    val fatalFailure = failure?.takeIf { it !is Exception }
+                                    if (fatalFailure != null) {
+                                        continuation.resumeWithException(fatalFailure)
+                                    } else {
+                                        continuation.resume(
+                                            SdkmanCommandResult(
+                                                exitCode = if (timedOut) -1 else exitCode,
+                                                stdout = stdout.text(),
+                                                stderr = messages.joinToString("\n"),
+                                                timedOut = timedOut,
+                                                outputIncomplete = outputIncomplete,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -268,14 +288,14 @@ internal class SdkmanProcessSession(
         try {
             val handles = observed.toMutableSet()
             runCatchingException { running.toHandle().descendants().use { it.forEach(handles::add) } }
-            if (grouped) runCatchingException { signalGroup(running.pid(), "TERM") }
+            if (grouped) runCatchingException { signalGroup(running.pid(), GroupSignal.Term) }
             handles.forEach { runCatchingException { it.destroy() } }
             // Process.destroy may close pipes in the calling thread. ProcessHandle
             // signals only; pipe closing belongs to the separate bounded drain path.
             runCatchingException { running.toHandle().destroy() }
             // Fixed grace, not an unbounded waitFor()/stream-handler stop().
             waitBounded(running, TERMINATE_GRACE_MILLIS)
-            if (grouped) runCatchingException { signalGroup(running.pid(), "KILL") }
+            if (grouped) runCatchingException { signalGroup(running.pid(), GroupSignal.Kill) }
             handles.forEach { runCatchingException { if (it.isAlive) it.destroyForcibly() } }
             runCatchingException { if (running.isAlive) running.toHandle().destroyForcibly() }
             waitBounded(running, TERMINATE_GRACE_MILLIS)
@@ -316,20 +336,21 @@ internal class SdkmanProcessSession(
 
     private fun signalGroup(
         pid: Long,
-        signal: String,
+        signal: GroupSignal,
     ) {
+        if (pid <= 1L) return
         val finished = CountDownLatch(1)
         thread(name = "zephyr-process-signal", isDaemon = true) {
             try {
                 runCatchingException {
                     val builder =
-                        ProcessBuilder("/bin/kill", "-$signal", "--", "-$pid")
+                        ProcessBuilder("/bin/kill", "-${signal.killArgument}", "--", "-$pid")
                             .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                             .redirectError(ProcessBuilder.Redirect.DISCARD)
                     if (DEV_NULL_FILE.canRead()) {
                         builder.redirectInput(DEV_NULL_FILE)
                     }
-                    val kill = builder.start()
+                    val kill = signalLauncher(builder)
                     try {
                         if (!kill.waitFor(SIGNAL_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) kill.destroyForcibly()
                     } finally {
@@ -369,6 +390,13 @@ internal class SdkmanProcessSession(
                 }
             }
         }
+}
+
+private enum class GroupSignal(
+    val killArgument: String,
+) {
+    Term("TERM"),
+    Kill("KILL"),
 }
 
 private sealed interface ProcessSlot {

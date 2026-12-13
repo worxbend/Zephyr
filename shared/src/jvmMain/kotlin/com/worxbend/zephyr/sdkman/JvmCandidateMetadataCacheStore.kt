@@ -7,22 +7,20 @@ import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.storage.AtomicDocumentStore
-import com.worxbend.zephyr.storage.deleteTemporaryFileSafely
-import com.worxbend.zephyr.storage.ownerOnly
+import com.worxbend.zephyr.storage.createOwnerOnlyDirectory
+import com.worxbend.zephyr.storage.resolveValidatedParentDirectory
 import com.worxbend.zephyr.storage.resolveXdgDirectory
-import com.worxbend.zephyr.storage.syncDirectoryBestEffort
+import com.worxbend.zephyr.storage.writeFileAtomically
 import kotlinx.coroutines.CancellationException
+import java.net.URI
+import java.net.URISyntaxException
 import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
-import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 import java.util.Base64
 
 interface CandidateMetadataCacheStore {
@@ -63,44 +61,30 @@ internal class JvmCandidateMetadataCacheStore(
         }
 
     override fun save(items: List<CandidateCatalogItem>) {
-        var temporary: Path? = null
-        var primaryFailure: Throwable? = null
         try {
             val content = renderCandidateCache(CandidateMetadataCache(clock(), items)).toByteArray(StandardCharsets.UTF_8)
             require(content.size <= MAX_CANDIDATE_CACHE_BYTES) { "Candidate metadata cache is too large." }
             val destination = path.toAbsolutePath().normalize()
             val parent = requireNotNull(destination.parent) { "Cache path has no parent directory." }
             val resolvedParent = requireNotNull(validateCacheParent(parent, create = true)) { "Unsafe cache directory." }
-            val resolvedDestination = resolvedParent.resolve(destination.fileName)
-            temporary = Files.createTempFile(resolvedParent, ".zephyr-catalog-", ".tmp")
-            ownerOnly(temporary, directory = false)
-            FileChannel
-                .open(
-                    temporary,
-                    StandardOpenOption.WRITE,
-                    StandardOpenOption.TRUNCATE_EXISTING,
-                    NOFOLLOW_LINKS,
-                ).use { channel ->
-                    val bytes = ByteBuffer.wrap(content)
-                    while (bytes.hasRemaining()) channel.write(bytes)
-                    channel.force(true)
-                }
-            require(validateCacheParent(parent, create = false) == resolvedParent) { "Unsafe cache directory." }
             // Replace the directory entry itself, never open/truncate its target.
             // No non-atomic fallback: unsupported/failed replacement keeps old data.
-            replace(temporary, resolvedDestination)
-            syncDirectoryBestEffort(resolvedParent)
+            writeFileAtomically(
+                resolvedDirectory = resolvedParent,
+                fileName = destination.fileName,
+                bytes = content,
+                temporaryPrefix = ".zephyr-catalog-",
+                move = replace,
+                deleteTemporary = deleteTemporary,
+                beforeMove = {
+                    require(validateCacheParent(parent, create = false) == resolvedParent) { "Unsafe cache directory." }
+                },
+            )
         } catch (exception: CancellationException) {
-            primaryFailure = exception
             throw exception
         } catch (exception: Exception) {
-            primaryFailure = exception
             ZephyrLogger.warn("Candidate metadata cache could not be safely replaced; previous cache retained.", exception)
-        } catch (failure: Throwable) {
-            primaryFailure = failure
-            throw failure
-        } finally {
-            temporary?.let { deleteTemporaryFileSafely(it, primaryFailure, deleteTemporary) }
+            exception.suppressed.firstOrNull { it !is Exception }?.let { throw it }
         }
     }
 }
@@ -108,46 +92,14 @@ internal class JvmCandidateMetadataCacheStore(
 internal fun validateCacheParent(
     parent: Path,
     create: Boolean,
-    createDirectory: (Path) -> Path = Files::createDirectory,
-): Path? {
-    requireNotNull(parent.root) { "Cache parent path must be absolute." }
-    if (Files.exists(parent, NOFOLLOW_LINKS)) {
-        require(Files.isDirectory(parent, NOFOLLOW_LINKS) && !Files.isSymbolicLink(parent)) {
-            "Unsafe cache directory."
-        }
-        return parent.toRealPath()
-    }
-    if (!create) return null
-
-    var existing: Path? = parent
-    val missingComponents = ArrayDeque<Path>()
-    while (existing != null && !Files.exists(existing, NOFOLLOW_LINKS)) {
-        val fileName = existing.fileName ?: break
-        missingComponents.addFirst(fileName)
-        existing = existing.parent
-    }
-    val existingAnchor = requireNotNull(existing) { "Cache parent path must be absolute." }
-    require(!Files.isSymbolicLink(existingAnchor) && Files.isDirectory(existingAnchor, NOFOLLOW_LINKS)) {
-        "Unsafe cache directory."
-    }
-    val base = existingAnchor.toRealPath()
-    require(Files.isDirectory(base, NOFOLLOW_LINKS)) { "Unsafe cache directory." }
-
-    var current = base
-    for (component in missingComponents) {
-        current = current.resolve(component)
-        try {
-            createDirectory(current)
-            ownerOnly(current, directory = true)
-        } catch (_: FileAlreadyExistsException) {
-            // Another thread or process created this component concurrently; validate it below.
-        }
-        require(Files.isDirectory(current, NOFOLLOW_LINKS) && !Files.isSymbolicLink(current)) {
-            "Unsafe cache directory."
-        }
-    }
-    return current
-}
+    createDirectory: (Path) -> Path = ::createOwnerOnlyDirectory,
+): Path? =
+    resolveValidatedParentDirectory(
+        directory = parent,
+        create = create,
+        createDirectory = createDirectory,
+        fail = { message -> throw IllegalArgumentException(message) },
+    )
 
 internal fun renderCandidateCache(cache: CandidateMetadataCache): String =
     buildString {
@@ -186,17 +138,23 @@ internal fun parseCandidateCache(content: String): CandidateMetadataCache {
             val name = fields[0].decoded()
             require(isValidSdkmanCandidateName(name)) { "Invalid candidate name in cache." }
             val displayName = fields[1].decoded()
-            require(displayName.isNotBlank()) { "Candidate display name must not be blank." }
+            require(displayName.isNotBlank() && !displayName.containsControlCharacters()) {
+                "Candidate display name must not be blank or contain control characters."
+            }
             val stableVersion = fields[2].decodedNullable()
             require(stableVersion?.containsControlCharacters() != true) {
                 "Candidate stable version contains control characters."
+            }
+            val websiteUrl = fields[4].decodedNullable()
+            require(websiteUrl == null || isValidCachedWebsiteUrl(websiteUrl)) {
+                "Candidate website URL is invalid."
             }
             CandidateCatalogItem(
                 name = name,
                 displayName = displayName,
                 stableVersion = stableVersion,
                 description = fields[3].decodedNullable(),
-                websiteUrl = fields[4].decodedNullable(),
+                websiteUrl = websiteUrl,
                 kind = CandidateKind.valueOf(fields[5]),
                 isInstalled = false,
             )
@@ -226,6 +184,27 @@ private fun String.decoded(): String {
 }
 
 private fun String.decodedNullable(): String? = if (this == "-") null else decoded()
+
+private fun isValidCachedWebsiteUrl(url: String): Boolean {
+    if (url.containsControlCharacters() || url.any(Char::isWhitespace)) return false
+    val schemePrefix =
+        when {
+            url.startsWith("https://") -> "https://"
+            url.startsWith("http://") -> "http://"
+            else -> return false
+        }
+    val remainder = url.removePrefix(schemePrefix)
+    val authority = remainder.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (authority.isEmpty()) return false
+    val uri =
+        try {
+            URI(url)
+        } catch (_: URISyntaxException) {
+            return false
+        }
+    val scheme = uri.scheme
+    return (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+}
 
 private const val MAX_CANDIDATE_CACHE_BYTES = 8 * 1_024 * 1_024
 

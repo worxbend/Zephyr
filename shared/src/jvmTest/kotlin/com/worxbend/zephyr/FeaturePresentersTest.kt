@@ -254,4 +254,26 @@ class FeaturePresentersTest {
             assertFalse(toolchain.state.value.busy)
             assertFalse(workspaces.state.value.loading)
         }
+
+    @Test
+    fun blankExceptionMessagesUseFallbackErrorsInSnapshotAndToolchainPresenters() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val failingSnapshots =
+                object : com.worxbend.zephyr.data.EnvironmentSnapshotService by ports.snapshots {
+                    override suspend fun chooseAndRead() = throw IllegalStateException("   ")
+                }
+            val snapshotPresenter = EnvironmentSnapshotPresenter(failingSnapshots, backgroundScope)
+            snapshotPresenter.importRestore()
+            runCurrent()
+            assertEquals("Environment snapshot operation failed.", snapshotPresenter.state.value.error)
+            snapshotPresenter.close()
+
+            ports.chooseProject = { throw IllegalStateException("   ") }
+            val toolchainPresenter = ProjectToolchainPresenter(ports.projects, backgroundScope)
+            toolchainPresenter.chooseDocument()
+            runCurrent()
+            assertEquals("Project toolchain operation failed.", toolchainPresenter.state.value.error)
+            toolchainPresenter.close()
+        }
 }

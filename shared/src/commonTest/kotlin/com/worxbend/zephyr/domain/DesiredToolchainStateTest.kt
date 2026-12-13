@@ -124,9 +124,75 @@ class DesiredToolchainStateTest {
         )
     }
 
+    @Test
+    fun mergesDuplicateCandidatesFiltersInvalidExtrasAndSortsExtrasGlobally() {
+        val desired =
+            DesiredToolchainState(
+                sourceKind = DesiredStateSourceKind.Snapshot,
+                sourceLabel = "Merged baseline",
+                candidates =
+                    listOf(
+                        DesiredCandidateState("java", "21-tem", listOf("17-tem", "21-tem")),
+                        DesiredCandidateState("gradle", "8.14", listOf("8.14")),
+                    ),
+            )
+        val current =
+            listOf(
+                candidate(
+                    "java",
+                    default = "21-tem",
+                    versions =
+                        listOf(
+                            CandidateVersion("21-tem", isInstalled = true, isDefault = true, RemoteAvailability.Available),
+                            CandidateVersion("11-tem", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                            CandidateVersion("current", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                        ),
+                ),
+                candidate(
+                    "java",
+                    default = null,
+                    versions =
+                        listOf(
+                            CandidateVersion("17-tem", isInstalled = true, isDefault = false, RemoteAvailability.LocalOnly),
+                            CandidateVersion("08-tem", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                            CandidateVersion("bad;ver", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                        ),
+                ),
+                candidate(
+                    "../bad-candidate",
+                    default = "1.0",
+                    versions = listOf(CandidateVersion("1.0", isInstalled = true, isDefault = true, RemoteAvailability.Available)),
+                ),
+                candidate(
+                    "gradle",
+                    default = "8.14",
+                    versions = listOf(CandidateVersion("8.14", isInstalled = true, isDefault = true, RemoteAvailability.Available)),
+                ),
+                candidate(
+                    "gradle",
+                    default = "8.10",
+                    versions = listOf(CandidateVersion("8.10", isInstalled = true, isDefault = false, RemoteAvailability.Available)),
+                ),
+            )
+
+        val drift = calculateDesiredStateDrift(desired, current)
+
+        assertEquals(emptyList(), drift.missingVersions)
+        assertEquals(listOf(InstallTarget("gradle", "8.14")), drift.defaultChanges)
+        assertEquals(
+            listOf(
+                InstallTarget("gradle", "8.10"),
+                InstallTarget("java", "08-tem"),
+                InstallTarget("java", "11-tem"),
+            ),
+            drift.extraInstalledVersions,
+        )
+        assertEquals(listOf(InstallTarget("java", "17-tem")), drift.localOnlyDesiredVersions)
+    }
+
     private fun candidate(
         name: String,
-        default: String,
+        default: String?,
         versions: List<CandidateVersion>,
     ) = Candidate(
         name = name,

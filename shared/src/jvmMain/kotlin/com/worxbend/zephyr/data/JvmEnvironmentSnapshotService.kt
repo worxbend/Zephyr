@@ -22,15 +22,17 @@ internal class JvmEnvironmentSnapshotService(
     override suspend fun chooseAndWrite(snapshot: EnvironmentSnapshot): EnvironmentSnapshotExportResult? =
         withContext(Dispatchers.IO) {
             require(snapshot.candidates.isNotEmpty()) { "There are no installed versions or defaults to export." }
+            val payload = renderEnvironmentSnapshot(snapshot)
+            val versionCount = snapshot.candidates.sumOf { it.installedVersions.distinct().size }
             val path =
                 dialogs.chooseSave("Export Zephyr environment snapshot", "environment.zephyr-snapshot", "zephyr-snapshot")
             currentCoroutineContext().ensureActive()
             if (path == null) return@withContext null
-            if (!files.write(path, renderEnvironmentSnapshot(snapshot)) { dialogs.confirmOverwrite(path) }) return@withContext null
+            if (!files.write(path, payload) { dialogs.confirmOverwrite(path) }) return@withContext null
             EnvironmentSnapshotExportResult(
                 fileName = path.fileName.toString(),
                 candidateCount = snapshot.candidates.size,
-                versionCount = snapshot.candidates.sumOf { it.installedVersions.size },
+                versionCount = versionCount,
             )
         }
 }

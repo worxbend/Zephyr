@@ -39,6 +39,7 @@ internal class SecretToolExecutor(
     private val cleanupMillis: Long = 300,
     private val outputLimit: Int = 65_536,
     private val launchProcess: (List<String>) -> Process = { ProcessBuilder(it).start() },
+    private val signalLauncher: (ProcessBuilder) -> Process = ProcessBuilder::start,
 ) {
     init {
         require(timeoutMillis > 0 && cleanupMillis > 0 && outputLimit > 0)
@@ -241,13 +242,15 @@ internal class SecretToolExecutor(
         signal: String,
         deadline: Long,
     ) {
+        if (pid <= 1L) return
         var killer: Process? = null
         try {
             killer =
-                ProcessBuilder("/bin/kill", "-$signal", "--", "-$pid")
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .redirectError(ProcessBuilder.Redirect.DISCARD)
-                    .start()
+                signalLauncher(
+                    ProcessBuilder("/bin/kill", "-$signal", "--", "-$pid")
+                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                        .redirectError(ProcessBuilder.Redirect.DISCARD),
+                )
             val remaining = ((deadline - System.nanoTime()) / 1_000_000).coerceIn(1, 25)
             if (!killer.waitFor(remaining, TimeUnit.MILLISECONDS)) {
                 killer.destroyForcibly()

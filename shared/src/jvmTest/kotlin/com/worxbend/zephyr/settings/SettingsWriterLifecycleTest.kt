@@ -1,12 +1,16 @@
 package com.worxbend.zephyr.settings
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -343,6 +347,241 @@ class SettingsWriterLifecycleTest {
             assertEquals(SettingsCloseResult.Saved(1), longWaiter.await())
             assertEquals(SettingsCloseResult.Saved(1), store.flushAndClose())
         }
+
+    @Test
+    fun closeAfterLoadFailureTerminatesScopeRejectsUpdatesAndReturnsFailed() =
+        runTest {
+            var unreadable = true
+            var loadAttempts = 0
+            var saves = 0
+            val dispatcher = JobTrackingDispatcher(StandardTestDispatcher(testScheduler))
+            val store =
+                AppSettingsStore(
+                    repository(
+                        load = {
+                            loadAttempts++
+                            if (unreadable) error("corrupt") else AppSettings(themePreference = ThemePreference.Dark)
+                        },
+                        save = { saves++ },
+                    ),
+                    dispatcher,
+                )
+            runCurrent()
+
+            val expectedFailed = SettingsSaveStatus.Failed(0, 0, SettingsFailureReason.Load)
+            assertEquals(expectedFailed, store.saveStatus.value)
+            assertScopeActive(dispatcher)
+
+            store.close()
+            runCurrent()
+
+            assertScopeTerminated(dispatcher)
+
+            unreadable = false
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            store.retry()
+            runCurrent()
+
+            assertEquals(AppSettings(), store.state.value)
+            assertEquals(1, loadAttempts)
+            assertEquals(0, saves)
+            assertEquals(SettingsCloseResult.Failed(expectedFailed), store.flushAndClose())
+
+            store.close()
+            runCurrent()
+            assertScopeTerminated(dispatcher)
+        }
+
+    @Test
+    fun closeAfterSaveFailureTerminatesScopeRejectsUpdatesAndReturnsFailed() =
+        runTest {
+            var failSave = true
+            var saveAttempts = 0
+            val dispatcher = JobTrackingDispatcher(StandardTestDispatcher(testScheduler))
+            val store =
+                AppSettingsStore(
+                    repository(save = {
+                        saveAttempts++
+                        if (failSave) error("disk full")
+                    }),
+                    dispatcher,
+                )
+            runCurrent()
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+
+            val expectedFailed = SettingsSaveStatus.Failed(1, 0, SettingsFailureReason.Save)
+            assertEquals(expectedFailed, store.saveStatus.value)
+            assertScopeActive(dispatcher)
+
+            store.close()
+            runCurrent()
+
+            assertScopeTerminated(dispatcher)
+
+            failSave = false
+            store.update { it.copy(uiDensity = UiDensity.Comfortable) }
+            store.retry()
+            runCurrent()
+
+            assertEquals(ThemePreference.Dark, store.state.value.themePreference)
+            assertEquals(UiDensity.Compact, store.state.value.uiDensity)
+            assertEquals(1, saveAttempts)
+            assertEquals(SettingsCloseResult.Failed(expectedFailed), store.flushAndClose())
+        }
+
+    @Test
+    fun closeAfterTransformFailureTerminatesScopeRejectsUpdatesAndReturnsFailed() =
+        runTest {
+            var saves = 0
+            val dispatcher = JobTrackingDispatcher(StandardTestDispatcher(testScheduler))
+            val store =
+                AppSettingsStore(
+                    repository(save = { saves++ }),
+                    dispatcher,
+                )
+            runCurrent()
+
+            store.update { error("invalid transform") }
+            runCurrent()
+
+            val expectedFailed = SettingsSaveStatus.Failed(0, 0, SettingsFailureReason.Transform)
+            assertEquals(expectedFailed, store.saveStatus.value)
+            assertScopeActive(dispatcher)
+
+            store.close()
+            runCurrent()
+
+            assertScopeTerminated(dispatcher)
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            store.retry()
+            runCurrent()
+
+            assertEquals(AppSettings(), store.state.value)
+            assertEquals(0, saves)
+            assertEquals(expectedFailed, store.saveStatus.value)
+            assertEquals(SettingsCloseResult.Failed(expectedFailed), store.flushAndClose())
+        }
+
+    @Test
+    fun concurrentFlushAndCloseReceivesFailedAndTerminatesScopeWhenCloseIsCalledDuringFailingSave() =
+        runTest {
+            val saveGate = CompletableDeferred<Unit>()
+            var failSave = true
+            var saveAttempts = 0
+            val dispatcher = JobTrackingDispatcher(StandardTestDispatcher(testScheduler))
+            val store =
+                AppSettingsStore(
+                    repository(save = {
+                        saveAttempts++
+                        saveGate.await()
+                        if (failSave) error("injected save failure")
+                    }),
+                    dispatcher,
+                )
+            runCurrent()
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+            assertEquals(SettingsSaveStatus.Saving(1, 0), store.saveStatus.value)
+
+            val firstWaiter = async { store.flushAndClose() }
+            runCurrent()
+            assertFalse(firstWaiter.isCompleted)
+
+            store.close()
+            val secondWaiter = async { store.flushAndClose() }
+            runCurrent()
+            assertFalse(firstWaiter.isCompleted)
+            assertFalse(secondWaiter.isCompleted)
+
+            saveGate.complete(Unit)
+            runCurrent()
+
+            val expectedFailed = SettingsSaveStatus.Failed(1, 0, SettingsFailureReason.Save)
+            assertEquals(SettingsCloseResult.Failed(expectedFailed), firstWaiter.await())
+            assertEquals(SettingsCloseResult.Failed(expectedFailed), secondWaiter.await())
+            assertScopeTerminated(dispatcher)
+
+            failSave = false
+            store.update { it.copy(uiDensity = UiDensity.Comfortable) }
+            store.retry()
+            runCurrent()
+
+            assertEquals(1, saveAttempts)
+            assertEquals(UiDensity.Compact, store.state.value.uiDensity)
+            assertEquals(SettingsCloseResult.Failed(expectedFailed), store.flushAndClose())
+        }
+
+    @Test
+    fun flushAndCloseAfterFailureWithoutCloseKeepsScopeAliveForRetry() =
+        runTest {
+            var failSave = true
+            var durable = AppSettings()
+            val dispatcher = JobTrackingDispatcher(StandardTestDispatcher(testScheduler))
+            val store =
+                AppSettingsStore(
+                    repository(save = { settings ->
+                        if (failSave) error("transient failure")
+                        durable = settings
+                    }),
+                    dispatcher,
+                )
+            runCurrent()
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+            val expectedFailed = SettingsSaveStatus.Failed(1, 0, SettingsFailureReason.Save)
+            assertEquals(SettingsCloseResult.Failed(expectedFailed), store.flushAndClose())
+            assertScopeActive(dispatcher)
+
+            failSave = false
+            store.retry()
+            runCurrent()
+            assertEquals(SettingsCloseResult.Saved(1), store.flushAndClose())
+            assertEquals(ThemePreference.Dark, durable.themePreference)
+            assertScopeTerminated(dispatcher)
+        }
+
+    private fun assertScopeActive(dispatcher: JobTrackingDispatcher) {
+        assertTrue(dispatcher.parentJobs.isNotEmpty(), "Expected store actor scope job to be captured.")
+        assertTrue(dispatcher.parentJobs.any { it.isActive }, "Expected store actor scope to remain active.")
+    }
+
+    private fun assertScopeTerminated(dispatcher: JobTrackingDispatcher) {
+        assertTrue(dispatcher.dispatchedJobs.isNotEmpty(), "Expected store actor jobs to be captured.")
+        assertTrue(dispatcher.parentJobs.isNotEmpty(), "Expected store actor scope job to be captured.")
+        assertTrue(
+            dispatcher.dispatchedJobs.all { !it.isActive && it.isCompleted },
+            "Expected all store actor coroutines to complete cleanly.",
+        )
+        assertTrue(
+            dispatcher.parentJobs.all { !it.isActive && it.isCancelled && it.isCompleted },
+            "Expected store actor scope to be cancelled cleanly.",
+        )
+    }
+
+    private class JobTrackingDispatcher(
+        private val delegate: CoroutineDispatcher,
+    ) : CoroutineDispatcher() {
+        val dispatchedJobs = mutableListOf<Job>()
+        val parentJobs = mutableListOf<Job>()
+
+        override fun dispatch(
+            context: CoroutineContext,
+            block: Runnable,
+        ) {
+            context[Job]?.let { job ->
+                if (dispatchedJobs.none { it === job }) dispatchedJobs += job
+                job.parent?.let { parent ->
+                    if (parentJobs.none { it === parent }) parentJobs += parent
+                }
+            }
+            delegate.dispatch(context, block)
+        }
+    }
 
     private fun repository(
         load: suspend () -> AppSettings = { AppSettings() },

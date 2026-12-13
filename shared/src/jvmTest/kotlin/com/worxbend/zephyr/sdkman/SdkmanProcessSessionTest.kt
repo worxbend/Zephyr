@@ -3,11 +3,11 @@ package com.worxbend.zephyr.sdkman
 import com.worxbend.zephyr.awaitPidFile
 import com.worxbend.zephyr.awaitProcessStopped
 import com.worxbend.zephyr.isProcessAlive
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.io.FilterInputStream
@@ -50,12 +50,12 @@ class SdkmanProcessSessionTest {
         runBlocking {
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
-            val launched = AtomicReference<Process?>()
+            val launched = CompletableDeferred<Process>()
             val session =
                 SdkmanProcessSession { builder ->
                     entered.countDown()
                     check(release.await(30, TimeUnit.SECONDS))
-                    builder.start().also { launched.set(it) }
+                    builder.start().also { launched.complete(it) }
                 }
             val job = async(Dispatchers.Default) { session.execute(listOf("/bin/bash", "-c", "sleep 30"), emptyMap(), 30.seconds) }
             try {
@@ -64,13 +64,16 @@ class SdkmanProcessSessionTest {
                 withTimeout(5.seconds) { job.join() }
                 assertTrue(job.isCancelled)
                 assertEquals(1L, release.count, "Cancellation must finish while launch latch is still held")
-                assertEquals(null, launched.get(), "Late process must not have launched before cancellation finished")
+                assertFalse(launched.isCompleted, "Late process must not have launched before cancellation finished")
                 release.countDown()
-                withTimeout(5.seconds) { while (launched.get()?.isAlive != false) delay(10) }
-                assertTrue(launched.get() != null)
+                val process = withTimeout(5.seconds) { launched.await() }
+                assertTrue(process.waitFor(5, TimeUnit.SECONDS), "Late process must be terminated")
+                assertFalse(process.isAlive)
             } finally {
                 release.countDown()
-                launched.get()?.destroyForcibly()
+                if (launched.isCompleted) {
+                    launched.await().destroyForcibly()
+                }
                 job.cancelAndJoin()
             }
         }
@@ -80,26 +83,29 @@ class SdkmanProcessSessionTest {
         runBlocking {
             val release = CountDownLatch(1)
             val entered = CountDownLatch(1)
-            val launched = AtomicReference<Process?>()
+            val launched = CompletableDeferred<Process>()
             try {
                 val started = System.nanoTime()
                 val result =
                     SdkmanProcessSession { builder ->
                         entered.countDown()
                         check(release.await(30, TimeUnit.SECONDS))
-                        builder.start().also { launched.set(it) }
+                        builder.start().also { launched.complete(it) }
                     }.execute(listOf("/bin/bash", "-c", "sleep 30"), emptyMap(), 100.milliseconds)
                 assertEquals(0L, entered.count)
                 assertTrue(result.timedOut)
                 assertEquals(1L, release.count, "Deadline must complete while launch latch is still held")
-                assertEquals(null, launched.get())
+                assertFalse(launched.isCompleted)
                 assertTrue((System.nanoTime() - started) / 1_000_000 < 5_000, "Deadline exceeded its ceiling bound")
                 release.countDown()
-                withTimeout(5.seconds) { while (launched.get()?.isAlive != false) delay(10) }
-                assertTrue(launched.get() != null)
+                val process = withTimeout(5.seconds) { launched.await() }
+                assertTrue(process.waitFor(5, TimeUnit.SECONDS), "Late process must be terminated")
+                assertFalse(process.isAlive)
             } finally {
                 release.countDown()
-                launched.get()?.destroyForcibly()
+                if (launched.isCompleted) {
+                    launched.await().destroyForcibly()
+                }
             }
         }
 
@@ -318,7 +324,7 @@ class SdkmanProcessSessionTest {
             val release = CountDownLatch(1)
             val stdoutClosed = CountDownLatch(1)
             val stderrClosed = CountDownLatch(1)
-            val launched = AtomicReference<Process?>()
+            val launched = CompletableDeferred<Process>()
             try {
                 val result =
                     SdkmanProcessSession { builder ->
@@ -341,7 +347,7 @@ class SdkmanProcessSessionTest {
                                         super.close()
                                     }
                                 },
-                        ).also { launched.set(it) }
+                        ).also { launched.complete(it) }
                     }.execute(listOf("/bin/bash", "-c", "sleep 30"), emptyMap(), 100.milliseconds)
 
                 assertEquals(0L, entered.count)
@@ -350,10 +356,14 @@ class SdkmanProcessSessionTest {
                 release.countDown()
                 assertTrue(stdoutClosed.await(5, TimeUnit.SECONDS), "Late-launch stdout pipe must be closed")
                 assertTrue(stderrClosed.await(5, TimeUnit.SECONDS), "Late-launch stderr pipe must be closed")
-                withTimeout(5.seconds) { while (launched.get()?.isAlive != false) delay(10) }
+                val process = withTimeout(5.seconds) { launched.await() }
+                assertTrue(process.waitFor(5, TimeUnit.SECONDS), "Late-launched process must be terminated")
+                assertFalse(process.isAlive)
             } finally {
                 release.countDown()
-                launched.get()?.destroyForcibly()
+                if (launched.isCompleted) {
+                    launched.await().destroyForcibly()
+                }
             }
         }
 
@@ -556,6 +566,120 @@ class SdkmanProcessSessionTest {
             }
         }
 
+    @Test
+    fun interruptedSupervisorDuringDrainStillClosesStreamsAndResumes() =
+        runBlocking {
+            val releaseRead = CountDownLatch(1)
+            val stdoutClosed = CountDownLatch(1)
+            val stderrClosed = CountDownLatch(1)
+            val launched = AtomicReference<Process?>()
+            try {
+                val result =
+                    withTimeout(10.seconds) {
+                        SdkmanProcessSession(isolatedGroup = false) { builder ->
+                            val delegate = builder.start()
+                            val stalledStdout =
+                                object : InputStream() {
+                                    override fun read(): Int {
+                                        releaseRead.await(10, TimeUnit.SECONDS)
+                                        return -1
+                                    }
+
+                                    override fun read(
+                                        b: ByteArray,
+                                        off: Int,
+                                        len: Int,
+                                    ): Int {
+                                        releaseRead.await(10, TimeUnit.SECONDS)
+                                        return -1
+                                    }
+
+                                    override fun close() {
+                                        stdoutClosed.countDown()
+                                        super.close()
+                                    }
+                                }
+                            val trackedStderr =
+                                object : FilterInputStream(delegate.errorStream) {
+                                    override fun close() {
+                                        stderrClosed.countDown()
+                                        super.close()
+                                    }
+                                }
+                            val interruptingHandle =
+                                object : ProcessHandle by delegate.toHandle() {
+                                    override fun destroy(): Boolean {
+                                        Thread.currentThread().interrupt()
+                                        return delegate.toHandle().destroy()
+                                    }
+                                }
+                            SpyProcess(
+                                delegate = delegate,
+                                customInputStream = stalledStdout,
+                                customErrorStream = trackedStderr,
+                                customHandle = interruptingHandle,
+                            ).also { launched.set(it) }
+                        }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 5.seconds)
+                    }
+
+                assertEquals(0, result.exitCode)
+                assertFalse(result.timedOut)
+                assertTrue(result.outputIncomplete)
+                assertTrue(result.stderr.contains("Command output draining exceeded its cleanup deadline."))
+                assertTrue(stdoutClosed.await(5, TimeUnit.SECONDS), "Stdout pipe must be closed despite supervisor interrupt")
+                assertTrue(stderrClosed.await(5, TimeUnit.SECONDS), "Stderr pipe must be closed despite supervisor interrupt")
+            } finally {
+                releaseRead.countDown()
+                launched.get()?.destroyForcibly()
+            }
+        }
+
+    @Test
+    fun signalGroupSkipsNonPositiveAndInitPids() =
+        runBlocking {
+            for (unsafePid in listOf(-1L, 0L, 1L)) {
+                val capturedSignals = mutableListOf<List<String>>()
+                val result =
+                    SdkmanProcessSession(
+                        isolatedGroup = true,
+                        signalLauncher = { builder ->
+                            synchronized(capturedSignals) {
+                                capturedSignals += builder.command().toList()
+                            }
+                            ProcessBuilder("/bin/true").start()
+                        },
+                    ) { builder ->
+                        SpyProcess(delegate = builder.start(), customPid = unsafePid)
+                    }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 5.seconds)
+
+                assertEquals(0, result.exitCode, result.stderr)
+                assertTrue(capturedSignals.isEmpty(), "Expected no /bin/kill signal for pid=$unsafePid, got $capturedSignals")
+            }
+
+            val capturedValidSignals = mutableListOf<List<String>>()
+            val validResult =
+                SdkmanProcessSession(
+                    isolatedGroup = true,
+                    signalLauncher = { builder ->
+                        synchronized(capturedValidSignals) {
+                            capturedValidSignals += builder.command().toList()
+                        }
+                        ProcessBuilder("/bin/true").start()
+                    },
+                ) { builder ->
+                    SpyProcess(delegate = builder.start(), customPid = 4242L)
+                }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 5.seconds)
+
+            assertEquals(0, validResult.exitCode, validResult.stderr)
+            assertEquals(
+                listOf(
+                    listOf("/bin/kill", "-TERM", "--", "-4242"),
+                    listOf("/bin/kill", "-KILL", "--", "-4242"),
+                ),
+                capturedValidSignals,
+            )
+        }
+
     private class TrackingDescendantHandle(
         private val delegate: ProcessHandle,
         private val destroyed: CountDownLatch,
@@ -606,6 +730,7 @@ class SdkmanProcessSessionTest {
         private val customInputStream: InputStream = delegate.inputStream,
         private val customErrorStream: InputStream = delegate.errorStream,
         private val customHandle: ProcessHandle = delegate.toHandle(),
+        private val customPid: Long? = null,
         private val onWaitFor: ((Long, TimeUnit) -> Boolean)? = null,
     ) : Process() {
         override fun getOutputStream(): OutputStream = customOutputStream
@@ -629,7 +754,7 @@ class SdkmanProcessSessionTest {
 
         override fun isAlive(): Boolean = delegate.isAlive
 
-        override fun pid(): Long = delegate.pid()
+        override fun pid(): Long = customPid ?: delegate.pid()
 
         override fun toHandle(): ProcessHandle = customHandle
     }

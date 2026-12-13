@@ -112,6 +112,30 @@ class StorageInventoryTest {
         assertEquals(first.candidates, second.candidates)
     }
 
+    @Test
+    fun storageTotalMarksLongOverflowAsNonExactWhilePreservingZeroAtMaxBoundary() {
+        val exactBoundary =
+            listOf(
+                entry("java", "21-tem", StorageMeasurement.Exact(Long.MAX_VALUE)),
+                entry("gradle", "8.14", StorageMeasurement.Exact(0)),
+            ).storageTotal()
+        assertEquals(Long.MAX_VALUE, exactBoundary.knownBytes)
+        assertEquals(0, exactBoundary.unknownEntries)
+        assertTrue(exactBoundary.isExact)
+        assertEquals(Long.MAX_VALUE, exactBoundary.exactBytes)
+
+        val overflowed =
+            listOf(
+                entry("java", "21-tem", StorageMeasurement.Exact(Long.MAX_VALUE)),
+                entry("gradle", "8.14", StorageMeasurement.Exact(1)),
+                entry("kotlin", "2.2", StorageMeasurement.Unknown(StorageUnknownReason.Unreadable)),
+            ).storageTotal()
+        assertEquals(Long.MAX_VALUE, overflowed.knownBytes)
+        assertEquals(2, overflowed.unknownEntries)
+        assertFalse(overflowed.isExact)
+        assertNull(overflowed.exactBytes)
+    }
+
     private fun entry(
         candidate: String,
         version: String,

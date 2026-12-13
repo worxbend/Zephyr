@@ -1,14 +1,17 @@
 package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -19,6 +22,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.domain.BatchItemStatus
@@ -46,132 +52,149 @@ internal fun BatchUninstallScreen(
     var selected by remember { mutableStateOf(emptySet<String>()) }
     val effectiveSelected = remember(selected, eligibleIdSet) { selected.intersect(eligibleIdSet) }
 
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
-    ) {
-        PageTitle(
-            "Batch Uninstall",
-            "Remove selected non-default, unprotected versions with one reviewed transaction.",
-        )
-        if (items.isEmpty()) {
-            EmptyState(
-                "No installed versions",
-                "Install a JDK or SDK version before preparing an uninstall batch.",
-                "Browse SDKs",
-            ) {
-                viewModel.navigate(ZephyrRoute.BrowseSdks)
-            }
-            return@Column
-        }
-        ZephyrRecordLayout(
-            modifier = Modifier.fillMaxWidth(),
-            content = {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ZephyrToolbarButton(
-                        label =
-                            if (effectiveSelected.size == eligible.size && eligible.isNotEmpty()) {
-                                "Clear selection"
-                            } else {
-                                "Select all eligible"
-                            },
-                        onClick = {
-                            selected = if (effectiveSelected.size == eligible.size) emptySet() else eligibleIdSet
-                        },
-                        enabled = eligible.isNotEmpty(),
-                    )
-                    Text(
-                        "${effectiveSelected.size} selected • ${items.size - eligible.size} excluded",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            },
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val progressMaxHeight = maxHeight * 0.28f
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
         ) {
-            ZephyrDestructiveButton(
-                label = "Review uninstall (${effectiveSelected.size})",
-                onClick = {
-                    val targets =
-                        eligible
-                            .filter { "${it.target.candidate}:${it.target.version}" in effectiveSelected }
-                            .map { it.target }
-                    if (targets.isNotEmpty()) {
-                        viewModel.requestTransaction(SdkmanTransaction.BatchUninstall(targets))
+            PageTitle(
+                "Batch Uninstall",
+                "Remove selected non-default, unprotected versions with one reviewed transaction.",
+            )
+            if (items.isEmpty()) {
+                EmptyState(
+                    "No installed versions",
+                    "Install a JDK or SDK version before preparing an uninstall batch.",
+                    "Browse SDKs",
+                ) {
+                    viewModel.navigate(ZephyrRoute.BrowseSdks)
+                }
+                return@Column
+            }
+            ZephyrRecordLayout(
+                modifier = Modifier.fillMaxWidth(),
+                content = {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ZephyrToolbarButton(
+                            label =
+                                if (effectiveSelected.size == eligible.size && eligible.isNotEmpty()) {
+                                    "Clear selection"
+                                } else {
+                                    "Select all eligible"
+                                },
+                            onClick = {
+                                selected = if (effectiveSelected.size == eligible.size) emptySet() else eligibleIdSet
+                            },
+                            enabled = eligible.isNotEmpty(),
+                        )
+                        Text(
+                            "${effectiveSelected.size} selected • ${items.size - eligible.size} excluded",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 },
-                enabled = effectiveSelected.isNotEmpty(),
-            )
-        }
-        if (state.batchUninstallProgress.isNotEmpty()) {
-            ZephyrPanel(Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                ZephyrDestructiveButton(
+                    label = "Review uninstall (${effectiveSelected.size})",
+                    onClick = {
+                        val targets =
+                            eligible
+                                .filter { "${it.target.candidate}:${it.target.version}" in effectiveSelected }
+                                .map { it.target }
+                        if (targets.isNotEmpty()) {
+                            viewModel.requestTransaction(SdkmanTransaction.BatchUninstall(targets))
+                        }
+                    },
+                    enabled = effectiveSelected.isNotEmpty(),
+                )
+            }
+            if (state.batchUninstallProgress.isNotEmpty()) {
+                ZephyrPanel(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
-                    PanelHeading("Batch progress", "Sequential uninstall results")
-                    state.batchUninstallProgress.forEach { item ->
-                        ZephyrRecordLayout(
-                            modifier = Modifier.fillMaxWidth(),
-                            content = {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    itemVerticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Badge(item.status.label, batchStatusTone(item.status))
-                                    Text("${item.target.candidate} ${item.target.version}")
-                                }
-                            },
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        PanelHeading("Batch progress", "Sequential uninstall results")
+                        Column(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = progressMaxHeight)
+                                    .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            item.outcome?.let {
-                                Text(
-                                    it,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                            state.batchUninstallProgress.forEach { item ->
+                                ZephyrRecordLayout(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    content = {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            itemVerticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Badge(item.status.label, batchStatusTone(item.status))
+                                            Text("${item.target.candidate} ${item.target.version}")
+                                        }
+                                    },
+                                ) {
+                                    item.outcome?.let {
+                                        Text(
+                                            it,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(metrics.spacing),
-        ) {
-            groupedItems.forEach { (candidate, versions) ->
-                item(key = "header:$candidate") {
-                    Text(candidate, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                }
-                items(versions, key = { "${it.target.candidate}:${it.target.version}" }) { item ->
-                    val id = "${item.target.candidate}:${item.target.version}"
-                    val enabled = item.blockedReason == null
-                    ZephyrPanel(Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(
-                                checked = id in effectiveSelected,
-                                enabled = enabled,
-                                onCheckedChange = { checked ->
-                                    selected = if (checked) effectiveSelected + id else effectiveSelected - id
-                                },
-                            )
-                            CandidateIcon(item.kind)
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(item.target.version, fontWeight = FontWeight.SemiBold)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                                ) {
-                                    Badge("SDKMAN key: ${item.target.candidate}")
-                                    item.blockedReason?.let { Badge(it, BadgeTone.Warning) }
+            ZephyrLazyScrollPane(
+                modifier = Modifier.fillMaxSize(),
+                spacing = metrics.spacing,
+            ) {
+                groupedItems.forEach { (candidate, versions) ->
+                    item(key = "header:$candidate") {
+                        Text(candidate, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    items(versions, key = { "${it.target.candidate}:${it.target.version}" }) { item ->
+                        val id = "${item.target.candidate}:${item.target.version}"
+                        val enabled = item.blockedReason == null
+                        ZephyrPanel(Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = id in effectiveSelected,
+                                    enabled = enabled,
+                                    onCheckedChange = { checked ->
+                                        selected = if (checked) effectiveSelected + id else effectiveSelected - id
+                                    },
+                                )
+                                CandidateIcon(item.kind)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(item.target.version, fontWeight = FontWeight.SemiBold)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                                    ) {
+                                        Badge("SDKMAN key: ${item.target.candidate}")
+                                        item.blockedReason?.let { Badge(it, BadgeTone.Warning) }
+                                    }
                                 }
                             }
                         }

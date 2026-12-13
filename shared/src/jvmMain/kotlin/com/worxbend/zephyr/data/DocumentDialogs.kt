@@ -1,5 +1,7 @@
 package com.worxbend.zephyr.data
 
+import kotlinx.coroutines.CancellationException
+import java.lang.reflect.InvocationTargetException
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JFileChooser
@@ -64,9 +66,20 @@ internal object SwingDocumentDialogs : DocumentDialogs {
     }
 }
 
-internal fun <T> onDocumentEdt(block: () -> T): T {
-    if (SwingUtilities.isEventDispatchThread()) return block()
+internal fun <T> onDocumentEdt(
+    isEdt: () -> Boolean = SwingUtilities::isEventDispatchThread,
+    invokeAndWait: (Runnable) -> Unit = SwingUtilities::invokeAndWait,
+    block: () -> T,
+): T {
+    if (isEdt()) return block()
     val result = AtomicReference<T>()
-    SwingUtilities.invokeAndWait { result.set(block()) }
+    try {
+        invokeAndWait(Runnable { result.set(block()) })
+    } catch (failure: InvocationTargetException) {
+        throw failure.cause ?: failure
+    } catch (interrupted: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw CancellationException("Document dialog was interrupted.", interrupted)
+    }
     return result.get()
 }

@@ -91,5 +91,9 @@ class SdkmanTransactionTest {
         assertFailsWith<IllegalArgumentException> {
             SdkmanTransaction.ToolchainActivation("Backend", conflicting)
         }
+        assertEquals(
+            "Plan default steps must target unique candidates.",
+            installThenDefaultPlanViolation(conflicting),
+        )
     }
 }

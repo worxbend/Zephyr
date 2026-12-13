@@ -406,4 +406,56 @@ class ProjectWorkspacesPresenterTest {
                     .isEmpty(),
             )
         }
+
+    @Test
+    fun blankExceptionMessagesUseFallbackErrorsAcrossRefreshPinAndLaunch() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val ref = ProjectWorkspaceReference("/tmp/a/.sdkmanrc", "Project A")
+            val doc = ProjectWorkspaceDocument(ref, "/tmp/a", ports.project)
+            val service =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun readWorkspace(reference: ProjectWorkspaceReference): ProjectWorkspaceDocument =
+                        throw IllegalStateException("   ")
+
+                    override suspend fun chooseWorkspace(): ProjectWorkspaceDocument = throw IllegalStateException("   ")
+                }
+            val terminal =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ) = throw IllegalStateException("   ")
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ) = throw IllegalStateException("   ")
+
+                    override suspend fun launchWorkspaceAsync(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ): TerminalLaunchResult = throw IllegalStateException("   ")
+                }
+            val presenter = ProjectWorkspacesPresenter(service, terminal, backgroundScope)
+
+            presenter.refresh(listOf(ref))
+            runCurrent()
+            assertEquals("The project .sdkmanrc could not be read safely.", presenter.state.value.errors[ref.sdkmanRcPath])
+
+            presenter.pin {}
+            runCurrent()
+            assertEquals(
+                "Unable to pin the selected .sdkmanrc.",
+                presenter.state.value.launchMessages[ProjectWorkspacesPresenter.PIN_WORKSPACE_MESSAGE_KEY],
+            )
+
+            presenter.launch("/tmp/sdkman", doc)
+            runCurrent()
+            assertEquals("Unable to open scoped terminal.", presenter.state.value.launchMessages[ref.sdkmanRcPath])
+            presenter.close()
+        }
 }

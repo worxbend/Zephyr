@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.settings
 
+import com.worxbend.zephyr.data.restoreKeyAfterFailure
 import java.util.prefs.Preferences
 
 /** Storage owns commit ordering; the codec owns representation and validation. */
@@ -57,15 +58,10 @@ internal class PreferencesSettingsPersistence(
         try {
             preferences.put(ACTIVE_KEY, next)
             preferences.flush()
-        } catch (failure: Exception) {
+        } catch (failure: Throwable) {
             // A reported failed commit must continue to read the previous complete snapshot.
             // If rollback durability also fails, a crash can select old OR new, never mixed data.
-            try {
-                if (previous == null) preferences.remove(ACTIVE_KEY) else preferences.put(ACTIVE_KEY, previous)
-                preferences.flush()
-            } catch (rollbackFailure: Exception) {
-                failure.addSuppressed(rollbackFailure)
-            }
+            preferences.restoreKeyAfterFailure(ACTIVE_KEY, previous, failure)
             throw failure
         }
     }

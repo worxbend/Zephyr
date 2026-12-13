@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +54,7 @@ internal class JvmProxyConfigurationService(
         newPassword: String?,
     ): ProxySaveResult {
         configuration.validationError()?.let { return ProxySaveResult(false, it) }
-        if (newPassword != null && newPassword.any(Char::isProxyControlCharacter)) {
+        if (newPassword != null && newPassword.containsControlCharacters()) {
             return ProxySaveResult(false, "Proxy password cannot contain control characters or line breaks.")
         }
         if (!newPassword.isNullOrEmpty() && configuration.host.isBlank()) {
@@ -121,11 +122,11 @@ internal class JvmProxyConfigurationService(
             if (next.pendingCleanup.isNotEmpty()) persist(next.copy(pendingCleanup = emptyList()))
             return ProxySaveResult(true, "Proxy configuration saved.")
         } catch (cancelled: CancellationException) {
-            if (!committed) withContext(NonCancellable) { rollback(previous, previousEncoded, staged) }
+            if (!committed) rollbackBeforeRethrow(cancelled, previous, previousEncoded, staged)
             throw cancelled
         } catch (failure: Exception) {
             logProxyFailure(if (committed) "save-post-commit-cleanup" else "save-commit", failure)
-            val restored = if (!committed) rollback(previous, previousEncoded, staged) else false
+            val restored = if (!committed) withContext(NonCancellable) { rollback(previous, previousEncoded, staged) } else false
             return ProxySaveResult(
                 false,
                 if (committed) {
@@ -136,6 +137,26 @@ internal class JvmProxyConfigurationService(
                 settingsSaved = committed,
                 recoveryRequired = !restored,
             )
+        } catch (failure: Throwable) {
+            if (!committed) rollbackBeforeRethrow(failure, previous, previousEncoded, staged)
+            throw failure
+        }
+    }
+
+    private suspend fun rollbackBeforeRethrow(
+        primaryFailure: Throwable,
+        previous: Snapshot,
+        previousEncoded: String?,
+        staged: ProxyCredentialBinding?,
+    ) {
+        try {
+            withContext(NonCancellable) {
+                rollback(previous, previousEncoded, staged)
+            }
+        } catch (rollbackFailure: Throwable) {
+            if (rollbackFailure !== primaryFailure) {
+                primaryFailure.addSuppressed(rollbackFailure)
+            }
         }
     }
 
@@ -156,6 +177,8 @@ internal class JvmProxyConfigurationService(
                     persist(previous.copy(pendingCleanup = (previous.pendingCleanup + listOfNotNull(staged)).distinct()))
                 }
                 true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (failure: Exception) {
                 logProxyFailure("rollback-preferences", failure)
                 false

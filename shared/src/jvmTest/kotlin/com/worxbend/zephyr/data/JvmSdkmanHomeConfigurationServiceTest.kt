@@ -159,4 +159,30 @@ class JvmSdkmanHomeConfigurationServiceTest {
                 secondHome.deleteRecursively()
             }
         }
+
+    @Test
+    fun rejectsRelativeSdkmanHomeInValidationAndEnvironmentFallback() =
+        runBlocking {
+            val validationError = validateSdkmanHome(Path.of("relative/sdkman"))
+            assertNotNull(validationError)
+            assertTrue(validationError.contains("absolute", ignoreCase = true), validationError)
+
+            val preferences = InMemoryPreferences()
+            preferences.values["custom-sdkman-home"] = "relative/persisted-sdkman"
+            val service = JvmSdkmanHomeConfigurationService(preferences) { null }
+
+            assertEquals(null, service.configuredPath())
+            assertEquals(
+                Path.of("/fallback/home", ".sdkman"),
+                service.resolveHome(environmentSdkmanDir = "relative/sdkman", userHome = "/fallback/home"),
+            )
+            assertEquals(
+                Path.of("/fallback/home", ".sdkman"),
+                service.resolveHome(environmentSdkmanDir = "./.sdkman", userHome = "/fallback/home"),
+            )
+            assertEquals(
+                Path.of("/opt/sdkman"),
+                service.resolveHome(environmentSdkmanDir = "/opt/tools/../sdkman", userHome = "/fallback/home"),
+            )
+        }
 }

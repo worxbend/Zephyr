@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.RecordingDispatcher
 import com.worxbend.zephyr.domain.InstallTarget
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -230,7 +231,7 @@ class JvmTerminalLauncherTest {
         runTest {
             val project = Files.createTempDirectory("zephyr-terminal-async-")
             try {
-                val ioDispatcher = StandardTestDispatcher(testScheduler)
+                val ioDispatcher = RecordingDispatcher(StandardTestDispatcher(testScheduler))
                 var starts = 0
                 val launcher =
                     JvmTerminalLauncher(
@@ -241,7 +242,9 @@ class JvmTerminalLauncherTest {
                         ioDispatcher = ioDispatcher,
                     )
 
+                assertEquals(0, ioDispatcher.dispatchCount)
                 val singleResult = launcher.launchAsync("/tmp/sdkman", "java", "21.0.5-tem")
+                assertEquals(1, ioDispatcher.dispatchCount)
                 val workspaceResult =
                     launcher.launchWorkspaceAsync(
                         sdkmanHome = "/tmp/sdkman",
@@ -251,9 +254,74 @@ class JvmTerminalLauncherTest {
 
                 assertTrue(singleResult.launched)
                 assertTrue(workspaceResult.launched)
+                assertEquals(2, ioDispatcher.dispatchCount)
                 assertEquals(2, starts)
             } finally {
                 project.toFile().deleteRecursively()
             }
         }
+
+    @Test
+    fun rejectsRelativeSdkmanHomeBeforeValidationAndExportsNormalizedAbsolutePath() {
+        val project = Files.createTempDirectory("zephyr-terminal-relative-")
+        try {
+            var validatorCalled = false
+            var started: ProcessBuilder? = null
+            val rejectingLauncher =
+                JvmTerminalLauncher(
+                    terminalCandidates = listOf(File("/bin/true")),
+                    bash = File("/bin/true"),
+                    processStarter = { started = it },
+                    sdkmanHomeValidator = {
+                        validatorCalled = true
+                        null
+                    },
+                )
+
+            val singleRelative = rejectingLauncher.launch("relative/sdkman", "java", "21.0.5-tem")
+            assertFalse(singleRelative.launched)
+            assertTrue(singleRelative.message.contains("absolute", ignoreCase = true), singleRelative.message)
+
+            val workspaceRelative =
+                rejectingLauncher.launchWorkspace(
+                    sdkmanHome = "./.sdkman",
+                    workingDirectory = project.toString(),
+                    targets = listOf(InstallTarget("java", "21.0.5-tem")),
+                )
+            assertFalse(workspaceRelative.launched)
+            assertTrue(workspaceRelative.message.contains("absolute", ignoreCase = true), workspaceRelative.message)
+            assertFalse(validatorCalled, "Relative sdkmanHome must be rejected before calling validator")
+            assertEquals(null, started)
+
+            val validatedPaths = mutableListOf<String>()
+            val startedProcesses = mutableListOf<ProcessBuilder>()
+            val normalizingLauncher =
+                JvmTerminalLauncher(
+                    terminalCandidates = listOf(File("/bin/true")),
+                    bash = File("/bin/true"),
+                    processStarter = { startedProcesses += it },
+                    sdkmanHomeValidator = { path ->
+                        validatedPaths += path
+                        null
+                    },
+                )
+
+            val singleNormalized = normalizingLauncher.launch("/tmp/zephyr-dir/../sdkman", "java", "21.0.5-tem")
+            assertTrue(singleNormalized.launched)
+            val workspaceNormalized =
+                normalizingLauncher.launchWorkspace(
+                    sdkmanHome = "/tmp/zephyr-dir/../sdkman",
+                    workingDirectory = project.toString(),
+                    targets = listOf(InstallTarget("java", "21.0.5-tem")),
+                )
+            assertTrue(workspaceNormalized.launched)
+
+            assertEquals(listOf("/tmp/sdkman", "/tmp/sdkman"), validatedPaths)
+            assertEquals(2, startedProcesses.size)
+            assertEquals("/tmp/sdkman", startedProcesses[0].environment()["SDKMAN_DIR"])
+            assertEquals("/tmp/sdkman", startedProcesses[1].environment()["SDKMAN_DIR"])
+        } finally {
+            project.toFile().deleteRecursively()
+        }
+    }
 }

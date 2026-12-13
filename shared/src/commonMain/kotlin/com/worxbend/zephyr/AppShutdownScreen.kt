@@ -11,7 +11,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.settings.TextScale
@@ -55,7 +57,11 @@ fun AppShutdownScreen(
                     ZephyrProgressIndicator()
                     Text("Stopping tasks and confirming saved settings.")
                 } else {
-                    Text(failure, color = MaterialTheme.colorScheme.error)
+                    Text(
+                        failure,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        color = MaterialTheme.colorScheme.error,
+                    )
                     Text("Task receipts or settings may not be saved. New task admission has stopped.")
                     Button(onClick = onRetry) { Text("Retry shutdown") }
                     Button(onClick = onExitWithoutAcknowledgement) { Text("Exit without confirmation") }

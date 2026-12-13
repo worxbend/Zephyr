@@ -1,10 +1,13 @@
 package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.InMemoryPreferences
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -370,12 +373,131 @@ class JvmProxyConfigurationServiceTest {
             assertFalse(afterClear.pendingCredentialCleanup)
         }
 
+    @Test
+    fun errorBeforeCommitRollsBackStagedSecretAndPreferencesAndRethrows() =
+        runBlocking {
+            val secrets = RecordingProxySecrets()
+            val preferences =
+                flushControlledPreferences { flushNumber ->
+                    // Flushes 1-2: initial save; flush 3: intent; flush 4: commit.
+                    if (flushNumber == 4) {
+                        throw AssertionError("fatal commit error")
+                    }
+                }
+            val service = JvmProxyConfigurationService(preferences, secrets)
+            val original = ProxyConfiguration(true, "old.example.com", 8080, "fixture-user")
+            assertTrue(service.save(original, "synthetic-old").success)
+
+            val failure =
+                assertFailsWith<AssertionError> {
+                    service.save(original.copy(host = "new.example.com"), "synthetic-new")
+                }
+            assertEquals("fatal commit error", failure.message)
+            assertEquals(1, secrets.values.size)
+            assertEquals("old.example.com", service.load().host)
+            assertTrue(service.environment().values.all { ":synthetic-old@" in it })
+        }
+
+    @Test
+    fun errorBeforeCommitAttachesSecondaryRollbackThrowableAsSuppressed() =
+        runBlocking {
+            val secrets = RecordingProxySecrets()
+            val primaryError = AssertionError("primary commit error")
+            val preferences =
+                flushControlledPreferences { flushNumber ->
+                    if (flushNumber == 4) {
+                        secrets.clearError = AssertionError("rollback clear error")
+                        throw primaryError
+                    }
+                }
+            val service = JvmProxyConfigurationService(preferences, secrets)
+            val original = ProxyConfiguration(true, "old.example.com", 8080, "fixture-user")
+            assertTrue(service.save(original, "synthetic-old").success)
+
+            val failure =
+                assertFailsWith<AssertionError> {
+                    service.save(original.copy(host = "new.example.com"), "synthetic-new")
+                }
+            assertEquals("primary commit error", failure.message)
+            assertEquals(listOf("rollback clear error"), primaryError.suppressed.map { it.message })
+        }
+
+    @Test
+    fun exceptionDuringSaveCompletesRollbackEvenWhenCoroutineIsCancelled() =
+        runBlocking {
+            val secrets = RecordingProxySecrets()
+            val commitEntered = CompletableDeferred<Unit>()
+            val releaseCommit = CompletableDeferred<Unit>()
+            val preferences =
+                flushControlledPreferences { flushNumber ->
+                    if (flushNumber == 4) {
+                        commitEntered.complete(Unit)
+                        runBlocking { releaseCommit.await() }
+                        throw java.util.prefs.BackingStoreException("commit failed after cancellation")
+                    }
+                }
+            val service = JvmProxyConfigurationService(preferences, secrets)
+            val original = ProxyConfiguration(true, "old.example.com", 8080, "fixture-user")
+            assertTrue(service.save(original, "synthetic-old").success)
+
+            val job =
+                launch {
+                    service.save(original.copy(host = "new.example.com"), "synthetic-new")
+                }
+            commitEntered.await()
+            job.cancel()
+            releaseCommit.complete(Unit)
+            job.join()
+
+            assertEquals(1, secrets.values.size)
+            assertEquals("old.example.com", service.load().host)
+            assertTrue(service.environment().values.all { ":synthetic-old@" in it })
+        }
+
+    @Test
+    fun cancellationThrownInsideRollbackPreferencesIsRethrownRatherThanSwallowed() =
+        runBlocking {
+            val secrets = RecordingProxySecrets()
+            val preferences =
+                flushControlledPreferences { flushNumber ->
+                    when (flushNumber) {
+                        4 -> throw java.util.prefs.BackingStoreException("commit failure")
+                        6 -> throw CancellationException("rollback cancelled")
+                    }
+                }
+            val service = JvmProxyConfigurationService(preferences, secrets)
+            val original = ProxyConfiguration(true, "old.example.com", 8080, "fixture-user")
+            assertTrue(service.save(original, "synthetic-old").success)
+
+            val failure =
+                assertFailsWith<CancellationException> {
+                    service.save(original.copy(host = "new.example.com"), "synthetic-new")
+                }
+            assertEquals("rollback cancelled", failure.message)
+        }
+
+    private fun flushControlledPreferences(onFlush: (Int) -> Unit): InMemoryPreferences {
+        var lastSeenFlush = 0
+        lateinit var preferences: InMemoryPreferences
+        preferences =
+            InMemoryPreferences(
+                failure = {
+                    if (preferences.flushCalls != lastSeenFlush) {
+                        lastSeenFlush = preferences.flushCalls
+                        onFlush(lastSeenFlush)
+                    }
+                },
+            )
+        return preferences
+    }
+
     private class RecordingProxySecrets(
         private val canWrite: Boolean = true,
     ) : ProxySecretStore {
         val values = mutableMapOf<ProxyCredentialBinding, String>()
         var lookupOverride: ProxySecretLookup? = null
         var clearDoesNothing = false
+        var clearError: Throwable? = null
         var writeAppliedButFailed = false
         var writeGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         val writeEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -400,6 +522,7 @@ class JvmProxyConfigurationServiceTest {
         }
 
         override suspend fun clear(binding: ProxyCredentialBinding): ProxySecretMutation {
+            clearError?.let { throw it }
             if (!clearDoesNothing) values.remove(binding)
             return ProxySecretMutation.Succeeded
         }

@@ -6,15 +6,16 @@ import com.worxbend.zephyr.isProcessAlive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
+import java.util.stream.Stream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -191,7 +192,7 @@ class SecretToolProxyStoreTest {
                 withExecutable("exec sleep 30") { executable ->
                     val entered = CompletableDeferred<Unit>()
                     val release = CountDownLatch(1)
-                    val child = AtomicReference<Process>()
+                    val launched = CompletableDeferred<Process>()
                     val executor =
                         SecretToolExecutor(
                             timeoutMillis = if (cancel) 20_000 else 100,
@@ -199,7 +200,7 @@ class SecretToolProxyStoreTest {
                             launchProcess = { command ->
                                 entered.complete(Unit)
                                 check(release.await(30, TimeUnit.SECONDS))
-                                ProcessBuilder(command).start().also { child.set(it) }
+                                ProcessBuilder(command).start().also { launched.complete(it) }
                             },
                         )
                     try {
@@ -214,19 +215,17 @@ class SecretToolProxyStoreTest {
                             job.join()
                         }
                         assertEquals(1L, release.count, "Blocked OS launch must still be held when caller completes")
-                        assertEquals(null, child.get(), "Late child must not have started before caller completed")
+                        assertFalse(launched.isCompleted, "Late child must not have started before caller completed")
                         assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000, "Blocked OS launch delayed completion")
                         release.countDown()
-                        withTimeout(5.seconds) {
-                            while (child.get()?.isAlive != false) {
-                                delay(10)
-                            }
-                        }
-                        assertTrue(child.get() != null)
-                        assertFalse(child.get().isAlive, "Child launched after cancellation/deadline survived")
+                        val process = withTimeout(5.seconds) { launched.await() }
+                        assertTrue(process.waitFor(5, TimeUnit.SECONDS), "Child launched after cancellation/deadline survived")
+                        assertFalse(process.isAlive, "Child launched after cancellation/deadline survived")
                     } finally {
                         release.countDown()
-                        child.get()?.destroyForcibly()
+                        if (launched.isCompleted) {
+                            launched.await().destroyForcibly()
+                        }
                     }
                 }
             }
@@ -275,6 +274,80 @@ class SecretToolProxyStoreTest {
                 assertTrue(elapsedMillis < 2_000, "Daemon Error should fail promptly, took ${elapsedMillis}ms")
             }
         }
+
+    @Test
+    fun signalGroupSkipsNonPositiveAndInitPids() =
+        runBlocking {
+            withExecutable("printf 'ok\\n'") { executable ->
+                for (unsafePid in listOf(-1L, 0L, 1L)) {
+                    val capturedSignals = mutableListOf<List<String>>()
+                    val executor =
+                        SecretToolExecutor(
+                            timeoutMillis = 5_000,
+                            cleanupMillis = 200,
+                            launchProcess = { command -> PidOverrideProcess(ProcessBuilder(command).start(), unsafePid) },
+                            signalLauncher = { builder ->
+                                synchronized(capturedSignals) {
+                                    capturedSignals += builder.command().toList()
+                                }
+                                ProcessBuilder("/bin/true").start()
+                            },
+                        )
+
+                    val result = assertIs<SecretToolResult.Completed>(executor.execute(executable.toFile(), listOf("lookup")))
+                    assertEquals(0, result.exitCode)
+                    assertTrue(capturedSignals.isEmpty(), "Expected no /bin/kill signal for pid=$unsafePid, got $capturedSignals")
+                }
+
+                val capturedValidSignals = mutableListOf<List<String>>()
+                val validExecutor =
+                    SecretToolExecutor(
+                        timeoutMillis = 5_000,
+                        cleanupMillis = 200,
+                        launchProcess = { command -> PidOverrideProcess(ProcessBuilder(command).start(), 4242L) },
+                        signalLauncher = { builder ->
+                            synchronized(capturedValidSignals) {
+                                capturedValidSignals += builder.command().toList()
+                            }
+                            ProcessBuilder("/bin/true").start()
+                        },
+                    )
+                val validResult = assertIs<SecretToolResult.Completed>(validExecutor.execute(executable.toFile(), listOf("lookup")))
+                assertEquals(0, validResult.exitCode)
+                assertEquals(
+                    listOf(
+                        listOf("/bin/kill", "-TERM", "--", "-4242"),
+                        listOf("/bin/kill", "-KILL", "--", "-4242"),
+                    ),
+                    capturedValidSignals,
+                )
+            }
+        }
+
+    private class PidOverrideProcess(
+        private val delegate: Process,
+        private val overriddenPid: Long,
+    ) : Process() {
+        override fun getOutputStream(): OutputStream = delegate.outputStream
+
+        override fun getInputStream(): InputStream = delegate.inputStream
+
+        override fun getErrorStream(): InputStream = delegate.errorStream
+
+        override fun waitFor(): Int = delegate.waitFor()
+
+        override fun exitValue(): Int = delegate.exitValue()
+
+        override fun destroy() = delegate.destroy()
+
+        override fun destroyForcibly(): Process = delegate.destroyForcibly()
+
+        override fun isAlive(): Boolean = delegate.isAlive
+
+        override fun pid(): Long = overriddenPid
+
+        override fun descendants(): Stream<ProcessHandle> = delegate.descendants()
+    }
 
     private suspend fun withExecutable(
         body: String,

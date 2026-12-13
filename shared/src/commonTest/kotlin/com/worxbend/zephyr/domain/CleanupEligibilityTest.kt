@@ -97,4 +97,31 @@ class CleanupEligibilityTest {
         assertEquals(CleanupBlockReason.NotInstalledLocalOnly, badVersionsResult.blockedReasons["7.6;rm"])
         assertEquals(CleanupBlockReason.NotInstalledLocalOnly, badVersionsResult.blockedReasons["current"])
     }
+
+    @Test
+    fun duplicateInstalledEntriesFailClosedAcrossAllMatchingRecords() {
+        val duplicated =
+            candidate.copy(
+                defaultVersion = null,
+                installedVersions =
+                    listOf(
+                        CandidateVersion("7.6", isInstalled = true, isDefault = true, RemoteAvailability.LocalOnly),
+                        CandidateVersion("7.6", isInstalled = true, isDefault = false, RemoteAvailability.LocalOnly),
+                        CandidateVersion("8.0", isInstalled = false, isDefault = false, RemoteAvailability.LocalOnly),
+                        CandidateVersion("8.0", isInstalled = true, isDefault = false, RemoteAvailability.LocalOnly),
+                        CandidateVersion("8.1", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                        CandidateVersion("8.1", isInstalled = true, isDefault = false, RemoteAvailability.LocalOnly),
+                        CandidateVersion("8.2", isInstalled = true, isDefault = false, RemoteAvailability.LocalOnly),
+                        CandidateVersion("8.2", isInstalled = true, isDefault = false, RemoteAvailability.LocalOnly),
+                    ),
+                localOnlyVersions = listOf("7.6", "8.0", "8.1", "8.2"),
+            )
+
+        val result = cleanupEligibility(duplicated, emptySet(), evidenceTrusted = true)
+
+        assertEquals(listOf("8.2"), result.eligibleVersions)
+        assertEquals(CleanupBlockReason.Default, result.blockedReasons["7.6"])
+        assertEquals(CleanupBlockReason.NotInstalledLocalOnly, result.blockedReasons["8.0"])
+        assertEquals(CleanupBlockReason.NotInstalledLocalOnly, result.blockedReasons["8.1"])
+    }
 }

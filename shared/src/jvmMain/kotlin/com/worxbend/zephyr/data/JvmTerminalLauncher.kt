@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 
@@ -49,7 +50,10 @@ internal class JvmTerminalLauncher(
         if (!isValidSdkmanCandidateName(candidate) || !isValidSdkmanVersion(version)) {
             return TerminalLaunchResult(false, "Candidate or version is not a valid SDKMAN identifier.")
         }
-        sdkmanHomeValidator(sdkmanHome)?.let { violation ->
+        val normalizedSdkmanHome =
+            normalizeAbsoluteSdkmanHome(sdkmanHome)
+                ?: return TerminalLaunchResult(false, "SDKMAN home directory must be an absolute path.")
+        sdkmanHomeValidator(normalizedSdkmanHome)?.let { violation ->
             ZephyrLogger.warn("Refusing to launch activated terminal for unsafe SDKMAN installation.")
             return TerminalLaunchResult(false, violation)
         }
@@ -61,7 +65,7 @@ internal class JvmTerminalLauncher(
                 ?: return TerminalLaunchResult(false, "No supported terminal emulator was found.")
         return try {
             val process = ProcessBuilder(terminalCommand(terminal, bash))
-            process.environment()["SDKMAN_DIR"] = sdkmanHome
+            process.environment()["SDKMAN_DIR"] = normalizedSdkmanHome
             process.environment()["ZEPHYR_SDKMAN_CANDIDATE"] = candidate
             process.environment()["ZEPHYR_SDKMAN_VERSION"] = version
             processStarter(process)
@@ -91,7 +95,10 @@ internal class JvmTerminalLauncher(
         ) {
             return TerminalLaunchResult(false, "Project terminal values are not valid SDKMAN identifiers or paths.")
         }
-        sdkmanHomeValidator(sdkmanHome)?.let { violation ->
+        val normalizedSdkmanHome =
+            normalizeAbsoluteSdkmanHome(sdkmanHome)
+                ?: return TerminalLaunchResult(false, "SDKMAN home directory must be an absolute path.")
+        sdkmanHomeValidator(normalizedSdkmanHome)?.let { violation ->
             ZephyrLogger.warn("Refusing to launch project terminal for unsafe SDKMAN installation.")
             return TerminalLaunchResult(false, violation)
         }
@@ -107,7 +114,7 @@ internal class JvmTerminalLauncher(
         return try {
             val process = ProcessBuilder(workspaceTerminalCommand(terminal, bash))
             process.directory(directory)
-            process.environment()["SDKMAN_DIR"] = sdkmanHome
+            process.environment()["SDKMAN_DIR"] = normalizedSdkmanHome
             process.environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = targets.size.toString()
             targets.forEachIndexed { index, target ->
                 process.environment()["ZEPHYR_SDKMAN_CANDIDATE_$index"] = target.candidate
@@ -179,6 +186,14 @@ while [ "${'$'}i" -lt "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" ]; do
   i=${'$'}((i + 1))
 done
 exec "${'$'}{SHELL:-/bin/bash}" -i"""
+
+private fun normalizeAbsoluteSdkmanHome(value: String): String? =
+    try {
+        val path = Path.of(value)
+        if (!path.isAbsolute) null else path.normalize().toString()
+    } catch (_: InvalidPathException) {
+        null
+    }
 
 private fun safeWorkingDirectory(value: String): File? =
     try {

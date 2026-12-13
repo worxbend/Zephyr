@@ -14,11 +14,16 @@ import kotlinx.coroutines.withContext
 import okio.FileSystem
 import okio.Path
 import okio.Path.Companion.toPath
+import java.io.IOException
+import java.nio.file.DirectoryIteratorException
+import java.nio.file.DirectoryStream
+import java.nio.file.Files
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -455,6 +460,50 @@ class ApacheCommonsSdkmanCommandRunnerTest {
             } finally {
                 callerDispatcher.close()
             }
+        }
+
+    @Test
+    fun validateOptionalScriptDirectoryCatchesDirectoryIteratorException() {
+        val home = sdkmanTestDirectory("zephyr-runner-dir-iter-")
+        val src = Files.createDirectory(home.resolve("src"))
+        try {
+            val failingStream =
+                object : DirectoryStream<NioPath> {
+                    override fun iterator(): MutableIterator<NioPath> =
+                        object : MutableIterator<NioPath> {
+                            override fun hasNext(): Boolean = throw DirectoryIteratorException(IOException("simulated iteration failure"))
+
+                            override fun next(): NioPath = throw NoSuchElementException()
+
+                            override fun remove() = throw UnsupportedOperationException()
+                        }
+
+                    override fun close() = Unit
+                }
+
+            val violation = validateOptionalScriptDirectory(src, "src") { failingStream }
+
+            assertEquals("Unreadable SDKMAN src directory.", violation)
+        } finally {
+            home.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun validateSdkmanHomeForSourcingRejectsRelativePaths() =
+        runBlocking {
+            val relativeViolation = validateSdkmanHomeForSourcing(NioPath.of("relative/sdkman"))
+            assertNotNull(relativeViolation)
+            assertTrue(relativeViolation.contains("absolute", ignoreCase = true), relativeViolation)
+
+            val dotRelativeViolation = validateSdkmanHomeForSourcing("./sdkman")
+            assertNotNull(dotRelativeViolation)
+            assertTrue(dotRelativeViolation.contains("absolute", ignoreCase = true), dotRelativeViolation)
+
+            val runnerResult = ApacheCommonsSdkmanCommandRunner("relative/sdkman".toPath()).run(SdkmanCommand.Version, 2.seconds)
+            assertFalse(runnerResult.success)
+            assertEquals(-1, runnerResult.exitCode)
+            assertTrue(runnerResult.stderr.contains("absolute", ignoreCase = true), runnerResult.stderr)
         }
 
     private suspend fun withFakeSdkmanHome(

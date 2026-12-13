@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.storage
 
 import com.worxbend.zephyr.logging.ZephyrLogger
+import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -16,6 +17,7 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 
 /** Single-process storage boundary; no cross-process compare-and-swap guarantee. */
 internal class AtomicDocumentStore(
@@ -51,30 +53,14 @@ internal class AtomicDocumentStore(
         val directory = requireNotNull(normalizedDestination.parent) { "Document path has no parent directory." }
         val resolvedDirectory = prepareParentDirectory(directory)
         ownerOnly(resolvedDirectory, directory = true)
-        val temporary = Files.createTempFile(resolvedDirectory, ".task-center-", ".tmp")
-        var primaryFailure: Throwable? = null
-        try {
-            ownerOnly(temporary, directory = false)
-            FileChannel
-                .open(
-                    temporary,
-                    StandardOpenOption.WRITE,
-                    StandardOpenOption.TRUNCATE_EXISTING,
-                    NOFOLLOW_LINKS,
-                ).use { channel ->
-                    val buffer = ByteBuffer.wrap(bytes)
-                    while (buffer.hasRemaining()) channel.write(buffer)
-                    channel.force(true)
-                }
-            // No non-atomic fallback: an unsupported replacement leaves the old document intact.
-            move(temporary, resolvedDirectory.resolve(normalizedDestination.fileName))
-            syncDirectoryBestEffort(resolvedDirectory)
-        } catch (failure: Throwable) {
-            primaryFailure = failure
-            throw failure
-        } finally {
-            deleteTemporaryFileSafely(temporary, primaryFailure, deleteTemporary)
-        }
+        writeFileAtomically(
+            resolvedDirectory = resolvedDirectory,
+            fileName = normalizedDestination.fileName,
+            bytes = bytes,
+            temporaryPrefix = ".task-center-",
+            move = move,
+            deleteTemporary = deleteTemporary,
+        )
     }
 }
 
@@ -105,28 +91,113 @@ private fun validateParentDirectoryForRead(directory: Path) {
     }
 }
 
-private fun prepareParentDirectory(directory: Path): Path {
+internal fun prepareParentDirectory(
+    directory: Path,
+    createDirectory: (Path) -> Path = ::createOwnerOnlyDirectory,
+): Path =
+    checkNotNull(
+        resolveValidatedParentDirectory(
+            directory = directory,
+            create = true,
+            createDirectory = createDirectory,
+        ),
+    ) { "Document parent directory root does not exist." }
+
+internal fun resolveValidatedParentDirectory(
+    directory: Path,
+    create: Boolean,
+    createDirectory: (Path) -> Path = ::createOwnerOnlyDirectory,
+    fail: (String) -> Nothing = { message -> throw IllegalStateException(message) },
+): Path? {
+    if (directory.root == null) {
+        fail("Document parent directory path must be absolute.")
+    }
+    if (Files.exists(directory, NOFOLLOW_LINKS)) {
+        if (Files.isSymbolicLink(directory)) {
+            fail("Document directory is a symbolic link.")
+        }
+        if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) {
+            fail("Document directory is not a directory.")
+        }
+        return directory.toRealPath()
+    }
+    if (!create) return null
+
     val (nearestExisting, missingComponents) = findNearestExistingPath(directory)
-    val anchor = checkNotNull(nearestExisting) { "Document parent directory root does not exist." }
-    check(!Files.isSymbolicLink(anchor)) { "Document directory is a symbolic link." }
-    check(Files.isDirectory(anchor, NOFOLLOW_LINKS)) { "Document directory is not a directory." }
+    val anchor = nearestExisting ?: fail("Document parent directory root does not exist.")
+    if (Files.isSymbolicLink(anchor)) {
+        fail("Document directory is a symbolic link.")
+    }
+    if (!Files.isDirectory(anchor, NOFOLLOW_LINKS)) {
+        fail("Document directory is not a directory.")
+    }
     if (missingComponents.isEmpty()) {
-        return directory
+        return directory.toRealPath()
     }
     var current = anchor.toRealPath()
+    if (!Files.isDirectory(current, NOFOLLOW_LINKS)) {
+        fail("Document directory is not a directory.")
+    }
     for (component in missingComponents) {
         current = current.resolve(component)
         try {
-            Files.createDirectory(current)
+            createDirectory(current)
             ownerOnly(current, directory = true)
         } catch (_: FileAlreadyExistsException) {
             // Concurrent creator may have created this directory; validate it below.
         }
-        check(!Files.isSymbolicLink(current)) { "Document directory is a symbolic link." }
-        check(Files.isDirectory(current, NOFOLLOW_LINKS)) { "Document directory is not a directory." }
+        if (Files.isSymbolicLink(current)) {
+            fail("Document directory is a symbolic link.")
+        }
+        if (!Files.isDirectory(current, NOFOLLOW_LINKS)) {
+            fail("Document directory is not a directory.")
+        }
     }
     return current
 }
+
+internal fun writeFileAtomically(
+    resolvedDirectory: Path,
+    fileName: Path,
+    bytes: ByteArray,
+    temporaryPrefix: String,
+    move: (Path, Path) -> Unit,
+    deleteTemporary: (Path) -> Boolean = Files::deleteIfExists,
+    beforeMove: () -> Unit = {},
+) {
+    val temporary = Files.createTempFile(resolvedDirectory, temporaryPrefix, ".tmp")
+    var primaryFailure: Throwable? = null
+    try {
+        ownerOnly(temporary, directory = false)
+        FileChannel
+            .open(
+                temporary,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                NOFOLLOW_LINKS,
+            ).use { channel ->
+                val buffer = ByteBuffer.wrap(bytes)
+                while (buffer.hasRemaining()) channel.write(buffer)
+                channel.force(true)
+            }
+        beforeMove()
+        // No non-atomic fallback: an unsupported replacement leaves the old document intact.
+        move(temporary, resolvedDirectory.resolve(fileName))
+        syncDirectoryBestEffort(resolvedDirectory)
+    } catch (failure: Throwable) {
+        primaryFailure = failure
+        throw failure
+    } finally {
+        deleteTemporaryFileSafely(temporary, primaryFailure, deleteTemporary)
+    }
+}
+
+internal fun createOwnerOnlyDirectory(path: Path): Path =
+    try {
+        Files.createDirectory(path, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIRECTORY_PERMISSIONS))
+    } catch (_: UnsupportedOperationException) {
+        Files.createDirectory(path)
+    }
 
 internal fun deleteTemporaryFileSafely(
     temporary: Path,
@@ -135,11 +206,17 @@ internal fun deleteTemporaryFileSafely(
 ) {
     try {
         delete(temporary)
-    } catch (cleanupFailure: Exception) {
+    } catch (cleanupFailure: Throwable) {
         if (primaryFailure != null) {
-            primaryFailure.addSuppressed(cleanupFailure)
-        } else {
+            if (cleanupFailure !== primaryFailure) {
+                primaryFailure.addSuppressed(cleanupFailure)
+            }
+        } else if (cleanupFailure is CancellationException) {
+            throw cleanupFailure
+        } else if (cleanupFailure is Exception) {
             ZephyrLogger.warn("Unable to remove temporary file after atomic write.", cleanupFailure)
+        } else {
+            throw cleanupFailure
         }
     }
 }
@@ -172,13 +249,25 @@ internal fun ownerOnly(
     path: Path,
     directory: Boolean,
 ) {
-    val permissions = mutableSetOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
-    if (directory) permissions += PosixFilePermission.OWNER_EXECUTE
+    val permissions = if (directory) OWNER_ONLY_DIRECTORY_PERMISSIONS else OWNER_ONLY_FILE_PERMISSIONS
     try {
         Files.setPosixFilePermissions(path, permissions)
     } catch (_: UnsupportedOperationException) {
         // Windows does not expose POSIX permissions; the platform directory ACL applies.
     }
 }
+
+private val OWNER_ONLY_FILE_PERMISSIONS: Set<PosixFilePermission> =
+    setOf(
+        PosixFilePermission.OWNER_READ,
+        PosixFilePermission.OWNER_WRITE,
+    )
+
+private val OWNER_ONLY_DIRECTORY_PERMISSIONS: Set<PosixFilePermission> =
+    setOf(
+        PosixFilePermission.OWNER_READ,
+        PosixFilePermission.OWNER_WRITE,
+        PosixFilePermission.OWNER_EXECUTE,
+    )
 
 private const val MAX_DOCUMENT_BYTES = 8 * 1_024 * 1_024

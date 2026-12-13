@@ -6,6 +6,7 @@ import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.SdkmanCommandAction
+import com.worxbend.zephyr.domain.SdkmanTransaction
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -149,6 +150,32 @@ class EnvironmentSnapshotServiceTest {
                 renderEnvironmentSnapshot(snapshot)
             }
         }
+    }
+
+    @Test
+    fun restorePlanDeduplicatesSnapshotEntriesAndRepairsBrokenDefaultLinks() {
+        val snapshot =
+            EnvironmentSnapshot(
+                capturedAtEpochMillis = 42,
+                candidates =
+                    listOf(
+                        SnapshotCandidate("java", "21-tem", listOf("21-tem", "21-tem", "17-tem")),
+                        SnapshotCandidate("java", "17-tem", listOf("17-tem")),
+                    ),
+            )
+        // Current environment has a broken default link pointing to 21-tem while only 17-tem is installed.
+        val current = listOf(candidate("java", default = "21-tem", "17-tem"))
+
+        val commands = planSnapshotRestore(snapshot, current)
+
+        assertEquals(
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"),
+            ),
+            commands,
+        )
+        assertEquals(commands, SdkmanTransaction.SnapshotRestore(commands).commands)
     }
 
     private fun candidate(

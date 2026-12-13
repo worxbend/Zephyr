@@ -3,6 +3,7 @@ package com.worxbend.zephyr
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,6 +37,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -162,6 +164,7 @@ internal fun ZephyrNavigationItem(
     val interactions = remember { MutableInteractionSource() }
     val hovered by interactions.collectIsHoveredAsState()
     var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(metrics.cornerRadius)
     val background =
         zephyrAnimatedColor(
             when {
@@ -176,17 +179,21 @@ internal fun ZephyrNavigationItem(
             modifier
                 .fillMaxWidth()
                 .heightIn(min = metrics.controlHeight)
-                .background(background, RoundedCornerShape(metrics.cornerRadius))
+                .background(background, shape)
                 .border(
-                    1.dp,
+                    2.dp,
                     if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
-                    RoundedCornerShape(metrics.cornerRadius),
+                    shape,
                 ).onFocusChanged { focused = it.isFocused }
                 .semantics { this.selected = selected }
-                .clip(RoundedCornerShape(metrics.cornerRadius))
+                .clip(shape)
                 .hoverable(interactions)
-                .clickable(role = Role.Button, onClick = onClick)
-                .padding(horizontal = 9.dp, vertical = 6.dp),
+                .clickable(
+                    interactionSource = interactions,
+                    indication = LocalIndication.current,
+                    role = Role.Button,
+                    onClick = onClick,
+                ).padding(horizontal = 9.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
@@ -225,6 +232,7 @@ internal fun ZephyrToolbarButton(
     detail: String? = null,
     enabled: Boolean = true,
     suggested: Boolean = false,
+    leadingGlyph: String? = null,
 ) {
     val metrics = LocalZephyrMetrics.current
     val interactionSource = remember { MutableInteractionSource() }
@@ -234,16 +242,15 @@ internal fun ZephyrToolbarButton(
     val fill =
         zephyrAnimatedColor(
             when {
-                suggested && enabled && pressed -> MaterialTheme.colorScheme.primaryContainer
-                suggested -> MaterialTheme.colorScheme.primary
                 enabled && pressed -> MaterialTheme.colorScheme.primaryContainer
+                suggested -> MaterialTheme.colorScheme.primary
                 enabled && hovered -> MaterialTheme.colorScheme.surfaceContainerHighest
                 else -> MaterialTheme.colorScheme.surfaceContainerHigh
             },
         )
     val foregroundColor =
         when {
-            suggested && enabled && pressed -> MaterialTheme.colorScheme.onPrimaryContainer
+            enabled && pressed -> MaterialTheme.colorScheme.onPrimaryContainer
             suggested -> MaterialTheme.colorScheme.onPrimary
             else -> MaterialTheme.colorScheme.onSurface
         }
@@ -275,6 +282,15 @@ internal fun ZephyrToolbarButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
+            leadingGlyph?.let { glyph ->
+                Text(
+                    text = glyph,
+                    modifier = Modifier.clearAndSetSemantics {},
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    color = foregroundColor,
+                )
+            }
             Text(
                 label,
                 style = MaterialTheme.typography.labelMedium,
@@ -286,7 +302,7 @@ internal fun ZephyrToolbarButton(
                 Text(
                     it,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (suggested) foregroundColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (suggested || (enabled && pressed)) foregroundColor else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -388,41 +404,44 @@ internal fun <T> ZephyrSegmentedControl(
     modifier: Modifier = Modifier,
 ) {
     val metrics = LocalZephyrMetrics.current
+    val containerShape = RoundedCornerShape(metrics.cornerRadius)
+    val optionShape = RoundedCornerShape((metrics.cornerRadius - 4.dp).coerceAtLeast(4.dp))
     FlowRow(
         modifier =
             modifier
                 .selectableGroup()
-                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(metrics.cornerRadius))
+                .background(MaterialTheme.colorScheme.surfaceVariant, containerShape)
                 .padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         options.forEach { option ->
-            val active = option == selected
-            var focused by remember { mutableStateOf(false) }
-            val shape = RoundedCornerShape((metrics.cornerRadius - 4.dp).coerceAtLeast(4.dp))
-            val fill =
-                zephyrAnimatedColor(
-                    if (active) MaterialTheme.colorScheme.surface else Color.Transparent,
-                )
-            Box(
-                modifier =
-                    Modifier
-                        .heightIn(min = metrics.controlHeight - 4.dp)
-                        .clip(shape)
-                        .background(fill)
-                        .border(2.dp, if (focused) MaterialTheme.colorScheme.primary else Color.Transparent, shape)
-                        .onFocusChanged { focused = it.isFocused }
-                        .selectable(selected = active, role = Role.RadioButton) { onSelected(option) }
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = label(option),
-                    color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                )
+            key(option) {
+                val active = option == selected
+                var focused by remember { mutableStateOf(false) }
+                val fill =
+                    zephyrAnimatedColor(
+                        if (active) MaterialTheme.colorScheme.surface else Color.Transparent,
+                    )
+                Box(
+                    modifier =
+                        Modifier
+                            .heightIn(min = metrics.controlHeight - 4.dp)
+                            .clip(optionShape)
+                            .background(fill)
+                            .border(2.dp, if (focused) MaterialTheme.colorScheme.primary else Color.Transparent, optionShape)
+                            .onFocusChanged { focused = it.isFocused }
+                            .selectable(selected = active, role = Role.RadioButton) { onSelected(option) }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label(option),
+                        color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    )
+                }
             }
         }
     }
@@ -495,7 +514,7 @@ internal fun ZephyrProgressIndicator(
                     .semantics { contentDescription = "In progress; reduced motion" },
             contentAlignment = Alignment.Center,
         ) {
-            StatusDot(StatusTone.Accent)
+            StatusDot(StatusTone.Accent, Modifier.clearAndSetSemantics {})
         }
     } else if (compact) {
         CircularProgressIndicator(modifier = modifier.size(size), strokeWidth = 2.dp)

@@ -134,4 +134,44 @@ class DesiredStateTest {
             )
         assertEquals("Backend Team 1", desiredWithC1.sourceLabel)
     }
+
+    @Test
+    fun malformedOrReservedSnapshotDefaultFailsClosedWhileSyntacticallyValidDanglingDefaultSanitizes() {
+        val malformedDefaults = listOf("current", "CURRENT", "../21-tem", "21;bad", "")
+        malformedDefaults.forEach { badDefault ->
+            assertNull(
+                desiredStateFromSnapshotOrNull(
+                    EnvironmentSnapshot(
+                        capturedAtEpochMillis = 1,
+                        candidates = listOf(SnapshotCandidate("java", badDefault, listOf("21-tem"))),
+                    ),
+                ),
+                "Expected malformed default '$badDefault' to fail closed",
+            )
+            assertNull(
+                desiredStateFromSnapshotOrNull(
+                    EnvironmentSnapshot(
+                        capturedAtEpochMillis = 1,
+                        candidates =
+                            listOf(
+                                SnapshotCandidate("java", "21-tem", listOf("21-tem")),
+                                SnapshotCandidate("gradle", badDefault, emptyList()),
+                            ),
+                    ),
+                ),
+                "Expected malformed default '$badDefault' on empty candidate entry to fail closed",
+            )
+        }
+
+        val sanitized =
+            desiredStateFromSnapshotOrNull(
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("java", "99-dangling", listOf("21-tem"))),
+                ),
+            )
+        val java = requireNotNull(sanitized).candidates.single()
+        assertEquals(listOf("21-tem"), java.installedVersions)
+        assertNull(java.defaultVersion)
+    }
 }

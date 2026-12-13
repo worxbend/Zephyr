@@ -88,6 +88,7 @@ internal fun SettingsScreen(
         AutomationSettingsSection(settings = settings, onSettingsChange = onSettingsChange)
         PrivacySettingsSection(settings = settings, onSettingsChange = onSettingsChange)
         SdkmanInstallationSection(
+            loaded = workflow.loaded,
             customSdkmanHome = workflow.customSdkmanHome,
             busy = workflow.busy,
             message = workflow.sdkmanHomeMessage,
@@ -157,9 +158,14 @@ private fun SettingsSaveStatusBanner(
                 }
             }
         }
-    InlineFeedbackText(message = description, isError = status is SettingsSaveStatus.Failed)
-    if (status is SettingsSaveStatus.Failed) {
-        ZephyrToolbarButton("Retry settings save", onClick = onRetrySettingsSave)
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        InlineFeedbackText(message = description, isError = status is SettingsSaveStatus.Failed)
+        if (status is SettingsSaveStatus.Failed) {
+            ZephyrToolbarButton("Retry settings save", onClick = onRetrySettingsSave)
+        }
     }
 }
 
@@ -354,6 +360,7 @@ private fun PrivacySettingsSection(
 
 @Composable
 private fun SdkmanInstallationSection(
+    loaded: Boolean,
     customSdkmanHome: String?,
     busy: Boolean,
     message: String?,
@@ -361,11 +368,18 @@ private fun SdkmanInstallationSection(
     onChooseHome: () -> Unit,
     onClearHome: () -> Unit,
 ) {
+    val activeHomeLabel =
+        when {
+            customSdkmanHome != null -> customSdkmanHome
+            loaded -> "Automatic discovery"
+            busy -> "Loading…"
+            else -> "Unavailable"
+        }
     SettingsGroup(
         "SDKMAN installation",
         "Choose an explicit SDKMAN home only when automatic discovery is not appropriate.",
     ) {
-        KeyValueRow("Active after restart", customSdkmanHome ?: "Automatic discovery")
+        KeyValueRow("Active after restart", activeHomeLabel)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             ZephyrToolbarButton(
                 label = "Choose SDKMAN home…",

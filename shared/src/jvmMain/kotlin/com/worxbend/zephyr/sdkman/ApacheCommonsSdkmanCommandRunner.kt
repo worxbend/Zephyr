@@ -9,6 +9,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okio.Path
 import java.io.IOException
+import java.nio.file.DirectoryIteratorException
+import java.nio.file.DirectoryStream
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
@@ -181,6 +183,9 @@ internal fun validateSdkmanHomeForSourcing(sdkmanHome: String): String? {
 }
 
 internal fun validateSdkmanHomeForSourcing(homePath: NioPath): String? {
+    if (!homePath.isAbsolute) {
+        return "SDKMAN home directory must be an absolute path."
+    }
     val binPath = homePath.resolve("bin")
     val binAttributes =
         readNoFollowAttributes(binPath)
@@ -201,9 +206,10 @@ internal fun validateSdkmanHomeForSourcing(homePath: NioPath): String? {
     return null
 }
 
-private fun validateOptionalScriptDirectory(
+internal fun validateOptionalScriptDirectory(
     directory: NioPath,
     label: String,
+    directoryStreamOpener: (NioPath) -> DirectoryStream<NioPath> = Files::newDirectoryStream,
 ): String? {
     val attributes =
         try {
@@ -219,7 +225,7 @@ private fun validateOptionalScriptDirectory(
         return "Unsafe SDKMAN $label directory."
     }
     return try {
-        Files.newDirectoryStream(directory).use { entries ->
+        directoryStreamOpener(directory).use { entries ->
             for (entry in entries) {
                 val name = entry.fileName?.toString() ?: continue
                 if (!name.endsWith(".sh")) continue
@@ -232,6 +238,8 @@ private fun validateOptionalScriptDirectory(
             }
             null
         }
+    } catch (_: DirectoryIteratorException) {
+        "Unreadable SDKMAN $label directory."
     } catch (_: IOException) {
         "Unreadable SDKMAN $label directory."
     } catch (_: SecurityException) {

@@ -70,7 +70,7 @@ class ProjectWorkspacesPresenter(
                     } catch (failure: Exception) {
                         ZephyrLogger.warn("Unable to read project workspace ${reference.sdkmanRcPath}.", failure)
                         errors[reference.sdkmanRcPath] =
-                            failure.message ?: "The project .sdkmanrc could not be read safely."
+                            failure.message?.takeIf(String::isNotBlank) ?: "The project .sdkmanrc could not be read safely."
                     }
                 }
                 currentCoroutineContext().ensureActive()
@@ -157,7 +157,7 @@ class ProjectWorkspacesPresenter(
                     throw cancelled
                 } catch (failure: Exception) {
                     ZephyrLogger.warn("Unable to pin selected workspace.", failure)
-                    val errorMessage = failure.message ?: "Unable to pin the selected .sdkmanrc."
+                    val errorMessage = failure.message?.takeIf(String::isNotBlank) ?: "Unable to pin the selected .sdkmanrc."
                     mutableState.update {
                         it.copy(
                             launchMessages = it.launchMessages + (PIN_WORKSPACE_MESSAGE_KEY to errorMessage),
@@ -218,7 +218,7 @@ class ProjectWorkspacesPresenter(
                         current.copy(
                             launchMessages =
                                 current.launchMessages +
-                                    (key to (failure.message ?: "Unable to open scoped terminal.")),
+                                    (key to (failure.message?.takeIf(String::isNotBlank) ?: "Unable to open scoped terminal.")),
                             failedLaunchKeys = current.failedLaunchKeys + key,
                         )
                     }

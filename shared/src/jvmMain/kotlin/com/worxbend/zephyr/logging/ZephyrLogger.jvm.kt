@@ -44,13 +44,18 @@ internal fun currentLogRedactor(): SensitiveTextRedactor {
     val suppliedPaths = config.sensitivePathsProvider?.let(::readSensitivePathsOrEmpty).orEmpty()
     val created = SensitiveTextRedactor(defaultLogSensitivePaths() + suppliedPaths)
     val candidate = CachedLogRedactor(config.generation, created)
-    if (logRedactorConfig.get().generation != config.generation) {
-        return created
-    }
     while (true) {
+        if (logRedactorConfig.get().generation != config.generation) {
+            return created
+        }
         val existing = cachedLogRedactor.get()
-        if (existing != null && existing.generation == config.generation) {
-            return existing.redactor
+        if (existing != null) {
+            if (existing.generation == config.generation) {
+                return existing.redactor
+            }
+            if (existing.generation > config.generation) {
+                return created
+            }
         }
         if (cachedLogRedactor.compareAndSet(existing, candidate)) {
             return created

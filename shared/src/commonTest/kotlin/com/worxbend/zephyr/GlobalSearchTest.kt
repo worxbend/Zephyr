@@ -120,4 +120,35 @@ class GlobalSearchTest {
         val result = searchGlobalIndex(buildGlobalSearchIndex(listOf(unknownVersion), emptyList()), "17.0.12").single()
         assertTrue(result.subtitle.contains("Availability unknown"))
     }
+
+    @Test
+    fun versionIndexDeduplicatesHonorsCandidateDefaultAndUsesRemoteAvailabilityLabel() {
+        val candidate =
+            java.copy(
+                defaultVersion = "17.0.12-tem",
+                installedVersions =
+                    listOf(
+                        CandidateVersion(
+                            version = "17.0.12-tem",
+                            isInstalled = true,
+                            isDefault = false,
+                            remoteAvailability = RemoteAvailability.LocalOnly,
+                        ),
+                        CandidateVersion(
+                            version = "17.0.12-tem",
+                            isInstalled = true,
+                            isDefault = true,
+                            remoteAvailability = RemoteAvailability.Available,
+                        ),
+                    ),
+            )
+        val index = buildGlobalSearchIndex(listOf(candidate, candidate), emptyList())
+        val matches = index.filter { it.kind == GlobalSearchKind.Version && it.id == "version:java:17.0.12-tem" }
+
+        assertEquals(1, matches.size)
+        val item = matches.single()
+        assertTrue(item.subtitle.contains("Default"))
+        assertTrue(item.subtitle.contains("Installed"))
+        assertTrue(item.subtitle.contains(RemoteAvailability.LocalOnly.label))
+    }
 }

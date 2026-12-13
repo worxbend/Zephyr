@@ -3,6 +3,8 @@ package com.worxbend.zephyr
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.installedVersionNames
+import com.worxbend.zephyr.domain.isActiveDefault
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.settings.UpdateNotificationPolicy
@@ -92,20 +94,16 @@ internal fun stableCandidateTargets(
 ): List<CandidateUpdate> {
     val catalogByName = catalog.associateBy(CandidateCatalogItem::name)
     return candidates
+        .distinctBy(Candidate::name)
         .mapNotNull { candidate ->
             if (!isValidSdkmanCandidateName(candidate.name)) return@mapNotNull null
             val target =
                 catalogByName[candidate.name]?.stableVersion?.takeIf(::isValidSdkmanVersion)
                     ?: return@mapNotNull null
-            val installed =
-                candidate.installedVersions
-                    .asSequence()
-                    .filter { it.isInstalled }
-                    .map { it.version }
-                    .toSet()
+            val installed = candidate.installedVersionNames()
             val state =
                 when {
-                    target in installed && candidate.defaultVersion == target -> StableTargetState.Active
+                    candidate.isActiveDefault(target, installed) -> StableTargetState.Active
                     target in installed -> StableTargetState.InstalledInactive
                     else -> StableTargetState.Missing
                 }

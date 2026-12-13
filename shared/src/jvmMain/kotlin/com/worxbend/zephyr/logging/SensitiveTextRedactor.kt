@@ -31,6 +31,7 @@ internal class SensitiveTextRedactor(
             var pendingStart = 0
             var cursor = 0
             var nextUrl = NON_FILE_URL.find(text, 0)
+            var currentLineEnd = -1
             var unclosedDoubleQuoteLineEnd = -1
             var unclosedSingleQuoteLineEnd = -1
 
@@ -41,7 +42,10 @@ internal class SensitiveTextRedactor(
                 while (scan < urlStart) {
                     val ch = text[scan]
                     if (ch == '"' && scan >= unclosedDoubleQuoteLineEnd && startsWithAbsolutePathRoot(text, scan + 1)) {
-                        val endQuote = findDoubleQuotedPathEnd(text, scan)
+                        if (scan >= currentLineEnd) {
+                            currentLineEnd = findLineEnd(text, scan)
+                        }
+                        val endQuote = findDoubleQuotedPathEnd(text, scan, currentLineEnd)
                         if (endQuote >= 0) {
                             append(redactPlatformPaths(text.substring(pendingStart, scan)))
                             append("\"<redacted-path>\"")
@@ -50,10 +54,13 @@ internal class SensitiveTextRedactor(
                             matchedQuotedPath = true
                             break
                         } else {
-                            unclosedDoubleQuoteLineEnd = findLineEnd(text, scan + 1)
+                            unclosedDoubleQuoteLineEnd = currentLineEnd
                         }
                     } else if (ch == '\'' && scan >= unclosedSingleQuoteLineEnd && startsWithAbsolutePathRoot(text, scan + 1)) {
-                        val endQuote = findSingleQuotedPathEnd(text, scan)
+                        if (scan >= currentLineEnd) {
+                            currentLineEnd = findLineEnd(text, scan)
+                        }
+                        val endQuote = findSingleQuotedPathEnd(text, scan, currentLineEnd)
                         if (endQuote >= 0) {
                             append(redactPlatformPaths(text.substring(pendingStart, scan)))
                             append("'<redacted-path>'")
@@ -62,7 +69,7 @@ internal class SensitiveTextRedactor(
                             matchedQuotedPath = true
                             break
                         } else {
-                            unclosedSingleQuoteLineEnd = findLineEnd(text, scan + 1)
+                            unclosedSingleQuoteLineEnd = currentLineEnd
                         }
                     }
                     scan += 1
@@ -119,21 +126,18 @@ private fun findLineEnd(
 private fun findDoubleQuotedPathEnd(
     text: String,
     openQuote: Int,
-): Int {
-    val lineEnd = findLineEnd(text, openQuote + 1)
-    val closeQuote = text.indexOf('"', openQuote + 1)
-    return if (closeQuote in (openQuote + 1) until lineEnd) closeQuote else -1
-}
+    lineEnd: Int,
+): Int = findCharUntil(text, '"', openQuote + 1, lineEnd)
 
 private fun findSingleQuotedPathEnd(
     text: String,
     openQuote: Int,
+    lineEnd: Int,
 ): Int {
-    val lineEnd = findLineEnd(text, openQuote + 1)
     var index = openQuote + 1
     while (index < lineEnd) {
-        val quote = text.indexOf('\'', index)
-        if (quote < 0 || quote >= lineEnd) return -1
+        val quote = findCharUntil(text, '\'', index, lineEnd)
+        if (quote < 0) return -1
         val after = quote + 1
         val nextChar = if (after < lineEnd) text[after] else null
         if (nextChar != null && isSingleQuoteApostropheContinuation(nextChar)) {
@@ -146,6 +150,18 @@ private fun findSingleQuotedPathEnd(
             continue
         }
         return quote
+    }
+    return -1
+}
+
+private fun findCharUntil(
+    text: String,
+    target: Char,
+    start: Int,
+    endExclusive: Int,
+): Int {
+    for (index in start until endExclusive) {
+        if (text[index] == target) return index
     }
     return -1
 }
@@ -189,7 +205,13 @@ private fun redactUrlCredentials(url: String): String {
                 break
             }
         }
-        val atIndex = url.lastIndexOf('@', authorityEnd - 1)
+        var atIndex = -1
+        for (index in (authorityEnd - 1) downTo (authorityStart + 1)) {
+            if (url[index] == '@') {
+                atIndex = index
+                break
+            }
+        }
         if (atIndex > authorityStart) {
             val builder = result ?: StringBuilder(url.length).also { result = it }
             builder.append(url, copiedUntil, authorityStart)
@@ -234,7 +256,7 @@ private const val UNQUOTED_PATH_TAIL = """[^\r\n\t"<>;,|)\]}“”]*"""
 private val WINDOWS_ABSOLUTE_PATH = Regex("""(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]$UNQUOTED_PATH_TAIL""")
 private val UNC_ABSOLUTE_PATH = Regex("""(?<!\\)\\\\$UNQUOTED_PATH_TAIL""")
 private val NON_FILE_URL =
-    Regex("""(?i)(?<![\p{L}\p{N}_./\\-])(?!file:)[A-Z][A-Z0-9+.-]*://(?:<redacted-credentials>@|[^\s"<>;,|)\]}“”])+""")
+    Regex("""(?i)(?<![\p{L}\p{N}_./\\-])(?!file:)[A-Z][A-Z0-9+.-]*://(?:<redacted-credentials>@|[^\s"<>;,|)\]}“”]++)+""")
 private val URL_CREDENTIALS_FALLBACK =
     Regex("""(?i)((?<![\p{L}\p{N}_.\\-])(?!file:)[A-Z][A-Z0-9+.-]*://)[^\s/?#&]+@""")
 private val AUTH_HEADER =

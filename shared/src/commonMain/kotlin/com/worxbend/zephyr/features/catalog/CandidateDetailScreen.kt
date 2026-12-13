@@ -46,8 +46,9 @@ import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -173,7 +174,7 @@ private fun JdkDetailVersions(
             SearchField(query, { query = it }, "Search versions", Modifier.width(280.dp))
         }
         ZephyrSegmentedControl(
-            options = listOf(JavaVersionGrouping.FeatureVersion, JavaVersionGrouping.Provider),
+            options = JDK_DETAIL_GROUPING_OPTIONS,
             selected = grouping,
             label = JavaVersionGrouping::label,
             onSelected = { grouping = it },
@@ -568,20 +569,23 @@ internal class VersionTerminalLaunchController(
         }
         launchingKeys = launchingKeys + key
         val job =
-            coroutineScope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    val result = terminalLauncher.launchSafely(sdkmanHome, candidateName, version)
-                    recordResult(key, result)
-                } finally {
-                    launchingKeys = launchingKeys - key
+            try {
+                coroutineScope.launch {
+                    try {
+                        val result = terminalLauncher.launchSafely(sdkmanHome, candidateName, version)
+                        currentCoroutineContext().ensureActive()
+                        recordResult(key, result)
+                    } finally {
+                        launchingKeys = launchingKeys - key
+                    }
                 }
-            }
-        job.invokeOnCompletion {
-            if (key in launchingKeys) {
+            } catch (failure: Throwable) {
                 launchingKeys = launchingKeys - key
+                throw failure
             }
+        if (job.isCancelled) {
+            launchingKeys = launchingKeys - key
         }
-        job.start()
     }
 
     private fun recordResult(
@@ -592,6 +596,9 @@ internal class VersionTerminalLaunchController(
         lastResult = result
     }
 }
+
+private val JDK_DETAIL_GROUPING_OPTIONS =
+    listOf(JavaVersionGrouping.FeatureVersion, JavaVersionGrouping.Provider)
 
 private data class TerminalLaunchKey(
     val candidateName: String,

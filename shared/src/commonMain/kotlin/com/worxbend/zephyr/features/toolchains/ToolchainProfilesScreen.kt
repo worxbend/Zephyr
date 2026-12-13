@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -92,15 +91,22 @@ internal fun ToolchainProfilesScreen(
             }
             return@Column
         }
-        LazyColumn(
+        ZephyrLazyScrollPane(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(metrics.spacing),
+            spacing = metrics.spacing,
         ) {
             items(settings.toolchainProfiles, key = ToolchainProfile::name) { profile ->
                 val presentation =
                     remember(profile, state.candidates, candidatesByName) {
                         val activationPlan = planToolchainActivation(profile.targets, state.candidates)
                         val desiredState = desiredStateFromProfileOrNull(profile)
+                        val status =
+                            when {
+                                desiredState == null && profile.targets.isEmpty() -> ProfileActivationStatus.Empty
+                                desiredState == null -> ProfileActivationStatus.Invalid
+                                activationPlan.isEmpty() -> ProfileActivationStatus.Active
+                                else -> ProfileActivationStatus.NeedsActivation
+                            }
                         val missingCount = activationPlan.count { it.action == SdkmanCommandAction.Install }
                         val defaultChangeCount = activationPlan.count { it.action == SdkmanCommandAction.SetDefault }
                         val targetBadges =
@@ -113,6 +119,7 @@ internal fun ToolchainProfilesScreen(
                         ToolchainProfilePresentation(
                             activationPlan = activationPlan,
                             desiredState = desiredState,
+                            status = status,
                             missingCount = missingCount,
                             defaultChangeCount = defaultChangeCount,
                             targetBadges = targetBadges,
@@ -132,12 +139,20 @@ internal fun ToolchainProfilesScreen(
                                 Column {
                                     Text(profile.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
-                                        when {
-                                            activationPlan.isEmpty() -> {
+                                        when (presentation.status) {
+                                            ProfileActivationStatus.Empty -> {
+                                                "No targets saved in this profile"
+                                            }
+
+                                            ProfileActivationStatus.Invalid -> {
+                                                "Contains invalid target identifiers and cannot be activated"
+                                            }
+
+                                            ProfileActivationStatus.Active -> {
                                                 "${profile.targets.size} target(s) active"
                                             }
 
-                                            else -> {
+                                            ProfileActivationStatus.NeedsActivation -> {
                                                 "${presentation.missingCount} missing • ${presentation.defaultChangeCount} default change(s)"
                                             }
                                         },
@@ -147,17 +162,29 @@ internal fun ToolchainProfilesScreen(
                                 }
                             },
                         ) {
-                            if (activationPlan.isNotEmpty()) {
-                                ZephyrToolbarButton(
-                                    label = "Review activation (${activationPlan.size})",
-                                    onClick = {
-                                        viewModel.requestTransaction(
-                                            SdkmanTransaction.ToolchainActivation(profile.name, activationPlan),
-                                        )
-                                    },
-                                )
-                            } else {
-                                Badge("Active", BadgeTone.Success)
+                            when (presentation.status) {
+                                ProfileActivationStatus.Empty -> {
+                                    Badge("No valid targets", BadgeTone.Neutral)
+                                }
+
+                                ProfileActivationStatus.Invalid -> {
+                                    Badge("Invalid targets", BadgeTone.Warning)
+                                }
+
+                                ProfileActivationStatus.Active -> {
+                                    Badge("Active", BadgeTone.Success)
+                                }
+
+                                ProfileActivationStatus.NeedsActivation -> {
+                                    ZephyrToolbarButton(
+                                        label = "Review activation (${activationPlan.size})",
+                                        onClick = {
+                                            viewModel.requestTransaction(
+                                                SdkmanTransaction.ToolchainActivation(profile.name, activationPlan),
+                                            )
+                                        },
+                                    )
+                                }
                             }
                             if (isDesiredState) {
                                 Badge("Desired state", BadgeTone.Primary)
@@ -245,9 +272,17 @@ private data class ProfileTargetBadge(
     val tone: BadgeTone,
 )
 
+private enum class ProfileActivationStatus {
+    Empty,
+    Invalid,
+    Active,
+    NeedsActivation,
+}
+
 private data class ToolchainProfilePresentation(
     val activationPlan: List<PlannedSdkmanCommand>,
     val desiredState: DesiredToolchainState?,
+    val status: ProfileActivationStatus,
     val missingCount: Int,
     val defaultChangeCount: Int,
     val targetBadges: List<ProfileTargetBadge>,

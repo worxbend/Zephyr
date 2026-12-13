@@ -1,5 +1,8 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.domain.containsControlCharacters
+import com.worxbend.zephyr.domain.isControlCharacter
+
 data class ProxyConfiguration(
     val enabled: Boolean = false,
     val host: String = "",
@@ -41,7 +44,7 @@ fun ProxyConfiguration.validationError(): String? =
             "Proxy host is required."
         }
 
-        host.any { it.isWhitespace() || it.isProxyControlCharacter() } -> {
+        host.any { it.isWhitespace() || it.isControlCharacter() } -> {
             "Proxy host cannot contain whitespace or control characters."
         }
 
@@ -65,7 +68,7 @@ fun ProxyConfiguration.validationError(): String? =
             "Proxy port must be between 1 and 65535."
         }
 
-        username.any(Char::isProxyControlCharacter) -> {
+        username.containsControlCharacters() -> {
             "Proxy username contains invalid characters."
         }
 
@@ -73,8 +76,6 @@ fun ProxyConfiguration.validationError(): String? =
             null
         }
     }
-
-internal fun Char.isProxyControlCharacter(): Boolean = code < 0x20 || code == 0x7F || code in 0x80..0x9F
 
 private val PROXY_HOST_PATTERN = Regex("[A-Za-z0-9.-]+")
 private val INVALID_PROXY_HOST_CHARS = setOf('/', '@', ':', '?', '#', '\\', '%', '"', '\'')

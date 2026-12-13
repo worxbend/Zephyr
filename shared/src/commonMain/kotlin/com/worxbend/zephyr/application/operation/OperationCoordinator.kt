@@ -8,9 +8,10 @@ import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus
 import com.worxbend.zephyr.domain.OperationStepStatus
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
-import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.TypedSdkmanCommand
 import com.worxbend.zephyr.domain.resumeTransaction
+import com.worxbend.zephyr.domain.toTypedCommand
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -116,14 +117,16 @@ class OperationCoordinator(
             if (_state.value.initialized) return@withLock _state.value
             try {
                 val loaded = store.load()
-                readable = true
-                nextId = (loaded.maxOfOrNull(OperationJournalEntry::id) ?: 0L) + 1L
                 val reconciled =
                     loaded.map { entry ->
                         if (entry.status == OperationStatus.Running) recovery.reconcileAfterRestart(entry) else entry
                     }
+                readable = true
+                nextId = (loaded.maxOfOrNull(OperationJournalEntry::id) ?: 0L) + 1L
                 _state.update { it.copy(entries = reconciled, initialized = true) }
-                if (loaded != reconciled) persistLedger()
+                if (loaded != reconciled) {
+                    persistStartupReconciliation()
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -193,6 +196,9 @@ class OperationCoordinator(
             throw cancelled
         } catch (failure: Exception) {
             handleOperationFailure(id, admitted, failure, admission)
+        } catch (failure: Throwable) {
+            handleFatalOperationError(id, admitted)
+            throw failure
         } finally {
             finishSubmittedOperation(id, admitted)
         }
@@ -247,6 +253,21 @@ class OperationCoordinator(
         }
     }
 
+    private suspend fun handleFatalOperationError(
+        id: Long,
+        admitted: Boolean,
+    ) {
+        if (admitted) {
+            interruptAndPersist(
+                id = id,
+                message = "Task execution stopped due to a fatal error.",
+                activeStepStatus = activeStepStatusForInterruption(),
+            )
+        } else {
+            rollbackUnadmitted(id)
+        }
+    }
+
     private fun finishSubmittedOperation(
         id: Long,
         admitted: Boolean,
@@ -287,71 +308,108 @@ class OperationCoordinator(
         id: Long,
         transaction: SdkmanTransaction,
     ) {
-        val failedInstalls = mutableSetOf<CommandTarget>()
+        var context = StepExecutionContext(id = id, transaction = transaction)
         for ((index, command) in transaction.commands.withIndex()) {
-            when (val outcome = executeStep(id, transaction, index, command, failedInstalls)) {
+            when (val outcome = executeStep(context, index, command)) {
                 StepOutcome.Continue -> Unit
-                is StepOutcome.InstallFailed -> failedInstalls += outcome.target
+                is StepOutcome.InstallFailed -> context = context.withFailedInstall(outcome.target)
                 StepOutcome.LedgerStopped -> return
             }
         }
-        finalizeEntry(id, transaction)
     }
 
     private suspend fun executeStep(
-        id: Long,
-        transaction: SdkmanTransaction,
+        context: StepExecutionContext,
         index: Int,
         command: PlannedSdkmanCommand,
-        failedInstalls: Set<CommandTarget>,
     ): StepOutcome {
-        if (command.action == SdkmanCommandAction.SetDefault && command.requireTarget() in failedInstalls) {
-            updateStep(id, index, OperationStepStatus.Skipped, "Skipped because the required install did not succeed.")
-            return if (persistLedger()) {
-                StepOutcome.Continue
-            } else {
-                handlePostStepPersistFailure(id, transaction, index)
-            }
+        val typed = command.toTypedCommand()
+        if (shouldSkipStep(typed, context.failedInstalls)) {
+            return persistStepResult(
+                context = context,
+                index = index,
+                status = OperationStepStatus.Skipped,
+                outcome = "Skipped because the required install did not succeed.",
+            )
         }
-        updateStep(id, index, OperationStepStatus.Running, null)
+        updateStep(context.id, index, OperationStepStatus.Running, null)
         if (!persistLedger()) {
-            stopForLedgerFailure(id, index)
+            stopForLedgerFailure(context.id, index)
             return StepOutcome.LedgerStopped
         }
         currentCoroutineContext().ensureActive()
         externalStepInFlight = true
-        val outcome = execution.execute(transaction, command)
+        val outcome = execution.execute(context.transaction, command)
         externalStepInFlight = false
         val stepStatus = outcome.operationStepStatus()
-        updateStep(id, index, stepStatus, outcome.message)
-        if (!persistLedger()) {
-            return handlePostStepPersistFailure(id, transaction, index)
+        if (persistStepResult(context, index, stepStatus, outcome.message) == StepOutcome.LedgerStopped) {
+            return StepOutcome.LedgerStopped
         }
-        return if (command.action == SdkmanCommandAction.Install && stepStatus != OperationStepStatus.Succeeded) {
-            StepOutcome.InstallFailed(command.requireTarget())
-        } else {
-            StepOutcome.Continue
-        }
+        return stepOutcomeAfterExecution(typed, stepStatus)
     }
 
-    private suspend fun handlePostStepPersistFailure(
-        id: Long,
-        transaction: SdkmanTransaction,
+    private fun shouldSkipStep(
+        command: TypedSdkmanCommand,
+        failedInstalls: Set<CommandTarget>,
+    ): Boolean =
+        when (command) {
+            is TypedSdkmanCommand.SetDefault -> CommandTarget(command.candidate, command.version) in failedInstalls
+
+            is TypedSdkmanCommand.Install,
+            is TypedSdkmanCommand.Uninstall,
+            TypedSdkmanCommand.UpdateMetadata,
+            TypedSdkmanCommand.SelfUpdate,
+            -> false
+        }
+
+    private fun stepOutcomeAfterExecution(
+        command: TypedSdkmanCommand,
+        stepStatus: OperationStepStatus,
+    ): StepOutcome =
+        when (command) {
+            is TypedSdkmanCommand.Install -> {
+                if (stepStatus != OperationStepStatus.Succeeded) {
+                    StepOutcome.InstallFailed(CommandTarget(command.candidate, command.version))
+                } else {
+                    StepOutcome.Continue
+                }
+            }
+
+            is TypedSdkmanCommand.Uninstall,
+            is TypedSdkmanCommand.SetDefault,
+            TypedSdkmanCommand.UpdateMetadata,
+            TypedSdkmanCommand.SelfUpdate,
+            -> {
+                StepOutcome.Continue
+            }
+        }
+
+    private suspend fun persistStepResult(
+        context: StepExecutionContext,
         index: Int,
+        status: OperationStepStatus,
+        outcome: String?,
     ): StepOutcome {
-        if (index == transaction.commands.lastIndex) {
-            finalizeEntry(id, transaction)
-        } else {
-            stopForLedgerFailure(id, index)
+        val isFinalStep = index == context.transaction.commands.lastIndex
+        updateStep(
+            id = context.id,
+            index = index,
+            status = status,
+            outcome = outcome,
+            finalizeWith = if (isFinalStep) context.transaction else null,
+        )
+        if (persistLedger()) return StepOutcome.Continue
+        if (!isFinalStep) {
+            stopForLedgerFailure(context.id, index)
         }
         return StepOutcome.LedgerStopped
     }
 
-    private suspend fun finalizeEntry(
-        id: Long,
+    private fun finalizeEntrySnapshot(
+        entry: OperationJournalEntry,
         transaction: SdkmanTransaction,
-    ) {
-        val entry = entry(id)
+        completedAtEpochMillis: Long,
+    ): OperationJournalEntry {
         val succeeded = entry.steps.count { it.status == OperationStepStatus.Succeeded }
         val summary =
             if (entry.steps.size == 1) {
@@ -368,8 +426,7 @@ class OperationCoordinator(
                 entry.steps.any { it.status == OperationStepStatus.Indeterminate } -> OperationStatus.Indeterminate
                 else -> OperationStatus.Failed
             }
-        replace(entry.copy(status = status, outcome = summary, completedAtEpochMillis = clampedNow(entry)))
-        persistLedger()
+        return entry.copy(status = status, outcome = summary, completedAtEpochMillis = completedAtEpochMillis)
     }
 
     private suspend fun stopForLedgerFailure(
@@ -430,25 +487,29 @@ class OperationCoordinator(
         index: Int,
         status: OperationStepStatus,
         outcome: String?,
+        finalizeWith: SdkmanTransaction? = null,
     ) {
         val current = entry(id)
         val completedAt = if (status == OperationStepStatus.Running) null else clampedNow(current)
-        replace(
-            current.copy(
-                steps =
-                    current.steps.map { step ->
-                        if (step.index == index) {
-                            step.copy(
-                                status = status,
-                                outcome = outcome,
-                                completedAtEpochMillis = completedAt,
-                            )
-                        } else {
-                            step
-                        }
-                    },
-            ),
-        )
+        val updatedSteps =
+            current.steps.map { step ->
+                if (step.index == index) {
+                    step.copy(
+                        status = status,
+                        outcome = outcome,
+                        completedAtEpochMillis = completedAt,
+                    )
+                } else {
+                    step
+                }
+            }
+        val updatedEntry =
+            if (finalizeWith != null) {
+                finalizeEntrySnapshot(current.copy(steps = updatedSteps), finalizeWith, completedAt ?: clampedNow(current))
+            } else {
+                current.copy(steps = updatedSteps)
+            }
+        replace(updatedEntry)
     }
 
     private fun clampedNow(entry: OperationJournalEntry): Long = maxOf(clock(), entry.startedAtEpochMillis)
@@ -489,13 +550,27 @@ class OperationCoordinator(
         }
     }
 
-    /** Retry retained revisions only. An unreadable ledger is never overwritten through this API. */
-    suspend fun retryPersistence(): Boolean = lifecycle.withLock { readable && persistLedger() }
+    /** Retry retained revisions only. An unreadable or uninitialized ledger is never overwritten through this API. */
+    suspend fun retryPersistence(): Boolean = lifecycle.withLock { readable && _state.value.initialized && persistSnapshot() }
+
+    private suspend fun persistStartupReconciliation() {
+        try {
+            persistLedger()
+        } catch (cancelled: CancellationException) {
+            unpersistedChanges.value = true
+            _state.update {
+                it.copy(
+                    ledgerFailure =
+                        "Task ledger startup reconciliation was interrupted before being durably saved.",
+                )
+            }
+            throw cancelled
+        }
+    }
 
     private suspend fun persistLedger(): Boolean {
-        val saved = persistSnapshot()
-        if (!saved) unpersistedChanges.value = true
-        return saved
+        unpersistedChanges.value = true
+        return persistSnapshot()
     }
 
     private suspend fun persistPreAdmission(): Boolean = persistSnapshot()
@@ -547,6 +622,14 @@ class OperationCoordinator(
         val version: String,
     )
 
+    private data class StepExecutionContext(
+        val id: Long,
+        val transaction: SdkmanTransaction,
+        val failedInstalls: Set<CommandTarget> = emptySet(),
+    ) {
+        fun withFailedInstall(target: CommandTarget): StepExecutionContext = copy(failedInstalls = failedInstalls + target)
+    }
+
     private sealed interface StepOutcome {
         data object Continue : StepOutcome
 
@@ -556,8 +639,6 @@ class OperationCoordinator(
 
         data object LedgerStopped : StepOutcome
     }
-
-    private fun PlannedSdkmanCommand.requireTarget(): CommandTarget = CommandTarget(requireNotNull(candidate), requireNotNull(version))
 }
 
 private fun SdkmanTransaction.summaryLabel(): String =

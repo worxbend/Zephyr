@@ -140,7 +140,6 @@ fun main() {
 
 /** The only production assembly point; common code receives ports, never adapter factories. */
 private fun createRuntime(): AppRuntime {
-    val settings = AppSettingsStore(createAppSettingsRepository())
     val proxyConfigurationService = createProxyConfigurationService()
     val sdkmanHomeConfigurationService = createSdkmanHomeConfigurationService()
     val proxyEnvironmentProvider =
@@ -152,18 +151,17 @@ private fun createRuntime(): AppRuntime {
             "Desktop runtime requires an SdkmanHomeConfigurationService implementing SdkmanHomePathResolver."
         }
     configureSensitiveLogPaths(sdkmanHomePathResolver)
-    val viewModel =
-        ZephyrViewModel(
-            repository =
-                createSdkmanRepository(
-                    proxyEnvironmentProvider = proxyEnvironmentProvider,
-                    sdkmanHomePathResolver = sdkmanHomePathResolver,
-                ),
-            journalExporter = createOperationJournalExporter(sdkmanHomePathResolver),
-            diagnosticsExporter = createDiagnosticsExporter(sdkmanHomePathResolver),
-            operationStore = createOperationStore(sdkmanHomePathResolver),
-            activityStore = createActivityStore(sdkmanHomePathResolver),
+    val settingsRepository = createAppSettingsRepository()
+    val sdkmanRepository =
+        createSdkmanRepository(
+            proxyEnvironmentProvider = proxyEnvironmentProvider,
+            sdkmanHomePathResolver = sdkmanHomePathResolver,
         )
+    val journalExporter = createOperationJournalExporter(sdkmanHomePathResolver)
+    val diagnosticsExporter = createDiagnosticsExporter(sdkmanHomePathResolver)
+    val operationStore = createOperationStore(sdkmanHomePathResolver)
+    val activityStore = createActivityStore(sdkmanHomePathResolver)
+    val desktopNotificationService = createDesktopNotificationService()
     val services =
         AppServices(
             browserLauncher = createBrowserLauncher(),
@@ -175,6 +173,31 @@ private fun createRuntime(): AppRuntime {
             sdkmanHomeConfigurationService = sdkmanHomeConfigurationService,
             portablePreferencesService = createPortablePreferencesService(),
         )
-    val policies = AppPolicyCoordinator(viewModel.state, settings, createDesktopNotificationService(), viewModel::refreshMetadataIfIdle)
-    return AppRuntime(viewModel, settings, services, policies)
+    var settings: AppSettingsStore? = null
+    var viewModel: ZephyrViewModel? = null
+    var policies: AppPolicyCoordinator? = null
+    try {
+        settings = AppSettingsStore(settingsRepository)
+        viewModel =
+            ZephyrViewModel(
+                repository = sdkmanRepository,
+                journalExporter = journalExporter,
+                diagnosticsExporter = diagnosticsExporter,
+                operationStore = operationStore,
+                activityStore = activityStore,
+            )
+        policies =
+            AppPolicyCoordinator(
+                states = viewModel.state,
+                settings = settings,
+                notifications = desktopNotificationService,
+                refreshMetadataIfIdle = viewModel::refreshMetadataIfIdle,
+            )
+        return AppRuntime(viewModel, settings, services, policies)
+    } catch (failure: Throwable) {
+        runCatching { policies?.close() }.onFailure(failure::addSuppressed)
+        runCatching { viewModel?.close() }.onFailure(failure::addSuppressed)
+        runCatching { settings?.close() }.onFailure(failure::addSuppressed)
+        throw failure
+    }
 }

@@ -37,7 +37,11 @@ data class VersionStorage(
     val remoteAvailability: RemoteAvailability,
 ) {
     val bytes: Long?
-        get() = (measurement as? StorageMeasurement.Exact)?.bytes
+        get() =
+            when (measurement) {
+                is StorageMeasurement.Exact -> measurement.bytes
+                is StorageMeasurement.Unknown -> null
+            }
 
     val cleanupDisposition: StorageCleanupDisposition
         get() =
@@ -120,12 +124,24 @@ val storageSizeComparator: Comparator<VersionStorage> =
         .thenBy { it.candidateDisplayName.lowercase() }
         .thenBy { it.version }
 
-fun List<VersionStorage>.storageTotal(): StorageTotal =
-    StorageTotal(
-        knownBytes =
-            fold(0L) { total, entry ->
-                val bytes = entry.bytes ?: return@fold total
-                if (Long.MAX_VALUE - total < bytes) Long.MAX_VALUE else total + bytes
-            },
-        unknownEntries = count { it.measurement is StorageMeasurement.Unknown },
-    )
+fun List<VersionStorage>.storageTotal(): StorageTotal {
+    var knownBytes = 0L
+    var unknownEntries = 0
+    for (entry in this) {
+        when (val measurement = entry.measurement) {
+            is StorageMeasurement.Exact -> {
+                if (Long.MAX_VALUE - knownBytes < measurement.bytes) {
+                    knownBytes = Long.MAX_VALUE
+                    unknownEntries += 1
+                } else {
+                    knownBytes += measurement.bytes
+                }
+            }
+
+            is StorageMeasurement.Unknown -> {
+                unknownEntries += 1
+            }
+        }
+    }
+    return StorageTotal(knownBytes = knownBytes, unknownEntries = unknownEntries)
+}

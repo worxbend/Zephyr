@@ -36,8 +36,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.domain.CandidateCatalogItem
+import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.JDK_VENDOR_KNOWLEDGE_VERSION
 import com.worxbend.zephyr.domain.JavaVersion
+import com.worxbend.zephyr.domain.JdkVendorKnowledge
+import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.jdkVendorKnowledge
@@ -174,16 +177,9 @@ internal fun BrowseScreen(
 ) {
     val javaCandidate = remember(state.candidates) { state.candidates.firstOrNull { it.name == "java" } }
     val jdkPackage = state.selectedCandidate?.takeIf { it.name == "java" } ?: javaCandidate
-    var query by remember { mutableStateOf("") }
+    var filters by remember { mutableStateOf(JdkFilterState.Default) }
     var grouping by remember { mutableStateOf(JavaVersionGrouping.FeatureVersion) }
-    var statusFilter by remember { mutableStateOf(JavaVersionStatusFilter.All) }
-    var providerFilter by remember { mutableStateOf<String?>(null) }
-    var versionSort by remember { mutableStateOf(JavaVersionSort.Catalog) }
-    var providerMenuOpen by remember { mutableStateOf(false) }
-    var savedFilterName by remember { mutableStateOf("") }
-    var collapsedGroups by remember(grouping, query, statusFilter, providerFilter, versionSort) {
-        mutableStateOf(emptySet<String>())
-    }
+    var collapsedGroups by remember(grouping, filters) { mutableStateOf(emptySet<String>()) }
     val allJavaVersions =
         remember(jdkPackage?.installedVersions) {
             jdkPackage?.installedVersions.orEmpty().map { it.toJavaVersion() }
@@ -196,13 +192,15 @@ internal fun BrowseScreen(
                 }.distinctBy { it.first }
                 .sortedBy { it.second }
         }
+    val providerLabels = remember(providers) { providers.toMap() }
+    val selectedProviderLabel = filters.providerCode?.let { code -> providerLabels[code] ?: code }
     val filteredVersions =
-        remember(allJavaVersions, query, statusFilter, providerFilter, versionSort) {
+        remember(allJavaVersions, filters) {
             allJavaVersions.filterAndSort(
-                query = query,
-                status = statusFilter,
-                providerCode = providerFilter,
-                sort = versionSort,
+                query = filters.query,
+                status = filters.status,
+                providerCode = filters.providerCode,
+                sort = filters.sort,
             )
         }
     val orderedGroups =
@@ -220,8 +218,8 @@ internal fun BrowseScreen(
         }
     val updateTargets = remember(jdkPackage?.installedVersions) { jdkPackage?.installedVersions.orEmpty().updateTargets() }
     val cleanupVersions =
-        remember(state.localOnlyScanProgress, state.protectedVersions, javaCandidate) {
-            javaCandidate?.let { trustedCleanupVersions(state, it).toSet() }.orEmpty()
+        remember(state.localOnlyScanProgress, state.protectedVersions, jdkPackage) {
+            jdkPackage?.let { trustedCleanupVersions(state, it).toSet() }.orEmpty()
         }
     val catalogActions =
         remember(viewModel) {
@@ -231,247 +229,56 @@ internal fun BrowseScreen(
             )
         }
     val terminalLaunchController = rememberVersionTerminalLaunchController()
-    val filtersActive =
-        query.isNotBlank() ||
-            statusFilter != JavaVersionStatusFilter.All ||
-            providerFilter != null ||
-            versionSort != JavaVersionSort.Catalog
     val isLoadingJava = state.detailLoadingCandidate == "java" && state.selectedCandidate?.name != "java"
+    val resetFilters: () -> Unit = { filters = JdkFilterState.Default }
+    val refreshMetadata: () -> Unit = { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Expanded filters remain reachable without pushing the version list out of the window.
         val filterMaxHeight = maxHeight * 0.5f
         Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
-            Column(
-                modifier = Modifier.fillMaxWidth().heightIn(max = filterMaxHeight).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                PageTitle(
-                    "Browse JDKs",
-                    "${state.catalogFreshnessDescription()} ${jdkPackage?.installedVersions?.size ?: 0} version(s) loaded.",
-                )
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SearchField(query, { query = it }, "Search JDKs", Modifier.width(280.dp))
-                    ZephyrSegmentedControl(
-                        options = JavaVersionGrouping.entries,
-                        selected = grouping,
-                        label = JavaVersionGrouping::label,
-                        onSelected = { grouping = it },
-                    )
-                    ZephyrToolbarButton(
-                        label = "Favorite vendors",
-                        detail =
-                            settings.favoriteJdkVendors.size
-                                .takeIf { it > 0 }
-                                ?.toString(),
-                        onClick = { grouping = JavaVersionGrouping.Provider },
-                    )
-                }
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ZephyrSegmentedControl(
-                        options = JavaVersionStatusFilter.entries,
-                        selected = statusFilter,
-                        label = JavaVersionStatusFilter::label,
-                        onSelected = { statusFilter = it },
-                    )
-                    Box {
-                        ZephyrToolbarButton(
-                            label = "Vendor",
-                            detail =
-                                providerFilter?.let { selected ->
-                                    providers.firstOrNull { it.first == selected }?.second ?: selected
-                                } ?: "all",
-                            onClick = { providerMenuOpen = true },
-                        )
-                        DropdownMenu(
-                            expanded = providerMenuOpen,
-                            onDismissRequest = { providerMenuOpen = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("All vendors") },
-                                onClick = {
-                                    providerFilter = null
-                                    providerMenuOpen = false
-                                },
-                            )
-                            providers.forEach { (code, name) ->
-                                DropdownMenuItem(
-                                    text = { Text(name) },
-                                    onClick = {
-                                        providerFilter = code
-                                        providerMenuOpen = false
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    ZephyrSegmentedControl(
-                        options = JavaVersionSort.entries,
-                        selected = versionSort,
-                        label = JavaVersionSort::label,
-                        onSelected = { versionSort = it },
-                    )
-                    Text(
-                        "${filteredVersions.size} shown",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (filtersActive) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        verticalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        if (query.isNotBlank()) Badge("Search: $query")
-                        if (statusFilter != JavaVersionStatusFilter.All) Badge(statusFilter.label, BadgeTone.Primary)
-                        providerFilter?.let { code ->
-                            Badge(
-                                "Vendor: ${providers.firstOrNull { it.first == code }?.second ?: code}",
-                                BadgeTone.Primary,
-                            )
-                        }
-                        if (versionSort != JavaVersionSort.Catalog) Badge("Sort: ${versionSort.label}")
-                        ZephyrToolbarButton(
-                            label = "Clear filters",
-                            onClick = {
-                                query = ""
-                                statusFilter = JavaVersionStatusFilter.All
-                                providerFilter = null
-                                versionSort = JavaVersionSort.Catalog
-                            },
-                        )
-                        OutlinedTextField(
-                            value = savedFilterName,
-                            onValueChange = { savedFilterName = it.take(40) },
-                            modifier = Modifier.width(180.dp),
-                            singleLine = true,
-                            label = { Text("Filter name") },
-                        )
-                        ZephyrToolbarButton(
-                            label = "Save filter",
-                            onClick = {
-                                val saved =
-                                    SavedJdkFilter(
-                                        name = savedFilterName.trim(),
-                                        query = query,
-                                        status = statusFilter.name,
-                                        providerCode = providerFilter,
-                                        sort = versionSort.name,
-                                    )
-                                onSettingsChange {
-                                    it.copy(
-                                        savedJdkFilters =
-                                            (
-                                                it.savedJdkFilters.filterNot { existing ->
-                                                    existing.name.equals(saved.name, ignoreCase = true)
-                                                } + saved
-                                            ).sortedBy { filter -> filter.name.lowercase() },
-                                    )
-                                }
-                                savedFilterName = ""
-                            },
-                            enabled = savedFilterName.isNotBlank(),
+            JdkBrowseFilterPanel(
+                subtitle = "${state.catalogFreshnessDescription()} ${jdkPackage?.installedVersions?.size ?: 0} version(s) loaded.",
+                filters = filters,
+                grouping = grouping,
+                providers = providers,
+                selectedProviderLabel = selectedProviderLabel,
+                shownCount = filteredVersions.size,
+                favoriteJdkVendorsCount = settings.favoriteJdkVendors.size,
+                savedFilters = settings.savedJdkFilters,
+                onFiltersChange = { filters = it },
+                onResetFilters = resetFilters,
+                onGroupingChange = { grouping = it },
+                onSaveFilter = { saved ->
+                    onSettingsChange {
+                        it.copy(
+                            savedJdkFilters =
+                                (
+                                    it.savedJdkFilters.filterNot { existing ->
+                                        existing.name.equals(saved.name, ignoreCase = true)
+                                    } + saved
+                                ).sortedBy { filter -> filter.name.lowercase() },
                         )
                     }
-                }
-                providerFilter?.let(::jdkVendorKnowledge)?.let { knowledge ->
-                    ZephyrPanel(Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(LocalZephyrMetrics.current.panelPadding),
-                            verticalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Column {
-                                    Text(knowledge.displayName, fontWeight = FontWeight.SemiBold)
-                                    Text(
-                                        "Maintained by ${knowledge.maintainer}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Badge("Knowledge $JDK_VENDOR_KNOWLEDGE_VERSION", BadgeTone.Primary)
-                            }
-                            Text(knowledge.summary, style = MaterialTheme.typography.bodySmall)
-                            Text(
-                                knowledge.supportCharacteristics,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                "Source: ${knowledge.sourceUrl}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.tertiary,
-                            )
-                        }
-                    }
-                }
-                if (settings.savedJdkFilters.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        verticalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        Text(
-                            "Saved:",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        settings.savedJdkFilters.forEach { saved ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                ZephyrToolbarButton(
-                                    label = saved.name,
-                                    onClick = {
-                                        query = saved.query
-                                        statusFilter = JavaVersionStatusFilter.entries
-                                            .firstOrNull { it.name == saved.status }
-                                            ?: JavaVersionStatusFilter.All
-                                        providerFilter = saved.providerCode
-                                        versionSort = JavaVersionSort.entries
-                                            .firstOrNull { it.name == saved.sort }
-                                            ?: JavaVersionSort.Catalog
-                                    },
-                                )
-                                TextButton(
-                                    onClick = {
-                                        onSettingsChange {
-                                            it.copy(savedJdkFilters = it.savedJdkFilters - saved)
-                                        }
-                                    },
-                                    modifier =
-                                        Modifier.semantics {
-                                            contentDescription = "Delete saved filter ${saved.name}"
-                                        },
-                                ) {
-                                    Text("×", modifier = Modifier.clearAndSetSemantics {})
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+                },
+                onDeleteSavedFilter = { saved ->
+                    onSettingsChange { it.copy(savedJdkFilters = it.savedJdkFilters - saved) }
+                },
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = filterMaxHeight)
+                        .verticalScroll(rememberScrollState()),
+            )
             if (isLoadingJava && allJavaVersions.isEmpty()) {
                 ZephyrProgressIndicator()
                 return@Column
             }
             if (jdkPackage == null) {
-                EmptyState(
-                    "JDK versions unavailable",
-                    "Refresh SDKMAN metadata to load Java distributions and versions.",
-                    "Refresh metadata",
-                ) {
-                    viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
-                }
+                JdkRefreshEmptyState(
+                    title = "JDK versions unavailable",
+                    onRefreshMetadata = refreshMetadata,
+                )
                 return@Column
             }
             if (isLoadingJava) {
@@ -487,94 +294,411 @@ internal fun BrowseScreen(
                     )
                 }
             }
-
             if (filteredVersions.isEmpty()) {
-                val filteredOut = allJavaVersions.isNotEmpty() && filtersActive
-                if (filteredOut) {
+                if (allJavaVersions.isNotEmpty() && filters.isActive) {
                     EmptyState(
                         "No matching JDKs",
                         "No Java versions match the active search, status, and vendor filters.",
                         "Clear filters",
-                    ) {
-                        query = ""
-                        statusFilter = JavaVersionStatusFilter.All
-                        providerFilter = null
-                        versionSort = JavaVersionSort.Catalog
-                    }
+                        onAction = resetFilters,
+                    )
                 } else {
-                    EmptyState(
-                        "No JDK versions available",
-                        "Refresh SDKMAN metadata to load Java distributions and versions.",
-                        "Refresh metadata",
-                    ) {
-                        viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
-                    }
+                    JdkRefreshEmptyState(
+                        title = "No JDK versions available",
+                        onRefreshMetadata = refreshMetadata,
+                    )
                 }
                 return@Column
             }
+            JdkVersionGroupsList(
+                orderedGroups = orderedGroups,
+                grouping = grouping,
+                collapsedGroups = collapsedGroups,
+                onToggleGroup = { title ->
+                    collapsedGroups = collapsedGroups.updated(title, title !in collapsedGroups)
+                },
+                favoriteJdkVendors = settings.favoriteJdkVendors,
+                onToggleFavoriteVendor = { code, favorite ->
+                    onSettingsChange {
+                        it.copy(favoriteJdkVendors = it.favoriteJdkVendors.updated(code, !favorite))
+                    }
+                },
+                updateTargets = updateTargets,
+                catalogActions = catalogActions,
+                sdkmanHome = state.sdkmanStatus.home,
+                protectedVersions = state.protectedVersions,
+                cleanupVersions = cleanupVersions,
+                onClean = onClean,
+                onUninstall = onUninstall,
+                terminalLaunchController = terminalLaunchController,
+            )
+        }
+    }
+}
 
-            ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
-                orderedGroups.forEach { (title, groupVersions) ->
-                    if (title.isNotBlank()) {
-                        item(key = "header:$title") {
-                            val providerCode =
-                                groupVersions
-                                    .firstOrNull()
-                                    ?.providerCode
-                                    .takeIf { grouping == JavaVersionGrouping.Provider }
-                            val favorite = providerCode in settings.favoriteJdkVendors
-                            AccordionHeader(
-                                title = title,
-                                count = groupVersions.size,
-                                collapsed = title in collapsedGroups,
-                                onClick = {
-                                    collapsedGroups =
-                                        if (title in collapsedGroups) {
-                                            collapsedGroups - title
-                                        } else {
-                                            collapsedGroups + title
-                                        }
-                                },
-                                actionLabel =
-                                    providerCode?.let {
-                                        if (favorite) "★ Favorite" else "☆ Favorite"
-                                    },
-                                onAction =
-                                    providerCode?.let { code ->
-                                        {
-                                            onSettingsChange {
-                                                it.copy(
-                                                    favoriteJdkVendors = it.favoriteJdkVendors.updated(code, !favorite),
-                                                )
-                                            }
-                                        }
-                                    },
-                            )
-                        }
-                    }
-                    if (title.isBlank() || title !in collapsedGroups) {
-                        items(groupVersions, key = { it.identifier }) { java ->
-                            VersionRow(
-                                candidateName = "java",
-                                version = java.toCandidateVersion(),
-                                updateTargets = updateTargets,
-                                actions = catalogActions,
-                                sdkmanHome = state.sdkmanStatus.home,
-                                isProtected = state.protectedVersions.containsTarget("java", java.identifier),
-                                onClean = onClean,
-                                onUninstall = onUninstall,
-                                cleanupEligible = java.identifier in cleanupVersions,
-                                terminalLaunching = terminalLaunchController.isLaunching("java", java.identifier),
-                                terminalResult = terminalLaunchController.resultFor("java", java.identifier),
-                                onOpenTerminal = { terminalLaunchController.launch(state.sdkmanStatus.home, "java", java.identifier) },
-                            )
-                        }
-                    }
+@Composable
+private fun JdkBrowseFilterPanel(
+    subtitle: String,
+    filters: JdkFilterState,
+    grouping: JavaVersionGrouping,
+    providers: List<Pair<String, String>>,
+    selectedProviderLabel: String?,
+    shownCount: Int,
+    favoriteJdkVendorsCount: Int,
+    savedFilters: List<SavedJdkFilter>,
+    onFiltersChange: (JdkFilterState) -> Unit,
+    onResetFilters: () -> Unit,
+    onGroupingChange: (JavaVersionGrouping) -> Unit,
+    onSaveFilter: (SavedJdkFilter) -> Unit,
+    onDeleteSavedFilter: (SavedJdkFilter) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var savedFilterName by remember { mutableStateOf("") }
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        PageTitle("Browse JDKs", subtitle)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SearchField(
+                value = filters.query,
+                onValueChange = { onFiltersChange(filters.copy(query = it)) },
+                placeholder = "Search JDKs",
+                modifier = Modifier.width(280.dp),
+            )
+            ZephyrSegmentedControl(
+                options = JavaVersionGrouping.entries,
+                selected = grouping,
+                label = JavaVersionGrouping::label,
+                onSelected = onGroupingChange,
+            )
+            ZephyrToolbarButton(
+                label = "Favorite vendors",
+                detail = favoriteJdkVendorsCount.takeIf { it > 0 }?.toString(),
+                onClick = { onGroupingChange(JavaVersionGrouping.Provider) },
+            )
+        }
+        JdkFilterToolbarRow(
+            filters = filters,
+            providers = providers,
+            selectedProviderLabel = selectedProviderLabel,
+            shownCount = shownCount,
+            onFiltersChange = onFiltersChange,
+        )
+        if (filters.isActive) {
+            JdkActiveFiltersRow(
+                filters = filters,
+                selectedProviderLabel = selectedProviderLabel,
+                savedFilterName = savedFilterName,
+                onSavedFilterNameChange = { savedFilterName = it.take(40) },
+                onClearFilters = onResetFilters,
+                onSaveFilter = {
+                    onSaveFilter(filters.toSavedJdkFilter(savedFilterName.trim()))
+                    savedFilterName = ""
+                },
+            )
+        }
+        filters.providerCode?.let(::jdkVendorKnowledge)?.let { knowledge ->
+            JdkVendorKnowledgeCard(knowledge)
+        }
+        if (savedFilters.isNotEmpty()) {
+            SavedJdkFiltersRow(
+                savedFilters = savedFilters,
+                onApplyFilter = { onFiltersChange(it.toJdkFilterState()) },
+                onDeleteFilter = onDeleteSavedFilter,
+            )
+        }
+    }
+}
+
+@Composable
+private fun JdkFilterToolbarRow(
+    filters: JdkFilterState,
+    providers: List<Pair<String, String>>,
+    selectedProviderLabel: String?,
+    shownCount: Int,
+    onFiltersChange: (JdkFilterState) -> Unit,
+) {
+    var providerMenuOpen by remember { mutableStateOf(false) }
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ZephyrSegmentedControl(
+            options = JavaVersionStatusFilter.entries,
+            selected = filters.status,
+            label = JavaVersionStatusFilter::label,
+            onSelected = { onFiltersChange(filters.copy(status = it)) },
+        )
+        Box {
+            ZephyrToolbarButton(
+                label = "Vendor",
+                detail = selectedProviderLabel ?: "all",
+                onClick = { providerMenuOpen = true },
+            )
+            DropdownMenu(
+                expanded = providerMenuOpen,
+                onDismissRequest = { providerMenuOpen = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text("All vendors") },
+                    onClick = {
+                        onFiltersChange(filters.copy(providerCode = null))
+                        providerMenuOpen = false
+                    },
+                )
+                providers.forEach { (code, name) ->
+                    DropdownMenuItem(
+                        text = { Text(name) },
+                        onClick = {
+                            onFiltersChange(filters.copy(providerCode = code))
+                            providerMenuOpen = false
+                        },
+                    )
+                }
+            }
+        }
+        ZephyrSegmentedControl(
+            options = JavaVersionSort.entries,
+            selected = filters.sort,
+            label = JavaVersionSort::label,
+            onSelected = { onFiltersChange(filters.copy(sort = it)) },
+        )
+        Text(
+            "$shownCount shown",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun JdkActiveFiltersRow(
+    filters: JdkFilterState,
+    selectedProviderLabel: String?,
+    savedFilterName: String,
+    onSavedFilterNameChange: (String) -> Unit,
+    onClearFilters: () -> Unit,
+    onSaveFilter: () -> Unit,
+) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        if (filters.query.isNotBlank()) Badge("Search: ${filters.query}")
+        if (filters.status != JavaVersionStatusFilter.All) Badge(filters.status.label, BadgeTone.Primary)
+        selectedProviderLabel?.let { label ->
+            Badge("Vendor: $label", BadgeTone.Primary)
+        }
+        if (filters.sort != JavaVersionSort.Catalog) Badge("Sort: ${filters.sort.label}")
+        ZephyrToolbarButton(
+            label = "Clear filters",
+            onClick = onClearFilters,
+        )
+        OutlinedTextField(
+            value = savedFilterName,
+            onValueChange = onSavedFilterNameChange,
+            modifier = Modifier.width(180.dp),
+            singleLine = true,
+            label = { Text("Filter name") },
+        )
+        ZephyrToolbarButton(
+            label = "Save filter",
+            onClick = onSaveFilter,
+            enabled = savedFilterName.isNotBlank(),
+        )
+    }
+}
+
+@Composable
+private fun JdkVendorKnowledgeCard(knowledge: JdkVendorKnowledge) {
+    ZephyrPanel(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(LocalZephyrMetrics.current.panelPadding),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column {
+                    Text(knowledge.displayName, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Maintained by ${knowledge.maintainer}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Badge("Knowledge $JDK_VENDOR_KNOWLEDGE_VERSION", BadgeTone.Primary)
+            }
+            Text(knowledge.summary, style = MaterialTheme.typography.bodySmall)
+            Text(
+                knowledge.supportCharacteristics,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "Source: ${knowledge.sourceUrl}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.tertiary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SavedJdkFiltersRow(
+    savedFilters: List<SavedJdkFilter>,
+    onApplyFilter: (SavedJdkFilter) -> Unit,
+    onDeleteFilter: (SavedJdkFilter) -> Unit,
+) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Text(
+            "Saved:",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        savedFilters.forEach { saved ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ZephyrToolbarButton(
+                    label = saved.name,
+                    onClick = { onApplyFilter(saved) },
+                )
+                TextButton(
+                    onClick = { onDeleteFilter(saved) },
+                    modifier =
+                        Modifier.semantics {
+                            contentDescription = "Delete saved filter ${saved.name}"
+                        },
+                ) {
+                    Text("×", modifier = Modifier.clearAndSetSemantics {})
                 }
             }
         }
     }
 }
+
+@Composable
+private fun JdkRefreshEmptyState(
+    title: String,
+    onRefreshMetadata: () -> Unit,
+) {
+    EmptyState(
+        title = title,
+        text = "Refresh SDKMAN metadata to load Java distributions and versions.",
+        action = "Refresh metadata",
+        onAction = onRefreshMetadata,
+    )
+}
+
+@Composable
+private fun JdkVersionGroupsList(
+    orderedGroups: List<Map.Entry<String, List<JavaVersion>>>,
+    grouping: JavaVersionGrouping,
+    collapsedGroups: Set<String>,
+    onToggleGroup: (String) -> Unit,
+    favoriteJdkVendors: Set<String>,
+    onToggleFavoriteVendor: (String, Boolean) -> Unit,
+    updateTargets: List<CandidateVersion>,
+    catalogActions: CatalogActions,
+    sdkmanHome: String?,
+    protectedVersions: Set<ProtectedVersion>,
+    cleanupVersions: Set<String>,
+    onClean: (String, List<String>) -> Unit,
+    onUninstall: (String, String) -> Unit,
+    terminalLaunchController: VersionTerminalLaunchController,
+) {
+    ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
+        orderedGroups.forEach { (title, groupVersions) ->
+            if (title.isNotBlank()) {
+                item(key = "header:$title") {
+                    val providerCode =
+                        groupVersions
+                            .firstOrNull()
+                            ?.providerCode
+                            .takeIf { grouping == JavaVersionGrouping.Provider }
+                    val favorite = providerCode in favoriteJdkVendors
+                    AccordionHeader(
+                        title = title,
+                        count = groupVersions.size,
+                        collapsed = title in collapsedGroups,
+                        onClick = { onToggleGroup(title) },
+                        actionLabel =
+                            providerCode?.let {
+                                if (favorite) "★ Favorite" else "☆ Favorite"
+                            },
+                        onAction =
+                            providerCode?.let { code ->
+                                { onToggleFavoriteVendor(code, favorite) }
+                            },
+                    )
+                }
+            }
+            if (title.isBlank() || title !in collapsedGroups) {
+                items(groupVersions, key = { it.identifier }) { java ->
+                    VersionRow(
+                        candidateName = "java",
+                        version = java.toCandidateVersion(),
+                        updateTargets = updateTargets,
+                        actions = catalogActions,
+                        sdkmanHome = sdkmanHome,
+                        isProtected = protectedVersions.containsTarget("java", java.identifier),
+                        onClean = onClean,
+                        onUninstall = onUninstall,
+                        cleanupEligible = java.identifier in cleanupVersions,
+                        terminalLaunching = terminalLaunchController.isLaunching("java", java.identifier),
+                        terminalResult = terminalLaunchController.resultFor("java", java.identifier),
+                        onOpenTerminal = { terminalLaunchController.launch(sdkmanHome, "java", java.identifier) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+private data class JdkFilterState(
+    val query: String = "",
+    val status: JavaVersionStatusFilter = JavaVersionStatusFilter.All,
+    val providerCode: String? = null,
+    val sort: JavaVersionSort = JavaVersionSort.Catalog,
+) {
+    val isActive: Boolean
+        get() =
+            query.isNotBlank() ||
+                status != JavaVersionStatusFilter.All ||
+                providerCode != null ||
+                sort != JavaVersionSort.Catalog
+
+    fun toSavedJdkFilter(name: String): SavedJdkFilter =
+        SavedJdkFilter(
+            name = name,
+            query = query,
+            status = status.name,
+            providerCode = providerCode,
+            sort = sort.name,
+        )
+
+    companion object {
+        val Default = JdkFilterState()
+    }
+}
+
+private fun SavedJdkFilter.toJdkFilterState(): JdkFilterState =
+    JdkFilterState(
+        query = query,
+        status = JavaVersionStatusFilter.entries.firstOrNull { it.name == status } ?: JavaVersionStatusFilter.All,
+        providerCode = providerCode,
+        sort = JavaVersionSort.entries.firstOrNull { it.name == sort } ?: JavaVersionSort.Catalog,
+    )
 
 internal fun Set<String>.updated(
     value: String,

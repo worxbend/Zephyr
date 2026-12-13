@@ -67,8 +67,9 @@ fun AppSettings.applyPortablePreferences(portable: PortablePreferences): AppSett
         savedJdkFilters = portable.savedJdkFilters,
     )
 
-fun renderPortablePreferences(value: PortablePreferences): String =
-    buildString {
+fun renderPortablePreferences(value: PortablePreferences): String {
+    validatePortablePreferences(value)
+    return buildString {
         appendLine("zephyr-portable-preferences=1")
         appendLine("theme=${value.themePreference.name}")
         appendLine("density=${value.uiDensity.name}")
@@ -84,7 +85,7 @@ fun renderPortablePreferences(value: PortablePreferences): String =
         appendLine("navigation-width=${value.navigationWidthDp.normalizedNavigationWidth()}")
         value.favoriteCandidates.sorted().forEach { appendLine("favorite-candidate\t${it.escaped()}") }
         value.favoriteJdkVendors.sorted().forEach { appendLine("favorite-vendor\t${it.escaped()}") }
-        value.recentCandidates.forEach { appendLine("recent\t${it.escaped()}") }
+        value.recentCandidates.distinct().forEach { appendLine("recent\t${it.escaped()}") }
         value.toolchainProfiles.sortedBy { it.name }.forEach { profile ->
             profile.targets.sortedBy { it.candidate }.forEach { target ->
                 appendLine("profile\t${profile.name.escaped()}\t${target.candidate.escaped()}\t${target.version.escaped()}")
@@ -97,6 +98,37 @@ fun renderPortablePreferences(value: PortablePreferences): String =
             )
         }
     }
+}
+
+private fun validatePortablePreferences(value: PortablePreferences) {
+    value.favoriteCandidates.forEach { candidate ->
+        require(candidate.isNotBlank()) { "Favorite candidate must not be blank." }
+    }
+    value.favoriteJdkVendors.forEach { vendor ->
+        require(vendor.isNotBlank()) { "Favorite vendor must not be blank." }
+    }
+    value.recentCandidates.forEach { candidate ->
+        require(candidate.isNotBlank()) { "Recent candidate must not be blank." }
+    }
+    val seenProfileNames = linkedSetOf<String>()
+    value.toolchainProfiles.forEach { profile ->
+        require(profile.name.isNotBlank()) { "Profile name must not be blank." }
+        require(!profile.name.containsControlCharacters()) { "Profile name cannot contain control characters." }
+        require(seenProfileNames.add(profile.name)) { "Duplicate profile name '${profile.name}'." }
+        require(profile.targets.isNotEmpty()) { "Profile '${profile.name}' must have at least one target." }
+        val seenCandidates = linkedSetOf<String>()
+        profile.targets.forEach { target ->
+            require(isValidSdkmanCandidateName(target.candidate)) { "Invalid profile candidate name." }
+            require(isValidSdkmanVersion(target.version)) { "Invalid profile version identifier." }
+            require(seenCandidates.add(target.candidate)) {
+                "Duplicate candidate '${target.candidate}' in profile '${profile.name}'."
+            }
+        }
+    }
+    value.savedJdkFilters.forEach { filter ->
+        require(filter.name.isNotBlank()) { "Saved filter name must not be blank." }
+    }
+}
 
 private val V1_SCALAR_KEYS: Set<String> =
     setOf(
@@ -120,7 +152,7 @@ fun parsePortablePreferences(content: String): PortablePreferences {
     val scalars = linkedMapOf<String, String>()
     val favoriteCandidates = linkedSetOf<String>()
     val favoriteJdkVendors = linkedSetOf<String>()
-    val recentCandidates = mutableListOf<String>()
+    val recentCandidates = linkedSetOf<String>()
     val profileTargets = linkedMapOf<String, MutableList<InstallTarget>>()
     val profileCandidates = linkedMapOf<String, MutableSet<String>>()
     val savedJdkFilters = mutableListOf<SavedJdkFilter>()

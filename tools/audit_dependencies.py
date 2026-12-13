@@ -8,6 +8,7 @@ and 2 means the inventory or service response could not be fully checked.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 from pathlib import Path
 import sys
@@ -80,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         report = audit(read_inventory(args.inventory.read_text(encoding="utf-8")))
-    except (ValueError, OSError, TimeoutError) as failure:
+    except (ValueError, OSError, http.client.HTTPException) as failure:
         print(f"Dependency audit incomplete: {failure}", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2))

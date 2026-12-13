@@ -75,7 +75,7 @@ class AppSettingsStore(
 
     private sealed interface CloseJoin {
         data class AlreadyClosed(
-            val result: SettingsCloseResult.Saved,
+            val result: SettingsCloseResult,
         ) : CloseJoin
 
         data class Waiting(
@@ -91,6 +91,10 @@ class AppSettingsStore(
         data object Reopened : CloseAction
 
         data class CompleteFailed(
+            val result: SettingsCloseResult.Failed,
+        ) : CloseAction
+
+        data class CompleteFailedAndStop(
             val result: SettingsCloseResult.Failed,
         ) : CloseAction
 
@@ -111,21 +115,39 @@ class AppSettingsStore(
         ) : Request
     }
 
-    private data class Admission(
-        val open: Boolean = true,
-        val closedResult: SettingsCloseResult.Saved? = null,
-        val submissions: Int = 0,
-        val closing: CloseDrain? = null,
-        val closeWaiters: Int = 0,
-        val forceClose: Boolean = false,
-        val pendingRetry: Boolean = false,
-    ) {
-        fun isRecoverableTimedOutClose(): Boolean = closedResult == null && closing != null && closeWaiters == 0 && !forceClose
+    private sealed interface Admission {
+        data class Open(
+            val submissions: Int = 0,
+        ) : Admission {
+            init {
+                require(submissions >= 0) { "Submission count must be non-negative." }
+            }
+        }
+
+        data class Closing(
+            val drain: CloseDrain,
+            val submissions: Int,
+            val closeWaiters: Int,
+            val forceClose: Boolean,
+            val pendingRetry: Boolean,
+        ) : Admission {
+            init {
+                require(submissions >= 0 && closeWaiters >= 0) {
+                    "Submission and close waiter counts must be non-negative."
+                }
+            }
+
+            fun isRecoverableTimedOutClose(): Boolean = closeWaiters == 0 && !forceClose
+        }
+
+        data class Closed(
+            val result: SettingsCloseResult,
+        ) : Admission
     }
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val requests = Channel<Request>(Channel.UNLIMITED)
-    private val admission = MutableStateFlow(Admission())
+    private val admission = MutableStateFlow<Admission>(Admission.Open())
     private val _state = MutableStateFlow(AppSettings())
     val state: StateFlow<AppSettings> = _state
     private val _saveStatus = MutableStateFlow<SettingsSaveStatus>(SettingsSaveStatus.Loading)
@@ -177,39 +199,60 @@ class AppSettingsStore(
     /** Retry the retained dirty revision (or a failed initial read), including unchanged values. */
     fun retry() {
         while (true) {
-            val current = admission.value
-            if (current.open) {
-                if (admission.compareAndSet(current, current.copy(submissions = current.submissions + 1))) {
-                    enqueueSubmitted(Request.Retry)
+            when (val current = admission.value) {
+                is Admission.Open -> {
+                    if (admission.compareAndSet(current, current.copy(submissions = current.submissions + 1))) {
+                        enqueueSubmitted(Request.Retry)
+                        return
+                    }
+                }
+
+                is Admission.Closing -> {
+                    if (current.isRecoverableTimedOutClose()) {
+                        if (admission.compareAndSet(current, current.copy(pendingRetry = true))) return
+                    } else {
+                        ZephyrLogger.warn("Application settings request was ignored because the store is closing.")
+                        return
+                    }
+                }
+
+                is Admission.Closed -> {
+                    ZephyrLogger.warn("Application settings request was ignored because the store is closing.")
                     return
                 }
-                continue
             }
-            if (current.isRecoverableTimedOutClose()) {
-                if (admission.compareAndSet(current, current.copy(pendingRetry = true))) return
-                continue
-            }
-            ZephyrLogger.warn("Application settings request was ignored because the store is closing.")
-            return
         }
     }
 
     /** Compatibility non-blocking close: stop admission and drain, rather than cancel pending work. */
     fun close() {
         while (true) {
-            val current = admission.value
-            if (current.closedResult != null) return
-            val existing = current.closing
-            if (existing != null) {
-                if (current.forceClose) return
-                if (admission.compareAndSet(current, current.copy(forceClose = true))) return
-                continue
+            when (val current = admission.value) {
+                is Admission.Closed -> {
+                    return
+                }
+
+                is Admission.Closing -> {
+                    if (current.forceClose) return
+                    if (admission.compareAndSet(current, current.copy(forceClose = true))) return
+                }
+
+                is Admission.Open -> {
+                    val drain = CloseDrain()
+                    val next =
+                        Admission.Closing(
+                            drain = drain,
+                            submissions = current.submissions,
+                            closeWaiters = 0,
+                            forceClose = true,
+                            pendingRetry = false,
+                        )
+                    if (admission.compareAndSet(current, next)) {
+                        enqueueClose(drain)
+                        return
+                    }
+                }
             }
-            val drain = CloseDrain()
-            val next = current.copy(open = false, closing = drain, forceClose = true)
-            if (!admission.compareAndSet(current, next)) continue
-            enqueueClose(drain)
-            return
         }
     }
 
@@ -243,55 +286,100 @@ class AppSettingsStore(
 
     private fun submit(request: Request) {
         while (true) {
-            val current = admission.value
-            if (!current.open) {
-                ZephyrLogger.warn("Application settings request was ignored because the store is closing.")
-                return
+            when (val current = admission.value) {
+                is Admission.Open -> {
+                    if (admission.compareAndSet(current, current.copy(submissions = current.submissions + 1))) {
+                        enqueueSubmitted(request)
+                        return
+                    }
+                }
+
+                is Admission.Closing,
+                is Admission.Closed,
+                -> {
+                    ZephyrLogger.warn("Application settings request was ignored because the store is closing.")
+                    return
+                }
             }
-            if (admission.compareAndSet(current, current.copy(submissions = current.submissions + 1))) break
         }
-        enqueueSubmitted(request)
     }
 
     private fun enqueueSubmitted(request: Request) {
         try {
             requests.trySend(request)
         } finally {
-            modifyAdmission { it.copy(submissions = it.submissions - 1) }
+            modifyAdmission { current ->
+                when (current) {
+                    is Admission.Open -> current.copy(submissions = current.submissions - 1)
+                    is Admission.Closing -> current.copy(submissions = current.submissions - 1)
+                    is Admission.Closed -> current
+                }
+            }
         }
     }
 
     private fun joinClose(): CloseJoin {
         while (true) {
-            val current = admission.value
-            current.closedResult?.let { return CloseJoin.AlreadyClosed(it) }
-            val existing = current.closing
-            if (existing != null) {
-                val next = current.copy(closeWaiters = current.closeWaiters + 1)
-                if (admission.compareAndSet(current, next)) return CloseJoin.Waiting(existing)
-                continue
+            when (val current = admission.value) {
+                is Admission.Closed -> {
+                    return CloseJoin.AlreadyClosed(current.result)
+                }
+
+                is Admission.Closing -> {
+                    val next = current.copy(closeWaiters = current.closeWaiters + 1)
+                    if (admission.compareAndSet(current, next)) return CloseJoin.Waiting(current.drain)
+                }
+
+                is Admission.Open -> {
+                    val drain = CloseDrain()
+                    val next =
+                        Admission.Closing(
+                            drain = drain,
+                            submissions = current.submissions,
+                            closeWaiters = 1,
+                            forceClose = false,
+                            pendingRetry = false,
+                        )
+                    if (admission.compareAndSet(current, next)) {
+                        enqueueClose(drain)
+                        return CloseJoin.Waiting(drain)
+                    }
+                }
             }
-            val drain = CloseDrain()
-            val next = current.copy(open = false, closing = drain, closeWaiters = 1)
-            if (!admission.compareAndSet(current, next)) continue
-            enqueueClose(drain)
-            return CloseJoin.Waiting(drain)
         }
     }
 
     private fun releaseCloseWaiter(drain: CloseDrain): Boolean {
         while (true) {
-            val current = admission.value
-            if (current.closing !== drain) return false
-            val nextWaiters = (current.closeWaiters - 1).coerceAtLeast(0)
-            if (admission.compareAndSet(current, current.copy(closeWaiters = nextWaiters))) return true
+            when (val current = admission.value) {
+                is Admission.Open,
+                is Admission.Closed,
+                -> {
+                    return false
+                }
+
+                is Admission.Closing -> {
+                    if (current.drain !== drain) return false
+                    val nextWaiters = (current.closeWaiters - 1).coerceAtLeast(0)
+                    if (admission.compareAndSet(current, current.copy(closeWaiters = nextWaiters))) return true
+                }
+            }
         }
     }
 
     private fun enqueueClose(drain: CloseDrain) {
         scope.launch {
-            admission.first { it.submissions == 0 }
-            requests.send(Request.Close(drain))
+            val ready =
+                admission.first { current ->
+                    when (current) {
+                        is Admission.Open -> current.submissions == 0
+                        is Admission.Closing -> current.submissions == 0
+                        is Admission.Closed -> true
+                    }
+                }
+            if (ready is Admission.Closing && ready.drain === drain) {
+                requests.send(Request.Close(drain))
+            }
         }
     }
 
@@ -316,82 +404,88 @@ class AppSettingsStore(
                     return false
                 }
 
+                is CloseAction.CompleteFailedAndStop -> {
+                    stopWriter(drain, action.result)
+                    return true
+                }
+
                 is CloseAction.CompleteSavedAndStop -> {
-                    drain.acknowledgement.complete(action.result)
-                    requests.close()
-                    scope.cancel()
+                    stopWriter(drain, action.result)
                     return true
                 }
             }
         }
     }
 
+    private fun stopWriter(
+        drain: CloseDrain,
+        result: SettingsCloseResult,
+    ) {
+        drain.acknowledgement.complete(result)
+        requests.close()
+        scope.cancel()
+    }
+
     private fun decideCloseAction(drain: CloseDrain): CloseAction {
-        val failure = _saveStatus.value as? SettingsSaveStatus.Failed
+        val failure = currentFailureStatus()
         while (true) {
-            val current = admission.value
-            if (current.closing !== drain) return CloseAction.Reopened
-            val hasActiveCloser = current.closeWaiters > 0 || current.forceClose
-            if (current.pendingRetry) {
-                if (hasActiveCloser) {
-                    if (admission.compareAndSet(current, current.copy(pendingRetry = false))) {
-                        return CloseAction.RunPendingRetryWhileClosing
-                    }
-                    continue
-                }
-                val reopened =
-                    current.copy(
-                        open = true,
-                        closing = null,
-                        closeWaiters = 0,
-                        forceClose = false,
-                        pendingRetry = false,
-                    )
-                if (admission.compareAndSet(current, reopened)) {
-                    return CloseAction.ReopenAndRunPendingRetry
-                }
-                continue
-            }
-            if (!hasActiveCloser) {
-                val reopened =
-                    current.copy(
-                        open = true,
-                        closing = null,
-                        closeWaiters = 0,
-                        forceClose = false,
-                    )
-                if (admission.compareAndSet(current, reopened)) {
+            when (val current = admission.value) {
+                is Admission.Open,
+                is Admission.Closed,
+                -> {
                     return CloseAction.Reopened
                 }
-                continue
-            }
-            if (failure != null) {
-                val reopened =
-                    current.copy(
-                        open = true,
-                        closing = null,
-                        closeWaiters = 0,
-                        forceClose = false,
-                    )
-                if (admission.compareAndSet(current, reopened)) {
-                    return CloseAction.CompleteFailed(SettingsCloseResult.Failed(failure))
+
+                is Admission.Closing -> {
+                    if (current.drain !== drain) return CloseAction.Reopened
+                    val (next, action) = nextClosingTransition(current, failure)
+                    if (admission.compareAndSet(current, next)) return action
                 }
-                continue
-            }
-            val saved = SettingsCloseResult.Saved(savedRevision)
-            val closed =
-                current.copy(
-                    open = false,
-                    closedResult = saved,
-                    closing = null,
-                    closeWaiters = 0,
-                    forceClose = false,
-                )
-            if (admission.compareAndSet(current, closed)) {
-                return CloseAction.CompleteSavedAndStop(saved)
             }
         }
     }
+
+    private fun nextClosingTransition(
+        current: Admission.Closing,
+        failure: SettingsSaveStatus.Failed?,
+    ): Pair<Admission, CloseAction> {
+        val hasActiveCloser = current.closeWaiters > 0 || current.forceClose
+        if (current.pendingRetry) {
+            return if (hasActiveCloser) {
+                current.copy(pendingRetry = false) to CloseAction.RunPendingRetryWhileClosing
+            } else {
+                Admission.Open() to CloseAction.ReopenAndRunPendingRetry
+            }
+        }
+        if (!hasActiveCloser) {
+            return Admission.Open() to CloseAction.Reopened
+        }
+        if (failure != null) {
+            val failed = SettingsCloseResult.Failed(failure)
+            return if (current.forceClose) {
+                Admission.Closed(failed) to CloseAction.CompleteFailedAndStop(failed)
+            } else {
+                Admission.Open() to CloseAction.CompleteFailed(failed)
+            }
+        }
+        val saved = SettingsCloseResult.Saved(savedRevision)
+        return Admission.Closed(saved) to CloseAction.CompleteSavedAndStop(saved)
+    }
+
+    private fun currentFailureStatus(): SettingsSaveStatus.Failed? =
+        when (val status = _saveStatus.value) {
+            is SettingsSaveStatus.Failed -> {
+                status
+            }
+
+            SettingsSaveStatus.Loading,
+            is SettingsSaveStatus.Dirty,
+            is SettingsSaveStatus.Saving,
+            is SettingsSaveStatus.Saved,
+            -> {
+                null
+            }
+        }
 
     private suspend fun performRetry() {
         if (!loaded) {

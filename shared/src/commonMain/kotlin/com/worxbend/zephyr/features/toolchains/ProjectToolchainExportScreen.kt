@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
@@ -107,9 +106,9 @@ internal fun ProjectToolchainExportScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        LazyColumn(
+        ZephyrLazyScrollPane(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(metrics.spacing),
+            spacing = metrics.spacing,
         ) {
             items(defaults, key = ExportableDefault::candidate) { item ->
                 ZephyrPanel(Modifier.fillMaxWidth()) {
