@@ -5,6 +5,9 @@ import com.worxbend.zephyr.data.defaultSensitiveExportPaths
 import java.io.PrintStream
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.util.concurrent.atomic.AtomicReference
+
+private val cachedLogRedactor = AtomicReference<SensitiveTextRedactor?>(null)
 
 internal actual fun logWarning(
     message: String,
@@ -20,12 +23,26 @@ internal actual fun logError(
     emitLog("ERROR", message, throwable)
 }
 
+internal fun currentLogRedactor(pathsProvider: () -> List<String> = ::defaultSensitiveExportPaths): SensitiveTextRedactor {
+    cachedLogRedactor.get()?.let { return it }
+    val created = SensitiveTextRedactor(pathsProvider())
+    return if (cachedLogRedactor.compareAndSet(null, created)) {
+        created
+    } else {
+        cachedLogRedactor.get() ?: created
+    }
+}
+
+internal fun invalidateLogRedactor() {
+    cachedLogRedactor.set(null)
+}
+
 internal fun emitLog(
     level: String,
     message: String,
     throwable: Throwable?,
     stream: PrintStream = System.err,
-    redactor: SensitiveTextRedactor = SensitiveTextRedactor(defaultSensitiveExportPaths()),
+    redactor: SensitiveTextRedactor = currentLogRedactor(),
 ) {
     val redactedMessage = redactor.redact(message)
     if (throwable == null) {

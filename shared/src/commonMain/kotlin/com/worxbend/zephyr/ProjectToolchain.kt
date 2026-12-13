@@ -34,9 +34,14 @@ internal fun projectWorkspaceStatus(diff: List<ProjectTargetDiff>): ProjectWorks
 internal fun compareProjectToolchain(
     targets: List<InstallTarget>,
     candidates: List<Candidate>,
+): List<ProjectTargetDiff> = compareProjectToolchain(targets, candidates.associateBy(Candidate::name))
+
+internal fun compareProjectToolchain(
+    targets: List<InstallTarget>,
+    candidatesByName: Map<String, Candidate>,
 ): List<ProjectTargetDiff> =
     targets.map { target ->
-        val candidate = candidates.firstOrNull { it.name == target.candidate }
+        val candidate = candidatesByName[target.candidate]
         val installed =
             candidate?.installedVersions?.any {
                 it.isInstalled && it.version == target.version

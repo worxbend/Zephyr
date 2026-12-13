@@ -87,6 +87,43 @@ class DesiredToolchainStateTest {
         assertEquals(listOf(InstallTarget("java", "17-tem")), drift.localOnlyDesiredVersions)
     }
 
+    @Test
+    fun danglingDefaultRequiresInstallAndDefaultRepairAndExcludesUninstalledLocalOnly() {
+        val desired =
+            DesiredToolchainState(
+                sourceKind = DesiredStateSourceKind.Profile,
+                sourceLabel = "Dangling check",
+                candidates = listOf(DesiredCandidateState("java", "21-tem", listOf("21-tem"))),
+            )
+        val current =
+            listOf(
+                candidate(
+                    "java",
+                    default = "21-tem",
+                    versions =
+                        listOf(
+                            CandidateVersion("21-tem", isInstalled = false, isDefault = true, RemoteAvailability.LocalOnly),
+                            CandidateVersion("17-tem", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                            CandidateVersion("17-tem", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                        ),
+                ),
+            )
+
+        val drift = calculateDesiredStateDrift(desired, current)
+
+        assertEquals(listOf(InstallTarget("java", "21-tem")), drift.missingVersions)
+        assertEquals(listOf(InstallTarget("java", "21-tem")), drift.defaultChanges)
+        assertEquals(listOf(InstallTarget("java", "17-tem")), drift.extraInstalledVersions)
+        assertEquals(emptyList(), drift.localOnlyDesiredVersions)
+        assertEquals(
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"),
+            ),
+            drift.remediationCommands,
+        )
+    }
+
     private fun candidate(
         name: String,
         default: String,

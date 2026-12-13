@@ -88,4 +88,51 @@ class SettingsPresenterTest {
             assertEquals(null, presenter.state.value.customSdkmanHome)
             presenter.close()
         }
+
+    @Test
+    fun reloadProxyFailureAfterPartialSavePreservesRecoveryWarning() =
+        runTest {
+            val ports = MemoryRouteServices()
+            var loadCalls = 0
+            val recoveryWarning = "Proxy settings saved, but keyring update requires recovery."
+            val proxyService =
+                object : ProxyConfigurationService {
+                    override suspend fun load(): ProxyConfiguration {
+                        loadCalls++
+                        if (loadCalls > 1) error("Keyring still locked")
+                        return ports.configuration
+                    }
+
+                    override suspend fun save(
+                        configuration: ProxyConfiguration,
+                        newPassword: String?,
+                    ) = ProxySaveResult(
+                        success = false,
+                        message = recoveryWarning,
+                        settingsSaved = true,
+                        recoveryRequired = true,
+                    )
+
+                    override suspend fun clearPassword() =
+                        ProxySaveResult(
+                            success = false,
+                            message = "Password clear requires keyring recovery.",
+                            settingsSaved = false,
+                            recoveryRequired = true,
+                        )
+                }
+            val presenter = SettingsPresenter(proxyService, ports.sdkmanHome, ports.preferences, backgroundScope)
+            runCurrent()
+
+            presenter.saveProxy("secret")
+            runCurrent()
+            assertEquals(recoveryWarning, presenter.state.value.proxyMessage)
+            assertTrue(presenter.state.value.proxyMessageIsError)
+
+            presenter.clearPassword()
+            runCurrent()
+            assertEquals("Password clear requires keyring recovery.", presenter.state.value.proxyMessage)
+            assertTrue(presenter.state.value.proxyMessageIsError)
+            presenter.close()
+        }
 }

@@ -119,28 +119,34 @@ internal fun CandidateGrid(
         horizontalArrangement = Arrangement.spacedBy(spacing),
     ) {
         items(candidates, key = { it.name }) { candidate ->
-            val eligibility = cleanupEligibility(candidate, protectedVersions, candidate.name in cleanupVersionsByCandidate)
-            val protectedLocalOnly =
-                candidate.localOnlyVersions.filter { version ->
-                    ProtectedVersion(candidate.name, version) in protectedVersions
+            val trustedCleanupVersions = cleanupVersionsByCandidate[candidate.name]
+            val cleanupEvidenceTrusted = trustedCleanupVersions != null
+            val cleanableVersions =
+                remember(candidate, protectedVersions, trustedCleanupVersions) {
+                    val eligibility = cleanupEligibility(candidate, protectedVersions, cleanupEvidenceTrusted)
+                    val trustedSet = trustedCleanupVersions?.toSet().orEmpty()
+                    eligibility.eligibleVersions.filter { it in trustedSet }
+                }
+            val protectedLocalOnlyCount =
+                remember(candidate, protectedVersions) {
+                    candidate.localOnlyVersions.count { version ->
+                        ProtectedVersion(candidate.name, version) in protectedVersions
+                    }
                 }
             val reviewDueCount =
-                candidate.localOnlyVersions.count { version ->
-                    ProtectedVersion(candidate.name, version) in reviewDueVersions
+                remember(candidate, reviewDueVersions) {
+                    candidate.localOnlyVersions.count { version ->
+                        ProtectedVersion(candidate.name, version) in reviewDueVersions
+                    }
                 }
             CandidateCard(
                 candidate = candidate,
-                protectedLocalOnlyCount = protectedLocalOnly.size,
+                protectedLocalOnlyCount = protectedLocalOnlyCount,
                 reviewDueCount = reviewDueCount,
-                cleanupEvidenceTrusted = candidate.name in cleanupVersionsByCandidate,
-                cleanableVersions = eligibility.eligibleVersions.filter { it in cleanupVersionsByCandidate[candidate.name].orEmpty() },
+                cleanupEvidenceTrusted = cleanupEvidenceTrusted,
+                cleanableVersions = cleanableVersions,
                 onClick = { onOpen(candidate) },
-                onClean = {
-                    onClean(
-                        candidate.name,
-                        eligibility.eligibleVersions.filter { it in cleanupVersionsByCandidate[candidate.name].orEmpty() },
-                    )
-                },
+                onClean = { onClean(candidate.name, cleanableVersions) },
             )
         }
     }
@@ -158,17 +164,29 @@ internal fun CandidateTable(
     val clipboard = LocalAppServices.current.clipboardService
     LazyColumn(verticalArrangement = Arrangement.spacedBy(spacing)) {
         items(candidates, key = Candidate::name) { candidate ->
-            val eligibility = cleanupEligibility(candidate, protectedVersions, candidate.name in cleanupVersionsByCandidate)
-            val cleanable = eligibility.eligibleVersions.filter { it in cleanupVersionsByCandidate[candidate.name].orEmpty() }
-            ContextActionArea(
-                actions =
+            val trustedCleanupVersions = cleanupVersionsByCandidate[candidate.name]
+            val cleanable =
+                remember(candidate, protectedVersions, trustedCleanupVersions) {
+                    val eligibility = cleanupEligibility(candidate, protectedVersions, trustedCleanupVersions != null)
+                    val trustedSet = trustedCleanupVersions?.toSet().orEmpty()
+                    eligibility.eligibleVersions.filter { it in trustedSet }
+                }
+            val installedCount =
+                remember(candidate) {
+                    candidate.installedVersions.count { it.isInstalled }
+                }
+            val contextActions =
+                remember(candidate, cleanable, clipboard, onOpen, onClean) {
                     buildList {
                         add(ContextAction("Inspect") { onOpen(candidate) })
                         add(ContextAction("Copy SDKMAN key") { clipboard.copy(candidate.name) })
                         if (cleanable.isNotEmpty()) {
                             add(ContextAction("Clean unprotected") { onClean(candidate.name, cleanable) })
                         }
-                    },
+                    }
+                }
+            ContextActionArea(
+                actions = contextActions,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 ZephyrClickablePanel(onClick = { onOpen(candidate) }, modifier = Modifier.fillMaxWidth()) {
@@ -189,7 +207,7 @@ internal fun CandidateTable(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        "${candidate.installedVersions.count { it.isInstalled }} installed",
+                                        "$installedCount installed",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -231,15 +249,18 @@ internal fun PackageTable(
     LazyColumn(verticalArrangement = Arrangement.spacedBy(spacing)) {
         items(packages, key = CandidateCatalogItem::name) { item ->
             val favorite = item.name in favoriteCandidates
-            ContextActionArea(
-                actions =
+            val contextActions =
+                remember(item, favorite, clipboard, onOpen, onFavoriteChange) {
                     listOf(
                         ContextAction("Inspect") { onOpen(item) },
                         ContextAction("Copy SDKMAN key") { clipboard.copy(item.name) },
                         ContextAction(if (favorite) "Remove favorite" else "Add favorite") {
                             onFavoriteChange(item.name, !favorite)
                         },
-                    ),
+                    )
+                }
+            ContextActionArea(
+                actions = contextActions,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 ZephyrClickablePanel(onClick = { onOpen(item) }, modifier = Modifier.fillMaxWidth()) {
@@ -305,18 +326,22 @@ internal fun CandidateCard(
     val metrics = LocalZephyrMetrics.current
     val clipboard = LocalAppServices.current.clipboardService
     val cleanable = cleanupEvidenceTrusted && cleanableVersions.isNotEmpty()
-    ContextActionArea(
-        actions =
+    val installedCount = remember(candidate) { candidate.installedVersions.count { it.isInstalled } }
+    val contextActions =
+        remember(candidate.name, cleanable, clipboard, onClick, onClean) {
             buildList {
                 add(ContextAction("Inspect") { onClick() })
                 add(ContextAction("Copy SDKMAN key") { clipboard.copy(candidate.name) })
                 if (cleanable) add(ContextAction("Clean unprotected") { onClean() })
-            },
+            }
+        }
+    ContextActionArea(
+        actions = contextActions,
         modifier = Modifier.fillMaxWidth(),
     ) {
         ZephyrClickablePanel(
             onClick = onClick,
-            modifier = Modifier.fillMaxWidth().heightIn(min = if (metrics.controlHeight <= 32.dp) 174.dp else 194.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = metrics.candidateCardMinHeight),
         ) {
             Column(Modifier.fillMaxSize().padding(metrics.panelPadding), verticalArrangement = Arrangement.spacedBy(metrics.spacing)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -331,7 +356,7 @@ internal fun CandidateCard(
                     }
                 }
                 LinkText(
-                    text = candidate.description ?: "${candidate.installedVersions.count { it.isInstalled }} installed version(s)",
+                    text = candidate.description ?: "$installedCount installed version(s)",
                     modifier = Modifier.weight(1f, fill = false),
                     maxLines = 2,
                 )
@@ -382,20 +407,23 @@ internal fun PackageCard(
 ) {
     val metrics = LocalZephyrMetrics.current
     val clipboard = LocalAppServices.current.clipboardService
-    ContextActionArea(
-        actions =
+    val contextActions =
+        remember(item.name, isFavorite, onToggleFavorite, clipboard, onClick) {
             buildList {
                 add(ContextAction("Inspect") { onClick() })
                 add(ContextAction("Copy SDKMAN key") { clipboard.copy(item.name) })
-                onToggleFavorite?.let {
-                    add(ContextAction(if (isFavorite) "Remove favorite" else "Add favorite") { it() })
+                onToggleFavorite?.let { toggle ->
+                    add(ContextAction(if (isFavorite) "Remove favorite" else "Add favorite") { toggle() })
                 }
-            },
+            }
+        }
+    ContextActionArea(
+        actions = contextActions,
         modifier = Modifier.fillMaxWidth(),
     ) {
         ZephyrClickablePanel(
             onClick = onClick,
-            modifier = Modifier.fillMaxWidth().heightIn(min = if (metrics.controlHeight <= 32.dp) 164.dp else 184.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = metrics.packageCardMinHeight),
         ) {
             Column(Modifier.fillMaxSize().padding(metrics.panelPadding), verticalArrangement = Arrangement.spacedBy(metrics.spacing)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -423,8 +451,30 @@ internal fun PackageCard(
                 ) {
                     CopyTextButton(item.name, "Copy key")
                     if (onToggleFavorite != null) {
-                        TextButton(onClick = onToggleFavorite, modifier = Modifier.heightIn(min = metrics.controlHeight)) {
-                            Text(if (isFavorite) "★ Favorited" else "☆ Favorite")
+                        TextButton(
+                            onClick = onToggleFavorite,
+                            modifier =
+                                Modifier
+                                    .heightIn(min = metrics.controlHeight)
+                                    .semantics {
+                                        contentDescription =
+                                            if (isFavorite) {
+                                                "Remove ${item.displayName} from favorites"
+                                            } else {
+                                                "Add ${item.displayName} to favorites"
+                                            }
+                                    },
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    if (isFavorite) "★" else "☆",
+                                    modifier = Modifier.clearAndSetSemantics {},
+                                )
+                                Text(if (isFavorite) "Favorited" else "Favorite")
+                            }
                         }
                     }
                 }
@@ -445,18 +495,21 @@ internal fun JdkVersionCard(
 ) {
     val metrics = LocalZephyrMetrics.current
     val clipboard = LocalAppServices.current.clipboardService
-    ContextActionArea(
-        actions =
+    val contextActions =
+        remember(version.identifier, isProtected, cleanupEligible, onOpenTerminal, onToggleProtected, onClean, clipboard) {
             buildList {
                 add(ContextAction("Copy version") { clipboard.copy(version.identifier) })
-                onOpenTerminal?.let {
-                    add(ContextAction("Open activated terminal") { it() })
+                onOpenTerminal?.let { open ->
+                    add(ContextAction("Open activated terminal") { open() })
                 }
                 add(ContextAction(if (isProtected) "Unpin" else "Protect") { onToggleProtected() })
                 if (cleanupEligible) {
                     add(ContextAction("Clean") { onClean() })
                 }
-            },
+            }
+        }
+    ContextActionArea(
+        actions = contextActions,
         modifier = Modifier.fillMaxWidth(),
     ) {
         ZephyrPanel {

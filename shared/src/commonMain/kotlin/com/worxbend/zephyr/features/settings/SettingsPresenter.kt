@@ -4,6 +4,7 @@ import com.worxbend.zephyr.data.PortablePreferencesService
 import com.worxbend.zephyr.data.ProxyConfiguration
 import com.worxbend.zephyr.data.ProxyConfigurationService
 import com.worxbend.zephyr.data.SdkmanHomeConfigurationService
+import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.applyPortablePreferences
 import com.worxbend.zephyr.settings.portablePreferences
@@ -106,8 +107,14 @@ class SettingsPresenter(
         }
 
     private suspend fun reloadProxy() {
-        val configuration = proxyService.load()
-        mutableState.update { it.copy(proxy = configuration, port = configuration.port.toString()) }
+        try {
+            val configuration = proxyService.load()
+            mutableState.update { it.copy(proxy = configuration, port = configuration.port.toString()) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ZephyrLogger.warn("Unable to reload proxy configuration after update.", failure)
+        }
     }
 
     fun chooseHome() =
@@ -182,6 +189,7 @@ class SettingsPresenter(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                ZephyrLogger.warn("Settings ${section.name.lowercase()} operation failed.", failure)
                 val message = failure.message ?: "Settings operation failed."
                 mutableState.update { it.withSectionError(section, message) }
             } finally {

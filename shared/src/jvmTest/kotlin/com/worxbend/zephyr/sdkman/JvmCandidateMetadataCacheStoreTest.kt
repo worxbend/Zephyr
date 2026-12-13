@@ -3,11 +3,15 @@ package com.worxbend.zephyr.sdkman
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
 import okio.Path.Companion.toPath
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
+import java.util.Base64
 import kotlin.io.path.deleteIfExists
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
 class JvmCandidateMetadataCacheStoreTest {
     @Test
@@ -135,5 +139,111 @@ class JvmCandidateMetadataCacheStoreTest {
             Path.of("/var/tmp/xdg-cache/zephyr/candidate-catalog-v1.cache"),
             defaultCandidateCachePath(xdgCacheHome = "/var/tmp/xdg-cache", userHome = "/home/tester"),
         )
+    }
+
+    @Test
+    fun defaultCandidateCachePathRejectsMissingOrBlankUserHome() {
+        assertFailsWith<IllegalArgumentException> { defaultCandidateCachePath(xdgCacheHome = null, userHome = null) }
+        assertFailsWith<IllegalArgumentException> { defaultCandidateCachePath(xdgCacheHome = null, userHome = "   ") }
+    }
+
+    @Test
+    fun toleratesPreExistingSymlinkedAncestorAndAppliesOwnerOnlyPermissions() {
+        val root = sdkmanTestDirectory("zephyr-cache-ancestor-")
+        try {
+            val realHome = Files.createDirectories(root.resolve("var-home/alice"))
+            val linkedHome = root.resolve("home")
+            Files.createSymbolicLink(linkedHome, root.resolve("var-home"))
+
+            val cachePath = linkedHome.resolve("alice/.cache/zephyr/catalog.cache")
+            val item = CandidateCatalogItem("java", "Java", "21.0.5-tem", "JDK", "https://adoptium.net", CandidateKind.Jdk, false)
+            val store = JvmCandidateMetadataCacheStore(cachePath) { 77L }
+
+            assertEquals(null, store.load())
+            store.save(listOf(item))
+
+            val loaded = store.load()!!
+            assertEquals(77L, loaded.cachedAtEpochMillis)
+            assertEquals(listOf(item), loaded.items)
+
+            val expectedDirPermissions =
+                setOf(
+                    PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE,
+                    PosixFilePermission.OWNER_EXECUTE,
+                )
+            val expectedFilePermissions = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+            assertEquals(expectedDirPermissions, Files.getPosixFilePermissions(realHome.resolve(".cache")))
+            assertEquals(expectedDirPermissions, Files.getPosixFilePermissions(realHome.resolve(".cache/zephyr")))
+            assertEquals(expectedFilePermissions, Files.getPosixFilePermissions(realHome.resolve(".cache/zephyr/catalog.cache")))
+        } finally {
+            okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
+        }
+    }
+
+    @Test
+    fun validateCacheParentHandlesConcurrentDirectoryCreationAndRejectsRacingSymlink() {
+        val root = sdkmanTestDirectory("zephyr-cache-concurrent-")
+        try {
+            val concurrentTarget = root.resolve("nested/zephyr")
+            val resolved =
+                validateCacheParent(
+                    parent = concurrentTarget,
+                    create = true,
+                    createDirectory = { dir ->
+                        Files.createDirectory(dir)
+                        throw FileAlreadyExistsException(dir.toString())
+                    },
+                )
+            assertEquals(concurrentTarget.toRealPath(), resolved)
+
+            val outside = Files.createDirectory(root.resolve("outside"))
+            val racedSymlinkTarget = root.resolve("raced/zephyr")
+            assertFailsWith<IllegalArgumentException> {
+                validateCacheParent(
+                    parent = racedSymlinkTarget,
+                    create = true,
+                    createDirectory = { dir ->
+                        Files.createSymbolicLink(dir, outside)
+                        throw FileAlreadyExistsException(dir.toString())
+                    },
+                )
+            }
+        } finally {
+            okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
+        }
+    }
+
+    @Test
+    fun parseCandidateCacheRejectsInvalidUtf8NegativeTimestampAndInvalidFields() {
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        val invalidUtf8 = encoder.encodeToString(byteArrayOf(0xc3.toByte(), 0x28))
+        val validName = encoder.encodeToString("java".toByteArray())
+        val validDisplay = encoder.encodeToString("Java".toByteArray())
+
+        assertFailsWith<IllegalArgumentException> {
+            parseCandidateCache("zephyr-candidate-cache=1\ncached-at-epoch-millis=-1\n")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            parseCandidateCache("zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n$invalidUtf8\t$validDisplay\t-\t-\t-\tSdk\n")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            parseCandidateCache("zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n$validName\t$invalidUtf8\t-\t-\t-\tSdk\n")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            val badName = encoder.encodeToString("../evil".toByteArray())
+            parseCandidateCache("zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n$badName\t$validDisplay\t-\t-\t-\tSdk\n")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            val blankDisplay = encoder.encodeToString("   ".toByteArray())
+            parseCandidateCache("zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n$validName\t$blankDisplay\t-\t-\t-\tSdk\n")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            val controlVersion = encoder.encodeToString("21.0\n-tem".toByteArray())
+            val cache =
+                "zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n" +
+                    "$validName\t$validDisplay\t$controlVersion\t-\t-\tSdk\n"
+            parseCandidateCache(cache)
+        }
     }
 }

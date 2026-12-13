@@ -1,5 +1,8 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.awaitPidFile
+import com.worxbend.zephyr.awaitProcessStopped
+import com.worxbend.zephyr.isProcessAlive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -17,7 +20,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
-import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 class SecretToolProxyStoreTest {
@@ -71,7 +73,7 @@ class SecretToolProxyStoreTest {
                     assertEquals(ProxySecretLookup.Failed, result)
                     assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000, "Secret process exceeded total deadline budget")
                     awaitProcessStopped(pid, 5.seconds)
-                    assertFalse(processRunning(pid), "Scratch child survived deadline")
+                    assertFalse(isProcessAlive(pid), "Scratch child survived deadline")
                 } finally {
                     readJob.cancelAndJoin()
                 }
@@ -98,7 +100,7 @@ class SecretToolProxyStoreTest {
                     assertEquals(ProxySecretLookup.Failed, result)
                     assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000)
                     awaitProcessStopped(pid, 5.seconds)
-                    assertFalse(processRunning(pid), "Orphaned scratch child survived stream deadline")
+                    assertFalse(isProcessAlive(pid), "Orphaned scratch child survived stream deadline")
                 } finally {
                     readJob.cancelAndJoin()
                 }
@@ -246,43 +248,33 @@ class SecretToolProxyStoreTest {
                     job.cancelAndJoin()
                     assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000)
                     awaitProcessStopped(pid, 5.seconds)
-                    assertFalse(processRunning(pid), "Scratch process survived cancellation")
+                    assertFalse(isProcessAlive(pid), "Scratch process survived cancellation")
                 } finally {
                     job.cancelAndJoin()
                 }
             }
         }
 
-    private suspend fun awaitPidFile(
-        pidFile: Path,
-        timeout: Duration,
-    ): Long {
-        withTimeout(timeout) {
-            while (!Files.exists(pidFile)) {
-                delay(10)
+    @Test
+    fun launchDaemonErrorCompletesFuturePromptlyAndPropagatesError() =
+        runBlocking {
+            withExecutable("exit 0") { executable ->
+                val executor =
+                    SecretToolExecutor(
+                        timeoutMillis = 10_000,
+                        cleanupMillis = 500,
+                        launchProcess = { throw AssertionError("synthetic fatal launch error") },
+                    )
+                val started = System.nanoTime()
+                val error =
+                    kotlin.test.assertFailsWith<AssertionError> {
+                        executor.execute(executable.toFile(), listOf("lookup"))
+                    }
+                val elapsedMillis = (System.nanoTime() - started) / 1_000_000
+                assertEquals("synthetic fatal launch error", error.message)
+                assertTrue(elapsedMillis < 2_000, "Daemon Error should fail promptly, took ${elapsedMillis}ms")
             }
         }
-        return Files.readString(pidFile).trim().toLong()
-    }
-
-    private suspend fun awaitProcessStopped(
-        pid: Long,
-        timeout: Duration,
-    ) {
-        withTimeout(timeout) {
-            while (processRunning(pid)) {
-                delay(10)
-            }
-        }
-    }
-
-    private fun processRunning(pid: Long): Boolean {
-        val stat = Path.of("/proc/$pid/stat")
-        if (Files.exists(stat) && runCatching { Files.readString(stat).substringAfterLast(") ").startsWith("Z") }.getOrDefault(false)) {
-            return false
-        }
-        return ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
-    }
 
     private suspend fun withExecutable(
         body: String,
@@ -300,7 +292,7 @@ class SecretToolProxyStoreTest {
             Files.newDirectoryStream(directory).use { paths ->
                 paths.filter { it.toString().endsWith(".pid") || it.toString().endsWith(".child") }.forEach { file ->
                     Files.readString(file).toLongOrNull()?.let { pid ->
-                        if (processRunning(pid)) ProcessHandle.of(pid).ifPresent { it.destroyForcibly() }
+                        if (isProcessAlive(pid)) ProcessHandle.of(pid).ifPresent { it.destroyForcibly() }
                     }
                 }
             }

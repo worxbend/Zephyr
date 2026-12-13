@@ -19,6 +19,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.formatLocalTimestamp
@@ -42,7 +45,10 @@ internal fun OperationHistoryScreen(
 ) {
     val metrics = LocalZephyrMetrics.current
     var query by remember { mutableStateOf("") }
-    val entries = state.operationJournal.searchOperationJournal(query)
+    val entries =
+        remember(state.operationJournal, query) {
+            state.operationJournal.searchOperationJournal(query)
+        }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -52,6 +58,37 @@ internal fun OperationHistoryScreen(
             "Task Center",
             "Review durable SDKMAN tasks, verified step outcomes, interruptions, and safe resume plans.",
         )
+        state.operationLedgerError?.let { ledgerError ->
+            ZephyrPanel(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        StatusDot(StatusTone.Error)
+                        Text(
+                            "Operation ledger unavailable",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Text(
+                        ledgerError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -70,6 +107,15 @@ internal fun OperationHistoryScreen(
             )
         }
         when {
+            state.operationLedgerError != null && state.operationJournal.isEmpty() -> {
+                EmptyState(
+                    title = "Operation history unavailable",
+                    text =
+                        "Zephyr could not read the persisted operation ledger. " +
+                            "Resolve the ledger error above before reviewing or resuming tasks.",
+                )
+            }
+
             state.operationJournal.isEmpty() -> {
                 EmptyState(
                     title = "No operations yet",
@@ -116,7 +162,8 @@ internal fun OperationJournalCard(
 ) {
     val metrics = LocalZephyrMetrics.current
     val canReview = !isLive && entry.status != OperationStatus.Running
-    val resumableCommands = entry.resumableCommands()
+    val resumableCommands = remember(entry) { entry.resumableCommands() }
+    val sortedSteps = remember(entry) { entry.steps.sortedBy { it.index } }
     val tone =
         when (entry.status) {
             OperationStatus.Running -> StatusTone.Accent
@@ -159,7 +206,7 @@ internal fun OperationJournalCard(
                     },
                 )
             }
-            entry.steps.sortedBy { it.index }.forEach { step ->
+            sortedSteps.forEach { step ->
                 FlowRow(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -200,7 +247,7 @@ internal fun OperationJournalCard(
                 )
             }
             if (entry.status == OperationStatus.Failed) {
-                val guidance = entry.transaction.recoveryGuidance()
+                val guidance = remember(entry) { entry.transaction.recoveryGuidance() }
                 Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text(
                         guidance.title,

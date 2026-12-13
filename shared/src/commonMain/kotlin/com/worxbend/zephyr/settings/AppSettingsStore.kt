@@ -85,12 +85,12 @@ class AppSettingsStore(
     private data class Admission(
         val open: Boolean = true,
         val submissions: Int = 0,
+        val closing: CompletableDeferred<SettingsCloseResult>? = null,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val requests = Channel<Request>(Channel.UNLIMITED)
     private val admission = MutableStateFlow(Admission())
-    private val closing = MutableStateFlow<CompletableDeferred<SettingsCloseResult>?>(null)
     private val _state = MutableStateFlow(AppSettings())
     val state: StateFlow<AppSettings> = _state
     private val _saveStatus = MutableStateFlow<SettingsSaveStatus>(SettingsSaveStatus.Loading)
@@ -147,8 +147,13 @@ class AppSettingsStore(
                             break
                         }
                         // Failure/timeout leaves the writer available for explicit retry and a new drain.
-                        modifyAdmission { it.copy(open = true) }
-                        closing.compareAndSet(request.acknowledgement, null)
+                        modifyAdmission { current ->
+                            if (current.closing === request.acknowledgement) {
+                                current.copy(open = true, closing = null)
+                            } else {
+                                current
+                            }
+                        }
                         request.acknowledgement.complete(result)
                     }
                 }
@@ -208,10 +213,11 @@ class AppSettingsStore(
 
     private fun beginClose(): CompletableDeferred<SettingsCloseResult> {
         while (true) {
-            closing.value?.let { return it }
+            val current = admission.value
+            current.closing?.let { return it }
             val acknowledgement = CompletableDeferred<SettingsCloseResult>()
-            if (!closing.compareAndSet(null, acknowledgement)) continue
-            modifyAdmission { it.copy(open = false) }
+            val next = current.copy(open = false, closing = acknowledgement)
+            if (!admission.compareAndSet(current, next)) continue
             scope.launch {
                 admission.first { it.submissions == 0 }
                 requests.send(Request.Close(acknowledgement))

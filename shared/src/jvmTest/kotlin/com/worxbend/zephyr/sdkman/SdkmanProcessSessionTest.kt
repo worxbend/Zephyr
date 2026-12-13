@@ -1,5 +1,8 @@
 package com.worxbend.zephyr.sdkman
 
+import com.worxbend.zephyr.awaitPidFile
+import com.worxbend.zephyr.awaitProcessStopped
+import com.worxbend.zephyr.isProcessAlive
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -22,7 +25,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -171,6 +173,7 @@ class SdkmanProcessSessionTest {
                     )
                 assertEquals(0, result.exitCode, result.stderr)
                 assertFalse(result.timedOut)
+                assertTrue(result.outputIncomplete, "Drain deadline overrun must flag outputIncomplete")
                 assertTrue(Files.exists(pidFile), "Detached child must publish its PID before leader exits")
                 assertTrue(
                     (System.nanoTime() - started) / 1_000_000 < 5_000,
@@ -250,6 +253,7 @@ class SdkmanProcessSessionTest {
                 )
             assertEquals(0, result.exitCode)
             assertEquals(1_048_576, result.stdout.length)
+            assertTrue(result.outputIncomplete)
             assertTrue(result.stderr.contains("Command output was truncated."))
         }
 
@@ -301,6 +305,7 @@ class SdkmanProcessSessionTest {
 
             assertEquals(0, result.exitCode, result.stderr)
             assertEquals("complete-output", result.stdout)
+            assertFalse(result.outputIncomplete)
             assertTrue(reachedEof.get(), "Stdout pump should reach natural EOF")
             assertFalse(closedBeforeEof.get(), "Stdout pipe must not be closed before pump drains to EOF")
         }
@@ -383,7 +388,44 @@ class SdkmanProcessSessionTest {
                 }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 2.seconds)
 
             assertEquals(0, result.exitCode)
+            assertTrue(result.outputIncomplete)
             assertTrue(result.stderr.contains("Command output could not be read completely."))
+        }
+
+    @Test
+    fun marksOutputIncompleteWhenDrainExceedsCleanupDeadline() =
+        runBlocking {
+            val releaseRead = CountDownLatch(1)
+            try {
+                val result =
+                    SdkmanProcessSession { builder ->
+                        val delegate = builder.start()
+                        val stalledStdout =
+                            object : InputStream() {
+                                override fun read(): Int {
+                                    releaseRead.await(5, TimeUnit.SECONDS)
+                                    return -1
+                                }
+
+                                override fun read(
+                                    b: ByteArray,
+                                    off: Int,
+                                    len: Int,
+                                ): Int {
+                                    releaseRead.await(5, TimeUnit.SECONDS)
+                                    return -1
+                                }
+                            }
+                        SpyProcess(delegate, customInputStream = stalledStdout)
+                    }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 2.seconds)
+
+                assertEquals(0, result.exitCode)
+                assertFalse(result.timedOut)
+                assertTrue(result.outputIncomplete)
+                assertTrue(result.stderr.contains("Command output draining exceeded its cleanup deadline."))
+            } finally {
+                releaseRead.countDown()
+            }
         }
 
     private class SpyProcess(
@@ -416,34 +458,4 @@ class SdkmanProcessSessionTest {
 
         override fun toHandle(): ProcessHandle = delegate.toHandle()
     }
-
-    private suspend fun awaitPidFile(
-        pidFile: Path,
-        timeout: Duration,
-    ): Long {
-        withTimeout(timeout) {
-            while (!Files.exists(pidFile)) {
-                delay(10)
-            }
-        }
-        return Files.readString(pidFile).trim().toLong()
-    }
-
-    private suspend fun awaitProcessStopped(
-        pid: Long,
-        timeout: Duration,
-    ) {
-        withTimeout(timeout) {
-            while (isProcessAlive(pid)) {
-                delay(10)
-            }
-        }
-    }
-
-    private fun isProcessAlive(pid: Long): Boolean = ProcessHandle.of(pid).map { it.isAlive }.orElse(false) && !isZombie(pid)
-
-    private fun isZombie(pid: Long): Boolean =
-        runCatching {
-            Files.readString(Path.of("/proc/$pid/stat")).substringAfterLast(") ").startsWith("Z ")
-        }.getOrDefault(false)
 }

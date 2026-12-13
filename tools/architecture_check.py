@@ -41,8 +41,16 @@ PLATFORM_CODE_PREFIXES = tuple(
     )
 ) + ("javax", "jdk.internal", "sun.misc", "android", "kotlin.jvm",
      "kotlin.concurrent", "kotlin.io.path", "kotlin.system",
-     "kotlinx.coroutines.swing", "org.apache.commons.exec")
+     "kotlinx.coroutines.swing", "org.apache.commons.exec", "okio")
 COMPOSE_PREFIXES = ("androidx.compose", "org.jetbrains.compose")
+CORE_LAYER_ALLOWED = {
+    "domain": ("domain",),
+    "logging": ("logging",),
+    "actions": ("domain", "actions"),
+    "settings": ("domain", "settings", "logging"),
+    "data": ("domain", "data", "settings"),
+    "application": ("domain", "application", "data", "settings", "logging"),
+}
 PROCESS_NAMES = {"Process", "ProcessBuilder", "ProcessHandle", "Runtime", "Thread", "GlobalScope"}
 SYSTEM_MEMBERS = {
     "getenv", "getProperty", "getProperties", "setProperty", "setProperties",
@@ -146,6 +154,10 @@ def tokenize(source):
         i += len(delimiter)
         while i < size:
             if source.startswith(delimiter, i):
+                if raw:
+                    while i < size and source[i] == '"':
+                        i += 1
+                    return i
                 return i + len(delimiter)
             if not raw and source[i] == "\\":
                 i += 2
@@ -205,13 +217,26 @@ def check_source(path, source, factories=None):
             package, _ = qualified(tokens, i + 1)
             break
     relative = path.relative_to(COMMON)
-    parts = relative.parts
-    domain = "domain" in parts or inside(package, PACKAGE + ".domain")
-    application = "application" in parts or inside(package, PACKAGE + ".application")
-    presenter = ("features" in parts or inside(package, PACKAGE + ".features")) and path.name.endswith("Presenter.kt")
-    isolated = domain or application or presenter
-    allowed_core = (PACKAGE + ".domain",) if domain else tuple(
-        PACKAGE + "." + layer for layer in ("domain", "application", "data", "settings", "logging")
+    package_parts = tuple(PACKAGE.split("."))
+    dir_parts = relative.parts[:-1]
+    if dir_parts[:len(package_parts)] == package_parts:
+        layer_root = dir_parts[len(package_parts)] if len(dir_parts) > len(package_parts) else ""
+    else:
+        layer_root = dir_parts[0] if dir_parts else ""
+    matched_layers = [
+        layer for layer in CORE_LAYER_ALLOWED
+        if layer_root == layer or inside(package, PACKAGE + "." + layer)
+    ]
+    core = bool(matched_layers)
+    presenter = (layer_root == "features" or inside(package, PACKAGE + ".features")) and path.name.endswith("Presenter.kt")
+    isolated = core or presenter
+    allowed_core = (
+        tuple(
+            PACKAGE + "." + target
+            for target in sorted(set.intersection(*(set(CORE_LAYER_ALLOWED[layer]) for layer in matched_layers)))
+        )
+        if core
+        else ()
     )
     contract = inside(package, PACKAGE + ".data") or inside(package, PACKAGE + ".settings")
     factories = set(FACTORIES if factories is None else factories)
@@ -242,12 +267,12 @@ def check_source(path, source, factories=None):
             if alias:
                 aliases.add(alias)
             report(token, "COMMON_FACTORY", f"platform factory import {name}; inject a port from desktopApp")
-        if any(inside(name, prefix) for prefix in PLATFORM_PREFIXES if prefix != "okio"):
+        if any(inside(name, prefix) for prefix in PLATFORM_PREFIXES):
             report(token, "COMMON_PLATFORM", f"platform dependency {name} belongs in jvmMain")
         if isolated:
             if any(inside(name, prefix) for prefix in COMPOSE_PREFIXES + ("okio",)):
                 report(token, "CORE_DEPENDENCY", f"non-core dependency {name}")
-            if domain or application:
+            if core:
                 external = inside(name, "kotlin") or inside(name, "kotlinx.coroutines")
                 if not external and not any(inside(name, prefix) for prefix in allowed_core):
                     report(token, "CORE_DEPENDENCY", f"{name} is outside this package's dependency direction")
@@ -277,7 +302,7 @@ def check_source(path, source, factories=None):
             report(token, "COMMON_PLATFORM", f"platform reference {full} belongs in jvmMain")
         if isolated and any(inside(full, prefix) for prefix in COMPOSE_PREFIXES + ("okio",)):
             report(token, "CORE_DEPENDENCY", f"non-core reference {full}")
-        if (domain or application) and inside(full, PACKAGE) and not any(
+        if core and inside(full, PACKAGE) and not any(
             inside(full, prefix) for prefix in allowed_core
         ):
             # The package statement names this file, not a dependency.

@@ -2,7 +2,6 @@ package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -16,10 +15,10 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.features.toolchains.ProjectToolchainPresenter
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
@@ -35,23 +34,25 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
     val document = workflow.document
     val loading = workflow.busy
     val error = workflow.error
-    val diff = document?.let { compareProjectToolchain(it.targets, state.candidates) }.orEmpty()
+    val candidatesByName = remember(state.candidates) { state.candidates.associateBy(Candidate::name) }
+    val diff =
+        remember(document, candidatesByName) {
+            document?.let { compareProjectToolchain(it.targets, candidatesByName) }.orEmpty()
+        }
     val chooseDocument: () -> Unit = presenter::chooseDocument
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
     ) {
-        Row(
+        ZephyrRecordLayout(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
+            content = {
                 PageTitle(
                     "Project Toolchain Import",
                     "Read a project .sdkmanrc and review its required local changes without modifying SDKMAN.",
                 )
-            }
+            },
+        ) {
             ZephyrToolbarButton(
                 label = if (loading) "Choosing…" else "Choose .sdkmanrc",
                 onClick = chooseDocument,
@@ -70,19 +71,13 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
             return@Column
         }
         ZephyrPanel(Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(current.fileName, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "${current.targets.size} target(s) • ${current.warnings.size} warning(s)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+            Column(modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding)) {
+                Text(current.fileName, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "${current.targets.size} target(s) • ${current.warnings.size} warning(s)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
         if (current.warnings.isNotEmpty()) {
@@ -112,23 +107,23 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
             ) {
                 items(diff, key = { "${it.target.candidate}:${it.target.version}" }) { item ->
                     ZephyrPanel(Modifier.fillMaxWidth()) {
-                        Row(
+                        ZephyrRecordLayout(
                             modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            content = {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        "${item.target.candidate} ${item.target.version}",
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        candidatesByName[item.target.candidate]?.displayName
+                                            ?: displayNameFor(item.target.candidate),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
                         ) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    "${item.target.candidate} ${item.target.version}",
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    state.candidates.firstOrNull { it.name == item.target.candidate }?.displayName
-                                        ?: displayNameFor(item.target.candidate),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
                             Badge(
                                 item.status.label,
                                 when (item.status) {

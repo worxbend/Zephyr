@@ -30,8 +30,14 @@ data class LocalOnlyCandidateScanProgress(
         require(status == LocalOnlyCandidateScanStatus.Completed || finding == null) {
             "Only completed scan items may carry a candidate finding."
         }
+        require(finding == null || finding.name == candidate) {
+            "Candidate finding must match the scan item candidate."
+        }
         require(status == LocalOnlyCandidateScanStatus.Failed || failure == null) {
             "Only failed scan items may carry a scan failure."
+        }
+        require(failure == null || failure.candidate == candidate) {
+            "Scan failure must match the scan item candidate."
         }
     }
 }
@@ -93,7 +99,10 @@ class LocalOnlyAudit(
                 snapshot
                     .map { candidate ->
                         previousByName[candidate.name]
-                            ?.takeIf { candidate.name !in targetCandidates }
+                            ?.takeIf {
+                                candidate.name !in targetCandidates &&
+                                    it.status != LocalOnlyCandidateScanStatus.Active
+                            }
                             ?: LocalOnlyCandidateScanProgress(candidate.name, LocalOnlyCandidateScanStatus.Pending)
                     }.toMutableList()
             val indexByName = snapshotNames.withIndex().associate { it.value to it.index }
@@ -131,14 +140,25 @@ class LocalOnlyAudit(
                                 items[index] =
                                     result.fold(
                                         onSuccess = { finding ->
-                                            if (finding == null) {
-                                                failedProgress(candidateName, "Candidate metadata was unavailable.")
-                                            } else {
-                                                LocalOnlyCandidateScanProgress(
-                                                    candidateName,
-                                                    LocalOnlyCandidateScanStatus.Completed,
-                                                    finding = finding,
-                                                )
+                                            when {
+                                                finding == null -> {
+                                                    failedProgress(candidateName, "Candidate metadata was unavailable.")
+                                                }
+
+                                                finding.name != candidateName -> {
+                                                    failedProgress(
+                                                        candidateName,
+                                                        "Candidate metadata returned '${finding.name}' instead of '$candidateName'.",
+                                                    )
+                                                }
+
+                                                else -> {
+                                                    LocalOnlyCandidateScanProgress(
+                                                        candidateName,
+                                                        LocalOnlyCandidateScanStatus.Completed,
+                                                        finding = finding,
+                                                    )
+                                                }
                                             }
                                         },
                                         onFailure = { failure ->

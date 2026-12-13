@@ -14,8 +14,10 @@ Paths below are relative to `shared/src`, under `com/worxbend/zephyr`.
 | --- | --- |
 | `commonMain/domain` | Identifiers, evidence, plans, eligibility, operation receipts and recovery models. Depends on domain, Kotlin common stdlib and common coroutines only. No presentation or service dependencies. |
 | `commonMain/application` | Application use cases and operation ownership. May depend on domain, application, common `data` ports, settings and logging contracts, plus stdlib/coroutines. No viewmodel, feature, Compose or concrete adapter dependency. This boundary is enforced even before every use case is extracted. |
-| `commonMain/data` | Narrow contracts/results for SDKMAN, document workflows, notifications, launchers, exporters and storage. Existing `expect fun create…` declarations describe the JVM selection seam; callers must construct adapters in desktop, not common code. |
-| `commonMain/settings` | Settings models, transformations and the application-owned revisioned writer. Persistence representation and JVM preferences access belong in `jvmMain/settings`. |
+| `commonMain/actions` | Versioned action contract identifiers, descriptors and request validation. Depends on `domain`, `actions`, Kotlin common stdlib and common coroutines only. No Compose, viewmodel, feature, application or concrete adapter dependencies. |
+| `commonMain/logging` | Common logging facade and `expect` platform logging seam. Depends on `logging`, Kotlin common stdlib and common coroutines only. No Compose, viewmodel, feature, domain, data, settings or concrete adapter dependencies. |
+| `commonMain/data` | Narrow contracts/results for SDKMAN, document workflows, notifications, launchers, exporters and storage. Depends on `domain`, `data`, and permitted `settings` model types (such as `PortablePreferences` and `ProjectWorkspaceReference`), plus stdlib/coroutines; no Compose, viewmodel, feature, application or concrete adapter dependencies. Existing `expect fun create…` declarations describe the JVM selection seam; callers must construct adapters in desktop, not common code. |
+| `commonMain/settings` | Settings models, transformations and the application-owned revisioned writer. Depends on `domain`, `settings`, `logging`, and stdlib/coroutines only; no Compose, viewmodel, feature, data, application or concrete adapter dependencies. Persistence representation and JVM preferences access belong in `jvmMain/settings`. |
 | `commonMain/features/*` | Actual catalog, maintenance, tasks, settings and toolchain screens. `*Presenter.kt` owns feature IO/draft state through injected common ports and coroutines, without Compose, JVM, process or factory dependencies. Screens render presenter state and invoke callbacks. |
 | `commonMain/runtime` | Nonvisual application-lifetime policy. `AppPolicyCoordinator` observes relevant evidence/settings projections; it owns notification tracking, evidence-aware cleanup observations and the explicit opt-in metadata schedule. It currently depends on `ZephyrUiState`, so it is not yet a core application package. |
 | `commonMain/viewmodel` | Existing UI-facing facade and state/navigation bridge. `application/operation` owns admitted execution, receipts, recovery and interruption. Catalog/audit orchestration remains in this facade with generation-fenced publication; do not move it wholesale into application. |
@@ -37,8 +39,8 @@ Tests and JVM/desktop sources are intentionally outside that scope because
 adapters and composition must be able to use platform APIs.
 
 - `COMMON_PLATFORM`: prohibit Java/JVM, Swing, Android, platform Kotlin helpers,
-  Commons Exec and coroutine Swing imports/references. Fully qualified Java
-  references and implicit JVM `System` APIs are checked as well as imports.
+  Commons Exec, Okio and coroutine Swing imports/references. Fully qualified Java
+  and Okio references and implicit JVM `System` APIs are checked as well as imports.
 - `COMMON_ADAPTER`: prohibit concrete `Jvm…`, JVM-only `sdkman`/`storage`
   packages and named process/filesystem/storage/secret implementation references,
   including wildcard and aliased imports.
@@ -48,15 +50,16 @@ adapters and composition must be able to use platform APIs.
   declaration in a common `data`/`settings` contract is exempt. No file is
   broadly exempt. New expect factory names are discovered from source; ordinary
   pure `create…` helpers are not banned by naming alone.
-- `CORE_DEPENDENCY`: domain/application reject Compose and Okio and enforce the
-  inward import directions in the table. Presenters reject Compose and Okio.
-  Qualified references are checked too. Common coroutines are permitted.
+- `CORE_DEPENDENCY`: `domain`, `application`, `actions`, `logging`, `data`, and
+  `settings` reject Compose and Okio and enforce the inward import directions in
+  the table. Presenters reject Compose and Okio. Qualified references are checked
+  too. Common coroutines are permitted.
 - `PRESENTER_DEPENDENCY`: feature presenters cannot reference JVM adapter
   `sdkman`/`storage` packages; depend on common service ports instead.
 - `COMMON_LIFECYCLE`: common code cannot directly use process/thread APIs or
   `GlobalScope`; lifecycle ownership must be explicit.
 
-Both the declared package and directory determine domain/application scope, so
+Both the declared package and directory determine core package scopes, so
 moving the file or renaming its package alone does not bypass these rules.
 The checker lexes nested block/line comments, character literals, escaped/raw
 strings, backtick identifiers and executable `${…}`/`$name` interpolation;

@@ -51,6 +51,8 @@ def audit(packages: list[dict], query=request_json) -> dict:
         batch = packages[start:start + 100]
         response = query({"queries": [{"package": {"ecosystem": "Maven", "name": item["name"]},
                                        "version": item["version"]} for item in batch]})
+        if not isinstance(response, dict):
+            raise ValueError("OSV response must be an object")
         results = response.get("results")
         if not isinstance(results, list) or len(results) != len(batch):
             raise ValueError("OSV returned an incomplete batch")
@@ -61,18 +63,21 @@ def audit(packages: list[dict], query=request_json) -> dict:
                 raise ValueError("OSV returned an unsupported or incomplete package result")
             ids = []
             for vulnerability in result.get("vulns", []):
-                if not isinstance(vulnerability, dict) or not isinstance(vulnerability.get("id"), str) or not vulnerability["id"]:
+                if not isinstance(vulnerability, dict):
                     raise ValueError("OSV returned an invalid advisory")
-                ids.append(vulnerability["id"])
+                advisory_id = vulnerability.get("id")
+                if not isinstance(advisory_id, str) or not advisory_id.strip():
+                    raise ValueError("OSV returned an invalid advisory")
+                ids.append(advisory_id.strip())
             if ids:
                 findings.append({**package, "advisories": sorted(set(ids))})
     return {"database": "OSV", "ecosystem": "Maven", "packages_checked": len(packages), "findings": findings}
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", type=Path, default=ROOT / "build/reports/dependencies/inventory.tsv")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         report = audit(read_inventory(args.inventory.read_text(encoding="utf-8")))
     except (ValueError, OSError, TimeoutError) as failure:

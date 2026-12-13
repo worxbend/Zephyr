@@ -1,6 +1,29 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
-from audit_dependencies import audit, read_inventory
+import audit_dependencies
+from audit_dependencies import MAX_RESPONSE_BYTES, audit, main, read_inventory, request_json
+
+
+class FakeUrlopenResponse:
+    def __init__(self, body: bytes):
+        self._buffer = io.BytesIO(body)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buffer.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._buffer.close()
+        return False
 
 
 class DependencyAuditTest(unittest.TestCase):
@@ -44,12 +67,84 @@ class DependencyAuditTest(unittest.TestCase):
 
     def test_incomplete_or_malformed_responses_fail_closed(self):
         packages = read_inventory("org.example\tlib\t1.0\ttest")
-        for response in ({}, {"results": []}, {"results": [None]}, {"results": [{"vulns": "invalid"}]},
+        for response in (None, [], "invalid", {}, {"results": []}, {"results": [None]}, {"results": [{"vulns": "invalid"}]},
                          {"results": [{"vulns": [{"id": ""}]}]},
+                         {"results": [{"vulns": [{"id": "   \t\n"}]}]},
                          {"results": [{"error": "timeout"}]},
                          {"results": [{"vulns": [{"id": "OSV-fixture"}], "next_page_token": "more"}]}):
             with self.subTest(response=response), self.assertRaises(ValueError):
                 audit(packages, lambda _: response)
+
+    def test_request_json_handles_valid_oversized_and_malformed_responses(self):
+        captured = {}
+
+        def fake_urlopen(request, timeout):
+            captured["url"] = request.full_url
+            captured["timeout"] = timeout
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            return FakeUrlopenResponse(b'{"results": [{}]}')
+
+        with mock.patch.object(audit_dependencies, "urlopen", side_effect=fake_urlopen):
+            payload = {"queries": [{"package": {"ecosystem": "Maven", "name": "org.example:lib"}, "version": "1.0"}]}
+            self.assertEqual(request_json(payload), {"results": [{}]})
+        self.assertEqual(captured["url"], audit_dependencies.OSV_QUERY_URL)
+        self.assertEqual(captured["timeout"], 30)
+        self.assertEqual(captured["body"], payload)
+
+        oversized = b"x" * (MAX_RESPONSE_BYTES + 1)
+        with mock.patch.object(audit_dependencies, "urlopen", return_value=FakeUrlopenResponse(oversized)):
+            with self.assertRaisesRegex(ValueError, "safety limit"):
+                request_json({"queries": []})
+
+        for invalid_body in (b"{not-json", b"[]", b"null", b'"string"'):
+            with self.subTest(invalid_body=invalid_body):
+                with mock.patch.object(audit_dependencies, "urlopen", return_value=FakeUrlopenResponse(invalid_body)):
+                    with self.assertRaises(ValueError):
+                        request_json({"queries": []})
+
+    def test_main_exit_codes_for_clean_findings_and_incomplete_audits(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            inventory = Path(tmp) / "inventory.tsv"
+            inventory.write_text("org.example\tlib\t1.0\t:shared:jvmRuntimeClasspath\n", encoding="utf-8")
+
+            stdout = io.StringIO()
+            with mock.patch.object(
+                audit_dependencies,
+                "urlopen",
+                return_value=FakeUrlopenResponse(b'{"results": [{}]}'),
+            ), contextlib.redirect_stdout(stdout):
+                code = main(["--inventory", str(inventory)])
+            self.assertEqual(code, 0)
+            clean_report = json.loads(stdout.getvalue())
+            self.assertEqual(clean_report["findings"], [])
+            self.assertEqual(clean_report["packages_checked"], 1)
+
+            stdout = io.StringIO()
+            with mock.patch.object(
+                audit_dependencies,
+                "urlopen",
+                return_value=FakeUrlopenResponse(b'{"results": [{"vulns": [{"id": "OSV-2026-0001"}]}]}'),
+            ), contextlib.redirect_stdout(stdout):
+                code = main(["--inventory", str(inventory)])
+            self.assertEqual(code, 1)
+            finding_report = json.loads(stdout.getvalue())
+            self.assertEqual(finding_report["findings"][0]["advisories"], ["OSV-2026-0001"])
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = main(["--inventory", str(Path(tmp) / "missing.tsv")])
+            self.assertEqual(code, 2)
+            self.assertIn("Dependency audit incomplete:", stderr.getvalue())
+
+            stderr = io.StringIO()
+            with mock.patch.object(
+                audit_dependencies,
+                "urlopen",
+                side_effect=TimeoutError("simulated timeout"),
+            ), contextlib.redirect_stderr(stderr):
+                code = main(["--inventory", str(inventory)])
+            self.assertEqual(code, 2)
+            self.assertIn("Dependency audit incomplete:", stderr.getvalue())
 
 
 if __name__ == "__main__":

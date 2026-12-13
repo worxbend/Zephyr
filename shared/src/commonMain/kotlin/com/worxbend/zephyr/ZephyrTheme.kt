@@ -32,6 +32,10 @@ internal data class ZephyrMetrics(
     val controlHeight: Dp,
     val cornerRadius: Dp,
     val spacing: Dp,
+    val isCompact: Boolean = true,
+    val candidateIconSize: Dp = if (isCompact) 42.dp else 48.dp,
+    val candidateCardMinHeight: Dp = if (isCompact) 174.dp else 194.dp,
+    val packageCardMinHeight: Dp = if (isCompact) 164.dp else 184.dp,
 )
 
 internal val LocalZephyrMetrics = staticCompositionLocalOf { CompactMetrics }
@@ -159,6 +163,9 @@ private fun ZephyrMetrics.scaledForText(factor: Float): ZephyrMetrics {
         controlHeight = controlHeight * factor,
         cornerRadius = cornerRadius * supportingScale,
         spacing = spacing * supportingScale,
+        candidateIconSize = candidateIconSize * supportingScale,
+        candidateCardMinHeight = candidateCardMinHeight * supportingScale,
+        packageCardMinHeight = packageCardMinHeight * supportingScale,
     )
 }
 
@@ -292,6 +299,10 @@ private val CompactMetrics =
         controlHeight = 36.dp,
         cornerRadius = 12.dp,
         spacing = 8.dp,
+        isCompact = true,
+        candidateIconSize = 42.dp,
+        candidateCardMinHeight = 174.dp,
+        packageCardMinHeight = 164.dp,
     )
 
 private val ComfortableMetrics =
@@ -304,4 +315,8 @@ private val ComfortableMetrics =
         controlHeight = 42.dp,
         cornerRadius = 14.dp,
         spacing = 12.dp,
+        isCompact = false,
+        candidateIconSize = 48.dp,
+        candidateCardMinHeight = 194.dp,
+        packageCardMinHeight = 184.dp,
     )

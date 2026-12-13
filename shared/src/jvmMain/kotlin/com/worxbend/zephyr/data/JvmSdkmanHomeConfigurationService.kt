@@ -1,15 +1,16 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.logging.invalidateLogRedactor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
-import java.util.concurrent.atomic.AtomicReference
 import java.util.prefs.Preferences
 import javax.swing.JFileChooser
-import javax.swing.SwingUtilities
 
 internal class JvmSdkmanHomeConfigurationService(
     private val preferences: Preferences = Preferences.userNodeForPackage(JvmSdkmanHomeConfigurationService::class.java),
@@ -22,12 +23,15 @@ internal class JvmSdkmanHomeConfigurationService(
 
     override suspend fun chooseAndSave(): SdkmanHomeSelectionResult? =
         withContext(Dispatchers.IO) {
-            val selected = chooseDirectory()?.toAbsolutePath()?.normalize() ?: return@withContext null
+            val selected = chooseDirectory()?.toAbsolutePath()?.normalize()
+            currentCoroutineContext().ensureActive()
+            if (selected == null) return@withContext null
             validateSdkmanHome(selected)?.let {
                 return@withContext SdkmanHomeSelectionResult(false, message = it)
             }
             preferences.put(HOME_KEY, selected.toString())
             preferences.flush()
+            invalidateLogRedactor()
             SdkmanHomeSelectionResult(true, selected.toString(), "Custom SDKMAN home saved. Restart Zephyr to apply it.")
         }
 
@@ -35,6 +39,7 @@ internal class JvmSdkmanHomeConfigurationService(
         withContext(Dispatchers.IO) {
             preferences.remove(HOME_KEY)
             preferences.flush()
+            invalidateLogRedactor()
             SdkmanHomeSelectionResult(true, message = "Custom SDKMAN home cleared. Restart Zephyr to use automatic discovery.")
         }
 
@@ -70,6 +75,7 @@ internal fun validateSdkmanHome(path: Path): String? {
     val bin = path.resolve("bin")
     val initScript = bin.resolve("sdkman-init.sh")
     val candidates = path.resolve("candidates")
+    val src = path.resolve("src")
     return when {
         !Files.isDirectory(path) -> {
             "The selected path is not a directory."
@@ -99,6 +105,10 @@ internal fun validateSdkmanHome(path: Path): String? {
             "The selected directory does not contain a candidates directory."
         }
 
+        Files.isSymbolicLink(src) -> {
+            "The selected SDKMAN src directory must not be a symbolic link."
+        }
+
         else -> {
             null
         }
@@ -106,7 +116,7 @@ internal fun validateSdkmanHome(path: Path): String? {
 }
 
 private fun chooseSdkmanDirectory(): Path? =
-    sdkmanHomeOnEdt {
+    onDocumentEdt {
         val chooser =
             JFileChooser().apply {
                 dialogTitle = "Choose SDKMAN home"
@@ -115,12 +125,5 @@ private fun chooseSdkmanDirectory(): Path? =
             }
         if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) chooser.selectedFile.toPath() else null
     }
-
-private fun <T> sdkmanHomeOnEdt(block: () -> T): T {
-    if (SwingUtilities.isEventDispatchThread()) return block()
-    val result = AtomicReference<T>()
-    SwingUtilities.invokeAndWait { result.set(block()) }
-    return result.get()
-}
 
 actual fun createSdkmanHomeConfigurationService(): SdkmanHomeConfigurationService = JvmSdkmanHomeConfigurationService()

@@ -14,6 +14,12 @@ class ReleaseNotesTest {
             listOf(
                 releaseNotesUrl("gradle", "8.14"),
                 releaseNotesUrl("java", "21.0.7-tem"),
+                releaseNotesUrl("java", "21.0.7-zulu"),
+                releaseNotesUrl("java", "21.0.7-amzn"),
+                releaseNotesUrl("java", "21.0.7-graal"),
+                releaseNotesUrl("java", "21.0.7-librca"),
+                releaseNotesUrl("java", "21.0.7-ms"),
+                releaseNotesUrl("java", "21.0.7-oracle"),
                 releaseNotesUrl("kotlin", "2.2.0"),
             )
         assertTrue(urls.all { it != null && isValidHttpsUrl(it) })
@@ -25,6 +31,7 @@ class ReleaseNotesTest {
         assertFalse(isValidHttpsUrl("http://example.com/releases"))
         assertFalse(isValidHttpsUrl("https://user@example.com/releases"))
         assertFalse(isValidHttpsUrl("https://example.com/\ncommand"))
+        assertFalse(isValidHttpsUrl("https://example.com/\u007Fcommand"))
         assertNull(releaseNotesUrl("gradle", "bad/version"))
         assertNull(releaseNotesUrl("unknown", "1.0"))
     }

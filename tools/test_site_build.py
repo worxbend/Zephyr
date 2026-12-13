@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class SiteBuildTest(unittest.TestCase):
     def setUp(self):
-        self.release = json.loads((ROOT / "site/release.json").read_text())
+        self.release = json.loads((ROOT / "site/release.json").read_text(encoding="utf-8"))
 
     def test_downloads_follow_published_release_not_gradle_source_version(self):
         values = release_values(self.release)
@@ -80,13 +80,13 @@ class SiteBuildTest(unittest.TestCase):
     def make_source(self, root):
         (root / "site/assets").mkdir(parents=True)
         (root / "packaging/linux").mkdir(parents=True)
-        (root / "site/index.html").write_text('<h1>{{VERSION}}</h1><a href="{{APPIMAGE_AMD64}}">Download</a>')
+        (root / "site/index.html").write_text('<h1>{{VERSION}}</h1><a href="{{APPIMAGE_AMD64}}">Download</a>', encoding="utf-8")
         for name in ("styles.css", "app.js"):
-            (root / "site/assets" / name).write_text("fixture")
+            (root / "site/assets" / name).write_text("fixture", encoding="utf-8")
         (root / "packaging/linux/com.worxbend.zephyr.png").write_bytes(b"fixture-icon")
         for i in range(1, 4):
             (root / f"Screenshot-{i}.png").write_bytes(b"fixture-screen")
-        (root / "site/package.json").write_text('{"private":true}')
+        (root / "site/package.json").write_text('{"private":true}', encoding="utf-8")
 
     def test_only_public_assets_and_rendered_metadata_enter_artifact(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
@@ -97,9 +97,9 @@ class SiteBuildTest(unittest.TestCase):
             expected = {"index.html", ".nojekyll", "robots.txt", "sitemap.xml", "build-meta.json", "assets/styles.css", "assets/app.js", "assets/icon.png", *(f"assets/screenshot-{i}.png" for i in range(1, 4))}
             actual = {str(p.relative_to(output)) for p in output.rglob("*") if p.is_file()}
             self.assertEqual(actual, expected)
-            self.assertNotIn("{{", (output / "index.html").read_text())
-            self.assertEqual(json.loads((output / "build-meta.json").read_text())["source_sha"], "verified-sha")
-            self.assertIn("https://worxbend.github.io/Zephyr/", (output / "sitemap.xml").read_text())
+            self.assertNotIn("{{", (output / "index.html").read_text(encoding="utf-8"))
+            self.assertEqual(json.loads((output / "build-meta.json").read_text(encoding="utf-8"))["source_sha"], "verified-sha")
+            self.assertIn("https://worxbend.github.io/Zephyr/", (output / "sitemap.xml").read_text(encoding="utf-8"))
 
     def test_invalid_input_does_not_erase_previous_artifact(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
@@ -107,14 +107,47 @@ class SiteBuildTest(unittest.TestCase):
             self.make_source(root)
             output = root / "build/site"
             output.mkdir(parents=True)
-            (output / "index.html").write_text("previous")
+            (output / "index.html").write_text("previous", encoding="utf-8")
             with self.assertRaises(ValueError):
                 build(root, output, {**self.release, "draft": True})
-            self.assertEqual((output / "index.html").read_text(), "previous")
+            self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous")
             (root / "Screenshot-3.png").unlink()
             with self.assertRaises(ValueError):
                 build(root, output, self.release)
-            self.assertEqual((output / "index.html").read_text(), "previous")
+            self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous")
+
+    def test_source_rejects_symlinked_site_directory_and_index_template(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            self.make_source(root)
+            output = root / "build/site"
+            output.mkdir(parents=True)
+            (output / "index.html").write_text("previous", encoding="utf-8")
+
+            external_template = base / "external-index.html"
+            external_template.write_text("<h1>{{VERSION}}</h1>", encoding="utf-8")
+            (root / "site/index.html").unlink()
+            (root / "site/index.html").symlink_to(external_template)
+            with self.assertRaises(ValueError):
+                build(root, output, self.release)
+            self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous")
+
+            external_site = base / "external-site"
+            (external_site / "assets").mkdir(parents=True)
+            (external_site / "index.html").write_text("<h1>{{VERSION}}</h1>", encoding="utf-8")
+            for name in ("styles.css", "app.js"):
+                (external_site / "assets" / name).write_text("fixture", encoding="utf-8")
+            (root / "site/index.html").unlink()
+            for asset in (root / "site/assets").iterdir():
+                asset.unlink()
+            (root / "site/assets").rmdir()
+            (root / "site/package.json").unlink()
+            (root / "site").rmdir()
+            (root / "site").symlink_to(external_site, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                build(root, output, self.release)
+            self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous")
 
     def test_output_rejects_symlinked_build_root_and_nested_aliases(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
@@ -123,12 +156,12 @@ class SiteBuildTest(unittest.TestCase):
             outside = Path(tmp) / "outside"
             previous = outside / "site/index.html"
             previous.parent.mkdir(parents=True)
-            previous.write_text("external sentinel")
+            previous.write_text("external sentinel", encoding="utf-8")
             build_root = root / "build"
             build_root.symlink_to(outside, target_is_directory=True)
             with self.assertRaises(ValueError):
                 build(root, build_root / "site", self.release)
-            self.assertEqual(previous.read_text(), "external sentinel")
+            self.assertEqual(previous.read_text(encoding="utf-8"), "external sentinel")
 
             build_root.unlink()
             build_root.mkdir()
@@ -136,12 +169,12 @@ class SiteBuildTest(unittest.TestCase):
             protected = build_root / "other-artifact"
             protected.mkdir()
             sentinel = protected / "sentinel"
-            sentinel.write_text("owned by another task")
+            sentinel.write_text("owned by another task", encoding="utf-8")
             alias = build_root / "site"
             alias.symlink_to(protected, target_is_directory=True)
             with self.assertRaises(ValueError):
                 build(root, alias, self.release)
-            self.assertEqual(sentinel.read_text(), "owned by another task")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "owned by another task")
             with self.assertRaises(ValueError):
                 build(root, alias / "nested", self.release)
             self.assertFalse((protected / "nested").exists())
@@ -168,7 +201,7 @@ class SiteBuildTest(unittest.TestCase):
             build(linked_root, output, self.release, "ancestor-sha")
 
             self.assertTrue((output / "index.html").is_file())
-            self.assertEqual(json.loads((output / "build-meta.json").read_text())["source_sha"], "ancestor-sha")
+            self.assertEqual(json.loads((output / "build-meta.json").read_text(encoding="utf-8"))["source_sha"], "ancestor-sha")
 
             alias = linked_root / "build/alias"
             alias.symlink_to(output, target_is_directory=True)
@@ -188,10 +221,11 @@ class SiteBuildTest(unittest.TestCase):
     def test_cli_reports_clean_stderr_and_exits_non_zero_on_error(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
             tmp_path = Path(tmp)
+            isolated_output = tmp_path / "build/site-cli-test"
             missing = tmp_path / "missing-release.json"
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
-                code = main(["--release-json", str(missing), "--output", str(ROOT / "build/site-cli-test")])
+                code = main(["--release-json", str(missing), "--output", str(isolated_output)])
             self.assertEqual(code, 2)
             self.assertIn("Site build failed:", stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
@@ -204,14 +238,17 @@ class SiteBuildTest(unittest.TestCase):
                 "--release-json",
                 str(non_dict),
                 "--output",
-                str(ROOT / "build/site-cli-test"),
+                str(isolated_output),
             ]
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 2)
             self.assertIn("Site build failed:", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
-            bad_output = ROOT / "build"
+            bad_target = tmp_path / "target"
+            bad_target.mkdir()
+            bad_output = tmp_path / "symlink-output"
+            bad_output.symlink_to(bad_target, target_is_directory=True)
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
                 code = main(["--release-json", str(ROOT / "site/release.json"), "--output", str(bad_output)])

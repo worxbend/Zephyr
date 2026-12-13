@@ -114,6 +114,25 @@ class UpdateCenterTest {
         assertEquals(StableTargetState.Missing, update.state)
     }
 
+    @Test
+    fun malformedCandidateNamesAndStableVersionsAreIgnored() {
+        val invalidCandidate = candidate("../gradle", "8.10")
+        val validCandidate = candidate("gradle", "8.10")
+        val catalog =
+            listOf(
+                catalog("../gradle", "8.14"),
+                catalog("gradle", "current"),
+            )
+
+        assertTrue(stableCandidateTargets(listOf(invalidCandidate, validCandidate), catalog).isEmpty())
+        assertTrue(
+            stableCandidateTargets(
+                listOf(validCandidate),
+                listOf(catalog("gradle", "8.14;rm -rf /")),
+            ).isEmpty(),
+        )
+    }
+
     private fun candidate(
         name: String,
         defaultVersion: String,

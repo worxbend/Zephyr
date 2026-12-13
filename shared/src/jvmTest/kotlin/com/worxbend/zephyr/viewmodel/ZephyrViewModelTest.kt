@@ -17,6 +17,7 @@ import com.worxbend.zephyr.domain.BatchItemStatus
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateMetadataStatus
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.CommandOutcome
 import com.worxbend.zephyr.domain.CommandOutcomeStatus
@@ -2447,6 +2448,392 @@ class ZephyrViewModelTest {
                 vm.close()
             }
         }
+
+    @Test
+    fun startupDegradesGracefullyWhenCliVersionAndCachedCatalogFail() =
+        runTest {
+            val fake = FakeSdkmanRepository()
+            val repository =
+                object : SdkmanRepository by fake {
+                    override suspend fun cliVersion(): String = error("cli unreadable")
+
+                    override suspend fun cachedCatalog(): CandidateMetadataCache = error("cache corrupt")
+                }
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                val ready = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(null, ready.sdkmanStatus.cliVersion)
+                assertFalse(ready.catalogIsCached)
+                assertTrue(ready.errorMessage.orEmpty().contains("cli unreadable"))
+                assertTrue(ready.errorMessage.orEmpty().contains("cache corrupt"))
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
+    fun startupFallbackTransitionsToReadyWhenInstalledCandidatesReadKeepsFailing() =
+        runTest {
+            val fake = FakeSdkmanRepository()
+            val repository =
+                object : SdkmanRepository by fake {
+                    override suspend fun installedCandidates(): List<Candidate> = error("Proxy keyring locked")
+                }
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                val ready = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertTrue(ready.candidates.isEmpty())
+                assertTrue(ready.errorMessage.orEmpty().contains("Proxy keyring locked"))
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
+    fun shutdownAndJoinReturnsFalseOnActivityDrainTimeoutWithinSingleBudget() =
+        runTest {
+            val saveStarted = CompletableDeferred<Unit>()
+            val hungActivityStore =
+                object : ActivityStore {
+                    override suspend fun load(): List<ActivityEvent> = listOf(ActivityEvent(1L, 100L, ActivitySeverity.Info, "Initial"))
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        saveStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            val vm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    activityStore = hungActivityStore,
+                )
+            try {
+                runCurrent()
+                vm.dismissActivity(1L)
+                runCurrent()
+                saveStarted.await()
+
+                val startVirtualTime = testScheduler.currentTime
+                val shutdown = async { vm.shutdownAndJoin(timeoutMillis = 100L) }
+                advanceUntilIdle()
+                assertFalse(shutdown.await())
+                assertEquals(100L, testScheduler.currentTime - startVirtualTime)
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
+    fun refreshAllWhileDetailReadIsSuspendedDoesNotDropReloadOrLeaveDetailLoadingStuck() =
+        runTest {
+            val detailStarted = CompletableDeferred<Unit>()
+            var detailCancelled = false
+            val repository =
+                FakeSdkmanRepository(
+                    detailReader = { _, _ ->
+                        detailStarted.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            detailCancelled = true
+                        }
+                    },
+                )
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                val initialLoads = repository.installedCandidatesCalls
+                vm.navigate(ZephyrRoute.SdkDetail("gradle"))
+                runCurrent()
+                detailStarted.await()
+                assertEquals("gradle", assertIs<ZephyrUiState.Ready>(vm.state.value).detailLoadingCandidate)
+
+                vm.refreshAll()
+                runCurrent()
+
+                assertTrue(detailCancelled)
+                val ready = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(null, ready.detailLoadingCandidate)
+                assertEquals(ZephyrRoute.Overview, ready.route)
+                assertTrue(repository.installedCandidatesCalls > initialLoads)
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
+    fun failingDetailReadDuringLiveMutationPreservesIsRefreshing() =
+        runTest {
+            val installStarted = CompletableDeferred<Unit>()
+            val installGate = CompletableDeferred<Unit>()
+            val repository =
+                FakeSdkmanRepository(
+                    installStarted = installStarted,
+                    installGate = installGate,
+                    detailReader = { _, _ -> error("detail read error") },
+                )
+            val vm =
+                ZephyrViewModel(
+                    repository = repository,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    readRetryDelaysMillis = emptyList(),
+                )
+            runCurrent()
+            try {
+                vm.install("gradle", "8.14")
+                runCurrent()
+                installStarted.await()
+                assertTrue(assertIs<ZephyrUiState.Ready>(vm.state.value).isRefreshing)
+
+                vm.navigate(ZephyrRoute.SdkDetail("gradle"))
+                runCurrent()
+
+                val duringMutation = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(null, duringMutation.detailLoadingCandidate)
+                assertTrue(duringMutation.liveOperationIds.isNotEmpty())
+                assertTrue(duringMutation.isRefreshing, "Detail read failure must not clear live mutation busy state")
+
+                installGate.complete(Unit)
+                runCurrent()
+                assertFalse(assertIs<ZephyrUiState.Ready>(vm.state.value).isRefreshing)
+            } finally {
+                installGate.complete(Unit)
+                vm.close()
+            }
+        }
+
+    @Test
+    fun staleStorageInventoryCannotPublishAfterMutationInvalidation() =
+        runTest {
+            val storageStarted = CompletableDeferred<Unit>()
+            val storageGate = CompletableDeferred<Unit>()
+            val measured =
+                StorageInventory(
+                    versions =
+                        listOf(
+                            VersionStorage(
+                                candidate = "gradle",
+                                candidateDisplayName = "Gradle",
+                                version = "8.10",
+                                measurement = StorageMeasurement.Exact(1024L),
+                                isDefault = false,
+                                isProtected = false,
+                                remoteAvailability = RemoteAvailability.Available,
+                            ),
+                        ),
+                    scannedAtEpochMillis = 50L,
+                )
+            val fake = FakeSdkmanRepository(storageInventory = measured)
+            val repository =
+                object : SdkmanRepository by fake {
+                    override suspend fun storageInventory(candidates: List<Candidate>): StorageInventory {
+                        storageStarted.complete(Unit)
+                        storageGate.await()
+                        return measured
+                    }
+                }
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                vm.refreshStorage()
+                runCurrent()
+                storageStarted.await()
+                assertTrue(assertIs<ZephyrUiState.Ready>(vm.state.value).storageScanInProgress)
+
+                vm.install("gradle", "8.14")
+                runCurrent()
+                assertEquals(OperationStatus.Succeeded, assertIs<ZephyrUiState.Ready>(vm.state.value).operationJournal.single().status)
+
+                storageGate.complete(Unit)
+                runCurrent()
+
+                val ready = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(null, ready.storageInventory)
+                assertFalse(ready.storageScanInProgress)
+            } finally {
+                storageGate.complete(Unit)
+                vm.close()
+            }
+        }
+
+    @Test
+    fun refreshMetadataIfIdleSkipsWhenOperationLedgerHasError() =
+        runTest {
+            val unreadableStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = error("corrupt ledger")
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) = Unit
+                }
+            val repository = FakeSdkmanRepository()
+            val vm =
+                ZephyrViewModel(
+                    repository = repository,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    operationStore = unreadableStore,
+                )
+            runCurrent()
+            try {
+                val connectivityBefore = repository.connectivityCalls
+                vm.refreshMetadataIfIdle()
+                runCurrent()
+
+                assertEquals(connectivityBefore, repository.connectivityCalls)
+                assertEquals(0, repository.metadataRefreshCalls)
+                val ready = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertTrue(ready.operationLedgerError.orEmpty().contains("corrupt ledger"))
+                assertEquals(ready.operationLedgerError, ready.errorMessage)
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
+    fun clearMessagesSkipsDiskPersistenceWhenNoActivityIsUnacknowledged() =
+        runTest {
+            var saveCalls = 0
+            val activityStore =
+                object : ActivityStore {
+                    private var events = listOf(ActivityEvent(1L, 100L, ActivitySeverity.Info, "Done", acknowledged = false))
+
+                    override suspend fun load(): List<ActivityEvent> = events
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        saveCalls++
+                        this.events = events
+                    }
+                }
+            val vm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    activityStore = activityStore,
+                )
+            runCurrent()
+            try {
+                vm.clearMessages()
+                runCurrent()
+                assertEquals(1, saveCalls)
+
+                vm.clearMessages()
+                runCurrent()
+                assertEquals(1, saveCalls)
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
+    fun refreshAfterOperationUpdatesReceiptStatusBeforeFollowUpReadsAndGatesScheduledSuccessMessage() =
+        runTest {
+            val catalogFailRepo = FakeSdkmanRepository(catalogFailure = IllegalStateException("catalog unavailable"))
+            val catalogFailVm = ZephyrViewModel(catalogFailRepo, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                catalogFailVm.refreshMetadata()
+                runCurrent()
+                val ready = assertIs<ZephyrUiState.Ready>(catalogFailVm.state.value)
+                assertEquals(CandidateMetadataStatus.Refreshed, ready.sdkmanStatus.metadataStatus)
+                assertEquals("Candidate metadata refresh failed: catalog unavailable", ready.errorMessage)
+            } finally {
+                catalogFailVm.close()
+            }
+
+            val fake = FakeSdkmanRepository()
+            val failedScheduledRepo =
+                object : SdkmanRepository by fake {
+                    override suspend fun refreshCandidateMetadata(): CommandOutcome = CommandOutcome(false, "Mirror down")
+                }
+            val failedScheduledVm = ZephyrViewModel(failedScheduledRepo, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                failedScheduledVm.refreshMetadataIfIdle()
+                runCurrent()
+                val ready = assertIs<ZephyrUiState.Ready>(failedScheduledVm.state.value)
+                assertEquals(CandidateMetadataStatus.Failed("Mirror down"), ready.sdkmanStatus.metadataStatus)
+                assertFalse(ready.lastOutcome.orEmpty().contains("Scheduled metadata refresh completed"))
+            } finally {
+                failedScheduledVm.close()
+            }
+
+            val selfUpdateFake = FakeSdkmanRepository()
+            var cliVersionCalls = 0
+            val selfUpdateCliFailRepo =
+                object : SdkmanRepository by selfUpdateFake {
+                    override suspend fun cliVersion(): String {
+                        cliVersionCalls++
+                        if (cliVersionCalls > 1) error("version unreadable")
+                        return "SDKMAN 5"
+                    }
+
+                    override suspend fun selfUpdate(): SdkmanSelfUpdateStatus = SdkmanSelfUpdateStatus.Updated
+                }
+            val selfUpdateVm = ZephyrViewModel(selfUpdateCliFailRepo, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                selfUpdateVm.checkSdkmanUpdates()
+                runCurrent()
+                val ready = assertIs<ZephyrUiState.Ready>(selfUpdateVm.state.value)
+                assertEquals(SdkmanSelfUpdateStatus.Updated, ready.sdkmanStatus.selfUpdateStatus)
+                assertTrue(ready.errorMessage.orEmpty().contains("version unreadable"))
+            } finally {
+                selfUpdateVm.close()
+            }
+        }
+
+    @Test
+    fun nullExceptionMessageNeverProducesFailedNullText() =
+        runTest {
+            val repository =
+                FakeSdkmanRepository(
+                    refreshFailure = RuntimeException(),
+                    catalogFailure = RuntimeException(),
+                )
+            val vm =
+                ZephyrViewModel(
+                    repository = repository,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    readRetryDelaysMillis = emptyList(),
+                )
+            runCurrent()
+            try {
+                vm.refreshInstalled()
+                runCurrent()
+                val refreshError = assertIs<ZephyrUiState.Ready>(vm.state.value).errorMessage.orEmpty()
+                assertFalse(refreshError.contains("null"))
+                assertTrue(refreshError.contains("unexpected error"))
+
+                vm.navigate(ZephyrRoute.BrowseSdks)
+                runCurrent()
+                val catalogError = assertIs<ZephyrUiState.Ready>(vm.state.value).errorMessage.orEmpty()
+                assertFalse(catalogError.contains("null"))
+                assertTrue(catalogError.contains("unexpected error"))
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
+    fun scheduledMetadataRefreshTrackerHandlesAcceptedRejectedAndFastCompletionOrdering() {
+        val tracker = ScheduledMetadataRefreshTracker()
+        tracker.recordSubmission()
+        tracker.recordRejected()
+        assertFalse(tracker.consume(1L))
+
+        tracker.recordSubmission()
+        tracker.recordAccepted(10L)
+        assertTrue(tracker.consume(10L))
+        assertFalse(tracker.consume(10L))
+
+        // Fast completion before admission observer receives Accepted
+        tracker.recordSubmission()
+        assertTrue(tracker.consume(20L))
+        tracker.recordAccepted(20L)
+        assertFalse(tracker.consume(20L))
+    }
 
     private fun testScope() = Dispatchers.Unconfined
 }

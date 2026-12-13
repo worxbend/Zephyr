@@ -4,8 +4,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -13,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.currentEpochMillis
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.RecoveryAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.reviewDueLocalOnly
@@ -94,10 +93,14 @@ internal fun Content(
                 }
 
                 ZephyrRoute.LocalOnly -> {
+                    val reviewDueVersions =
+                        remember(settings.localOnlyObservations, settings.cleanupGracePeriod) {
+                            settings.reviewDueLocalOnly(currentEpochMillis())
+                        }
                     LocalOnlyScreen(
                         state = state,
                         cleanupGracePeriod = settings.cleanupGracePeriod,
-                        reviewDueVersions = settings.reviewDueLocalOnly(currentEpochMillis()),
+                        reviewDueVersions = reviewDueVersions,
                         onNavigate = viewModel::navigate,
                         onScan = viewModel::scanLocalOnly,
                         onRetryFailed = viewModel::retryFailedLocalOnlyReads,
@@ -164,25 +167,29 @@ internal fun Content(
                         { viewModel.navigate(ZephyrRoute.UpdateCenter) },
                         { entry, action ->
                             when (action) {
-                                com.worxbend.zephyr.domain.RecoveryAction.Retry -> {
-                                    viewModel.retryTransaction(entry.transaction)
+                                RecoveryAction.Retry -> {
+                                    if (entry.transaction is SdkmanTransaction.CleanLocalOnly) {
+                                        viewModel.retryTransaction(entry.transaction)
+                                    } else {
+                                        viewModel.requestResumeOperation(entry.id)
+                                    }
                                 }
 
-                                com.worxbend.zephyr.domain.RecoveryAction.RefreshInstalled -> {
+                                RecoveryAction.RefreshInstalled -> {
                                     viewModel.refreshInstalled()
                                 }
 
-                                com.worxbend.zephyr.domain.RecoveryAction.RefreshMetadata -> {
+                                RecoveryAction.RefreshMetadata -> {
                                     viewModel.requestTransaction(
                                         SdkmanTransaction.RefreshMetadata,
                                     )
                                 }
 
-                                com.worxbend.zephyr.domain.RecoveryAction.ScanLocalOnly -> {
+                                RecoveryAction.ScanLocalOnly -> {
                                     viewModel.scanLocalOnly()
                                 }
 
-                                com.worxbend.zephyr.domain.RecoveryAction.OpenDiagnostics -> {
+                                RecoveryAction.OpenDiagnostics -> {
                                     viewModel.navigate(ZephyrRoute.Diagnostics)
                                 }
                             }

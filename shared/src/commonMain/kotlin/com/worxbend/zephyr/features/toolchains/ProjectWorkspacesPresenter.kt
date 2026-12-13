@@ -1,22 +1,25 @@
 package com.worxbend.zephyr.features.toolchains
 
+import com.worxbend.zephyr.application.GenerationJobSlot
 import com.worxbend.zephyr.data.ProjectToolchainService
 import com.worxbend.zephyr.data.ProjectWorkspaceDocument
 import com.worxbend.zephyr.data.TerminalLauncher
+import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -38,14 +41,19 @@ class ProjectWorkspacesPresenter(
     private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
     private val mutableState = MutableStateFlow(ProjectWorkspacesState())
     val state = mutableState.asStateFlow()
-    private val refreshJob = MutableStateFlow<Job?>(null)
-    private val generation = MutableStateFlow(0L)
+    private val refreshSlot = GenerationJobSlot()
+    private val activeWorkspaces = MutableStateFlow(ActiveWorkspaces())
+    private val launchingKeys = MutableStateFlow<Set<String>>(emptySet())
 
     fun refresh(references: List<ProjectWorkspaceReference>) {
-        val request = generation.updateAndGet { it + 1L }
-        refreshJob.getAndUpdate { null }?.cancel()
-        mutableState.update { it.copy(loading = true) }
+        val request = refreshSlot.nextGeneration()
         val activeKeys = references.mapTo(hashSetOf(), ProjectWorkspaceReference::sdkmanRcPath)
+        activeWorkspaces.update { current ->
+            if (request >= current.generation) ActiveWorkspaces(request, activeKeys) else current
+        }
+        mutableState.update { current ->
+            if (refreshSlot.isCurrent(request)) current.copy(loading = true) else current
+        }
         val job =
             scope.launch {
                 val documents = mutableMapOf<String, ProjectWorkspaceDocument>()
@@ -59,12 +67,13 @@ class ProjectWorkspacesPresenter(
                         ) {
                             throw cancelled
                         } catch (failure: Exception) {
+                            ZephyrLogger.warn("Unable to read project workspace ${reference.sdkmanRcPath}.", failure)
                             errors[reference.sdkmanRcPath] =
                                 failure.message ?: "The project .sdkmanrc could not be read safely."
                         }
                     }
                     mutableState.update { current ->
-                        if (request != generation.value) {
+                        if (!refreshSlot.isCurrent(request)) {
                             current
                         } else {
                             val retainedMessages =
@@ -85,21 +94,11 @@ class ProjectWorkspacesPresenter(
                     }
                 } finally {
                     mutableState.update { current ->
-                        if (request == generation.value) current.copy(loading = false) else current
+                        if (refreshSlot.isCurrent(request)) current.copy(loading = false) else current
                     }
                 }
             }
-        var installed = false
-        val previous =
-            refreshJob.getAndUpdate { current ->
-                installed = generation.value == request
-                if (installed) job else current
-            }
-        if (installed) {
-            previous?.cancel()
-        } else {
-            job.cancel()
-        }
+        refreshSlot.install(request, job)
     }
 
     fun pin(onSettingsChange: ((AppSettings) -> AppSettings) -> Unit) {
@@ -120,24 +119,29 @@ class ProjectWorkspacesPresenter(
         if (!admitted) return
         scope.launch {
             try {
-                service.chooseWorkspace()?.let { selected ->
+                val selected = service.chooseWorkspace()
+                currentCoroutineContext().ensureActive()
+                selected?.let { workspace ->
                     onSettingsChange {
                         it.copy(
                             projectWorkspaces =
                                 (
                                     it.projectWorkspaces.filterNot { existing ->
                                         existing.sdkmanRcPath ==
-                                            selected.reference.sdkmanRcPath
+                                            workspace.reference.sdkmanRcPath
                                     } +
-                                        selected.reference
+                                        workspace.reference
                                 ).sortedBy { reference -> reference.displayName.lowercase() },
                         )
                     }
+                    activeWorkspaces.update { current ->
+                        current.keys?.let { keys -> current.copy(keys = keys + workspace.reference.sdkmanRcPath) } ?: current
+                    }
                     mutableState.update {
                         it.copy(
-                            documents = it.documents + (selected.reference.sdkmanRcPath to selected),
+                            documents = it.documents + (workspace.reference.sdkmanRcPath to workspace),
                             errors =
-                                it.errors - selected.reference.sdkmanRcPath,
+                                it.errors - workspace.reference.sdkmanRcPath,
                             launchMessages = it.launchMessages - PIN_WORKSPACE_MESSAGE_KEY,
                             failedLaunchKeys = it.failedLaunchKeys - PIN_WORKSPACE_MESSAGE_KEY,
                         )
@@ -146,6 +150,7 @@ class ProjectWorkspacesPresenter(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                ZephyrLogger.warn("Unable to pin selected workspace.", failure)
                 mutableState.update {
                     it.copy(
                         launchMessages =
@@ -164,39 +169,73 @@ class ProjectWorkspacesPresenter(
         workspace: ProjectWorkspaceDocument,
     ) {
         val key = workspace.reference.sdkmanRcPath
-        scope.launch {
-            try {
-                val result =
-                    withContext(launchDispatcher) {
-                        terminal.launchWorkspace(sdkmanHome, workspace.projectDirectory, workspace.targets)
+        var admitted = false
+        launchingKeys.update { active ->
+            if (key in active) {
+                admitted = false
+                active
+            } else {
+                admitted = true
+                active + key
+            }
+        }
+        if (!admitted) return
+        val job =
+            scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val result =
+                        withContext(launchDispatcher) {
+                            terminal.launchWorkspace(sdkmanHome, workspace.projectDirectory, workspace.targets)
+                        }
+                    updateLaunchStateIfActive(key) { current ->
+                        current.copy(
+                            launchMessages = current.launchMessages + (key to result.message),
+                            failedLaunchKeys =
+                                if (result.launched) {
+                                    current.failedLaunchKeys - key
+                                } else {
+                                    current.failedLaunchKeys + key
+                                },
+                        )
                     }
-                mutableState.update {
-                    it.copy(
-                        launchMessages = it.launchMessages + (key to result.message),
-                        failedLaunchKeys =
-                            if (result.launched) {
-                                it.failedLaunchKeys - key
-                            } else {
-                                it.failedLaunchKeys + key
-                            },
-                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    ZephyrLogger.warn("Unable to launch scoped terminal for workspace $key.", failure)
+                    updateLaunchStateIfActive(key) { current ->
+                        current.copy(
+                            launchMessages =
+                                current.launchMessages +
+                                    (key to (failure.message ?: "Unable to open scoped terminal.")),
+                            failedLaunchKeys = current.failedLaunchKeys + key,
+                        )
+                    }
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                mutableState.update {
-                    it.copy(
-                        launchMessages =
-                            it.launchMessages +
-                                (key to (failure.message ?: "Unable to open scoped terminal.")),
-                        failedLaunchKeys = it.failedLaunchKeys + key,
-                    )
-                }
+            }
+        job.invokeOnCompletion { launchingKeys.update { it - key } }
+        job.start()
+    }
+
+    private fun updateLaunchStateIfActive(
+        key: String,
+        transform: (ProjectWorkspacesState) -> ProjectWorkspacesState,
+    ) {
+        mutableState.update { current ->
+            val keys = activeWorkspaces.value.keys
+            if (keys != null && key !in keys) {
+                current
+            } else {
+                transform(current)
             }
         }
     }
 
     fun close() = scope.cancel()
+
+    private data class ActiveWorkspaces(
+        val generation: Long = -1L,
+        val keys: Set<String>? = null,
+    )
 
     companion object {
         const val PIN_WORKSPACE_MESSAGE_KEY = "<pin-workspace>"

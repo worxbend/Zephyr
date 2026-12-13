@@ -5,6 +5,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -26,6 +27,8 @@ internal class AtomicDocumentStore(
 ) {
     fun read(): String? {
         val normalizedDestination = destination.toAbsolutePath().normalize()
+        val directory = requireNotNull(normalizedDestination.parent) { "Document path has no parent directory." }
+        validateParentDirectoryForRead(directory)
         val attributes =
             try {
                 Files.readAttributes(normalizedDestination, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -46,10 +49,9 @@ internal class AtomicDocumentStore(
         check(bytes.size <= MAX_DOCUMENT_BYTES) { "Document is too large." }
         val normalizedDestination = destination.toAbsolutePath().normalize()
         val directory = requireNotNull(normalizedDestination.parent) { "Document path has no parent directory." }
-        Files.createDirectories(directory)
-        check(!Files.isSymbolicLink(directory)) { "Document directory is a symbolic link." }
-        ownerOnly(directory, directory = true)
-        val temporary = Files.createTempFile(directory, ".task-center-", ".tmp")
+        val resolvedDirectory = prepareParentDirectory(directory)
+        ownerOnly(resolvedDirectory, directory = true)
+        val temporary = Files.createTempFile(resolvedDirectory, ".task-center-", ".tmp")
         var primaryFailure: Throwable? = null
         try {
             ownerOnly(temporary, directory = false)
@@ -65,8 +67,8 @@ internal class AtomicDocumentStore(
                     channel.force(true)
                 }
             // No non-atomic fallback: an unsupported replacement leaves the old document intact.
-            move(temporary, normalizedDestination)
-            syncDirectoryBestEffort(directory)
+            move(temporary, resolvedDirectory.resolve(normalizedDestination.fileName))
+            syncDirectoryBestEffort(resolvedDirectory)
         } catch (failure: Throwable) {
             primaryFailure = failure
             throw failure
@@ -74,6 +76,56 @@ internal class AtomicDocumentStore(
             deleteTemporaryFileSafely(temporary, primaryFailure, deleteTemporary)
         }
     }
+}
+
+private data class NearestExistingPath(
+    val existing: Path?,
+    val missingComponents: List<Path>,
+)
+
+private fun findNearestExistingPath(directory: Path): NearestExistingPath {
+    var current: Path? = directory
+    val missing = ArrayDeque<Path>()
+    while (current != null && !Files.exists(current, NOFOLLOW_LINKS)) {
+        val fileName = current.fileName ?: break
+        missing.addFirst(fileName)
+        current = current.parent
+    }
+    return NearestExistingPath(current, missing.toList())
+}
+
+private fun validateParentDirectoryForRead(directory: Path) {
+    if (Files.exists(directory, NOFOLLOW_LINKS)) {
+        check(!Files.isSymbolicLink(directory)) { "Document directory is a symbolic link." }
+        return
+    }
+    val nearestExisting = findNearestExistingPath(directory).existing
+    if (nearestExisting != null) {
+        check(!Files.isSymbolicLink(nearestExisting)) { "Document directory is a symbolic link." }
+    }
+}
+
+private fun prepareParentDirectory(directory: Path): Path {
+    val (nearestExisting, missingComponents) = findNearestExistingPath(directory)
+    val anchor = checkNotNull(nearestExisting) { "Document parent directory root does not exist." }
+    check(!Files.isSymbolicLink(anchor)) { "Document directory is a symbolic link." }
+    check(Files.isDirectory(anchor, NOFOLLOW_LINKS)) { "Document directory is not a directory." }
+    if (missingComponents.isEmpty()) {
+        return directory
+    }
+    var current = anchor.toRealPath()
+    for (component in missingComponents) {
+        current = current.resolve(component)
+        try {
+            Files.createDirectory(current)
+            ownerOnly(current, directory = true)
+        } catch (_: FileAlreadyExistsException) {
+            // Concurrent creator may have created this directory; validate it below.
+        }
+        check(!Files.isSymbolicLink(current)) { "Document directory is a symbolic link." }
+        check(Files.isDirectory(current, NOFOLLOW_LINKS)) { "Document directory is not a directory." }
+    }
+    return current
 }
 
 internal fun deleteTemporaryFileSafely(
@@ -116,7 +168,7 @@ internal fun resolveXdgDirectory(
     return if (parsed.isAbsolute) parsed.normalize() else fallback
 }
 
-private fun ownerOnly(
+internal fun ownerOnly(
     path: Path,
     directory: Boolean,
 ) {

@@ -59,6 +59,45 @@ class ToolchainActivationTest {
     }
 
     @Test
+    fun danglingDefaultPlansInstallAndSetDefault() {
+        val current =
+            listOf(
+                candidate("java", default = "21-tem", installed = listOf("17-tem")),
+            )
+
+        val plan = planToolchainActivation(listOf(InstallTarget("java", "21-tem")), current)
+
+        assertEquals(
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"),
+            ),
+            plan,
+        )
+    }
+
+    @Test
+    fun malformedTargetsFailClosedWithoutThrowing() {
+        val current = listOf(candidate("java", default = "17-tem", installed = listOf("17-tem")))
+
+        assertEquals(
+            emptyList(),
+            planToolchainActivation(
+                listOf(InstallTarget("java", "21-tem"), InstallTarget("../gradle", "9.0")),
+                current,
+            ),
+        )
+        assertEquals(
+            emptyList(),
+            planToolchainActivation(listOf(InstallTarget("java", "current")), current),
+        )
+        assertEquals(
+            emptyList(),
+            planToolchainActivation(listOf(InstallTarget("java", "21;bad")), current),
+        )
+    }
+
+    @Test
     fun typedActivationBoundaryRejectsDefaultBeforeInstall() {
         assertFailsWith<IllegalArgumentException> {
             com.worxbend.zephyr.domain.SdkmanTransaction.ToolchainActivation(

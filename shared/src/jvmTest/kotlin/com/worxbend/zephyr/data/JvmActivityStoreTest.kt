@@ -144,6 +144,7 @@ class JvmActivityStoreTest {
                 val alias = directory.resolve("alias")
                 Files.createSymbolicLink(alias, external)
 
+                assertFailsWith<IllegalStateException> { JvmActivityStore(alias.resolve("activity.ledger")).load() }
                 assertFailsWith<IllegalStateException> { JvmActivityStore(alias.resolve("activity.ledger")).save(emptyList()) }
                 Files.list(external).use { assertEquals(0L, it.count()) }
             } finally {

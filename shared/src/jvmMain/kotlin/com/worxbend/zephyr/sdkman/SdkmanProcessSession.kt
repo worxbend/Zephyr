@@ -8,6 +8,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
@@ -102,31 +103,55 @@ internal class SdkmanProcessSession(
                             }
                         }
                         var pumping = false
+                        var hasDescendantSnapshot = false
+                        var lastDescendantSnapshotNanos = 0L
                         while (!stopping.get()) {
-                            if (System.nanoTime() - started >= timeout.inWholeNanoseconds) {
+                            val remainingNanos = timeout.inWholeNanoseconds - (System.nanoTime() - started)
+                            if (remainingNanos <= 0L) {
                                 timedOut = true
                                 stopping.set(true)
                                 break
                             }
                             val running = (processSlot.get() as? ProcessSlot.Active)?.process
                             if (running != null) {
-                                runCatchingException {
-                                    running.toHandle().descendants().use { handles -> handles.forEach(descendants::add) }
-                                }
                                 if (!pumping) {
                                     pumps += pump(running.inputStream, stdout, "stdout")
                                     pumps += pump(running.errorStream, stderr, "stderr")
                                     pumping = true
                                 }
+                                val now = System.nanoTime()
+                                if (!hasDescendantSnapshot || now - lastDescendantSnapshotNanos >= DESCENDANT_SNAPSHOT_INTERVAL_NANOS) {
+                                    runCatchingException {
+                                        descendants.removeIf { !it.isAlive }
+                                        running.toHandle().descendants().use { handles -> handles.forEach(descendants::add) }
+                                    }
+                                    hasDescendantSnapshot = true
+                                    lastDescendantSnapshotNanos = now
+                                }
                                 if (!running.isAlive) {
+                                    exitCode = running.exitValue()
+                                    break
+                                }
+                                val waitMillis =
+                                    TimeUnit.NANOSECONDS
+                                        .toMillis(remainingNanos)
+                                        .coerceAtLeast(1L)
+                                        .coerceAtMost(SUPERVISOR_WAIT_POLL_MILLIS)
+                                if (running.waitFor(waitMillis, TimeUnit.MILLISECONDS)) {
                                     exitCode = running.exitValue()
                                     break
                                 }
                             } else if (launchFinished.get()) {
                                 failure = launchFailure.get()
                                 break
+                            } else {
+                                val waitMillis =
+                                    TimeUnit.NANOSECONDS
+                                        .toMillis(remainingNanos)
+                                        .coerceAtLeast(1L)
+                                        .coerceAtMost(LAUNCH_POLL_MILLIS)
+                                Thread.sleep(waitMillis)
                             }
-                            Thread.sleep(10)
                         }
                     } catch (throwable: Throwable) {
                         failure = throwable
@@ -170,6 +195,12 @@ internal class SdkmanProcessSession(
                                 }
                                 if (failure != null) add("Command could not be launched or completed.")
                             }
+                        val outputIncomplete =
+                            stdout.truncated ||
+                                stderr.truncated ||
+                                drainExceeded ||
+                                stdout.readFailed ||
+                                stderr.readFailed
                         stopped.complete(Unit)
                         val fatalFailure = failure?.takeIf { it !is Exception }
                         if (fatalFailure != null) {
@@ -181,6 +212,7 @@ internal class SdkmanProcessSession(
                                     stdout = stdout.text(),
                                     stderr = messages.joinToString("\n"),
                                     timedOut = timedOut,
+                                    outputIncomplete = outputIncomplete,
                                 ),
                             )
                         }
@@ -265,12 +297,19 @@ internal class SdkmanProcessSession(
         thread(name = "zephyr-process-signal", isDaemon = true) {
             try {
                 runCatchingException {
-                    val kill =
+                    val builder =
                         ProcessBuilder("/bin/kill", "-$signal", "--", "-$pid")
                             .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                             .redirectError(ProcessBuilder.Redirect.DISCARD)
-                            .start()
-                    if (!kill.waitFor(SIGNAL_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) kill.destroyForcibly()
+                    if (DEV_NULL_FILE.canRead()) {
+                        builder.redirectInput(DEV_NULL_FILE)
+                    }
+                    val kill = builder.start()
+                    try {
+                        if (!kill.waitFor(SIGNAL_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) kill.destroyForcibly()
+                    } finally {
+                        closeQuietly(kill.outputStream)
+                    }
                 }
             } finally {
                 finished.countDown()
@@ -329,6 +368,10 @@ private const val DRAIN_TIMEOUT_MILLIS = 100L
 private const val TERMINATE_GRACE_MILLIS = 75L
 private const val TERMINATE_WAIT_MILLIS = 350L
 private const val SIGNAL_TIMEOUT_MILLIS = 50L
+private const val LAUNCH_POLL_MILLIS = 10L
+private const val SUPERVISOR_WAIT_POLL_MILLIS = 50L
+private val DESCENDANT_SNAPSHOT_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(250L)
+private val DEV_NULL_FILE = File("/dev/null")
 
 // Bash's job control starts the command in its own group, so its EXIT trap
 // cleans inherited-pipe holders even after the command leader has exited.

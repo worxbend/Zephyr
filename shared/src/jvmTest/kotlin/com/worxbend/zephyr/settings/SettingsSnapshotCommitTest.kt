@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.settings
 
+import com.worxbend.zephyr.InMemoryPreferences
 import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.DesiredStateSourceKind
 import com.worxbend.zephyr.domain.DesiredToolchainState
@@ -11,6 +12,7 @@ import java.util.prefs.Preferences
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class SettingsSnapshotCommitTest {
@@ -21,7 +23,7 @@ class SettingsSnapshotCommitTest {
                 var step = 0
                 var armed = false
                 val preferences =
-                    MemorySettingsPreferences(failure = {
+                    InMemoryPreferences(failure = {
                         if (armed && ++step == failedStep) throw BackingStoreException("injected step $failedStep")
                     })
                 val repository = JvmAppSettingsRepository(preferences)
@@ -45,7 +47,7 @@ class SettingsSnapshotCommitTest {
 
     @Test
     fun exactPreferencesBoundaryIsAcceptedAndOversizedSnapshotIsRejectedBeforeWrites() {
-        val preferences = MemorySettingsPreferences()
+        val preferences = InMemoryPreferences()
         val persistence = PreferencesSettingsPersistence(preferences)
         val boundary = "x".repeat(Preferences.MAX_VALUE_LENGTH)
         persistence.commit(boundary)
@@ -67,7 +69,7 @@ class SettingsSnapshotCommitTest {
                     "garbage",
                 ).filter { it != valid }
             for (snapshot in broken) {
-                val preferences = MemorySettingsPreferences()
+                val preferences = InMemoryPreferences()
                 preferences.put(PreferencesSettingsPersistence.ACTIVE_KEY, "a")
                 preferences.putInt(PreferencesSettingsPersistence.SNAPSHOT_PREFIX + "a-count", 1)
                 preferences.put(PreferencesSettingsPersistence.SNAPSHOT_PREFIX + "a-0", snapshot)
@@ -82,7 +84,7 @@ class SettingsSnapshotCommitTest {
     @Test
     fun validLegacyCollectionsAndChunkedDesiredStateMigrateWithoutLoss() =
         runBlocking {
-            val preferences = MemorySettingsPreferences()
+            val preferences = InMemoryPreferences()
             preferences.put("theme", "Dark")
             preferences.put("favorite-candidates", "gradle\njava")
             preferences.put("toolchain-profiles", legacy("Backend\u001fjava\u001e21-tem"))
@@ -125,7 +127,7 @@ class SettingsSnapshotCommitTest {
                 "saved-jdk-filters" to legacy("truncated"),
                 "project-workspaces" to legacy("truncated"),
             )) {
-                val preferences = MemorySettingsPreferences()
+                val preferences = InMemoryPreferences()
                 preferences.put(key, value)
                 val repository = JvmAppSettingsRepository(preferences)
                 assertFailsWith<IllegalArgumentException>("$key must fail closed") { repository.load() }
@@ -148,7 +150,7 @@ class SettingsSnapshotCommitTest {
     @Test
     fun legacyDesiredSnapshotAboveSinglePreferenceLimitRemainsEditableAfterMigration() =
         runBlocking {
-            val preferences = MemorySettingsPreferences()
+            val preferences = InMemoryPreferences()
             val versions = (1..900).map { "21.$it-tem" }
             val desired = legacy("1\u001fProfile\u001fLarge\njava\u001f${versions.first()}\u001f${versions.joinToString(",")}\n")
             assertTrue(desired.length > Preferences.MAX_VALUE_LENGTH)
@@ -166,7 +168,7 @@ class SettingsSnapshotCommitTest {
     @Test
     fun collectionAboveSinglePreferenceLimitCommitsAsOneCompleteSnapshot() =
         runBlocking {
-            val preferences = MemorySettingsPreferences()
+            val preferences = InMemoryPreferences()
             val repository = JvmAppSettingsRepository(preferences)
             val expected =
                 AppSettings(
@@ -191,7 +193,7 @@ class SettingsSnapshotCommitTest {
                 var step = 0
                 var armed = false
                 val preferences =
-                    MemorySettingsPreferences(failure = {
+                    InMemoryPreferences(failure = {
                         if (armed && ++step == failedStep) throw BackingStoreException("injected")
                     })
                 val repository = JvmAppSettingsRepository(preferences)
@@ -206,7 +208,7 @@ class SettingsSnapshotCommitTest {
     @Test
     fun oversizedCompleteDocumentIsRejectedBeforeAnyPreferencesWrite() =
         runBlocking {
-            val preferences = MemorySettingsPreferences()
+            val preferences = InMemoryPreferences()
             val repository = JvmAppSettingsRepository(preferences)
             repository.save(AppSettings(themePreference = ThemePreference.Dark))
             val before = preferences.values.toMap()
@@ -221,6 +223,75 @@ class SettingsSnapshotCommitTest {
             repository.save(unrelated)
             assertEquals(unrelated, repository.load())
         }
+
+    @Test
+    fun shrinkingSnapshotPrunesOrphanedHighIndexChunksWhilePreservingAtomicity() {
+        val preferences = InMemoryPreferences()
+        val persistence = PreferencesSettingsPersistence(preferences)
+        val threeChunks = "A".repeat(Preferences.MAX_VALUE_LENGTH * 2 + 128)
+        val twoChunks = "B".repeat(Preferences.MAX_VALUE_LENGTH + 128)
+        val oneChunkA = "small-a"
+        val oneChunkB = "small-b"
+
+        persistence.commit(threeChunks)
+        assertEquals("a", preferences.get(PreferencesSettingsPersistence.ACTIVE_KEY, null))
+        assertTrue("${PreferencesSettingsPersistence.SNAPSHOT_PREFIX}a-2" in preferences.values)
+
+        persistence.commit(twoChunks)
+        assertEquals("b", preferences.get(PreferencesSettingsPersistence.ACTIVE_KEY, null))
+        assertTrue("${PreferencesSettingsPersistence.SNAPSHOT_PREFIX}b-1" in preferences.values)
+
+        persistence.commit(oneChunkA)
+        assertEquals("a", preferences.get(PreferencesSettingsPersistence.ACTIVE_KEY, null))
+        assertEquals(oneChunkA, persistence.readSnapshot())
+        assertFalse("${PreferencesSettingsPersistence.SNAPSHOT_PREFIX}a-1" in preferences.values)
+        assertFalse("${PreferencesSettingsPersistence.SNAPSHOT_PREFIX}a-2" in preferences.values)
+        assertTrue("${PreferencesSettingsPersistence.SNAPSHOT_PREFIX}b-1" in preferences.values)
+
+        persistence.commit(oneChunkB)
+        assertEquals("b", preferences.get(PreferencesSettingsPersistence.ACTIVE_KEY, null))
+        assertEquals(oneChunkB, persistence.readSnapshot())
+        assertFalse("${PreferencesSettingsPersistence.SNAPSHOT_PREFIX}b-1" in preferences.values)
+    }
+
+    @Test
+    fun legacyCodecRejectsInvalidUtf8MissingChunkAndBlankDesiredStateWithIllegalArgumentException() {
+        val invalidUtf8 = Base64.getUrlEncoder().withoutPadding().encodeToString(byteArrayOf(0xc3.toByte(), 0x28))
+        for (key in listOf(
+            "toolchain-profiles",
+            "project-workspaces",
+            "saved-jdk-filters",
+            "local-only-observations",
+        )) {
+            assertFailsWith<IllegalArgumentException>("Expected invalid UTF-8 failure for $key") {
+                LegacySettingsCodec.decode(mapOf(key to invalidUtf8))
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            LegacySettingsCodec.decode(
+                mapOf(
+                    "desired-state-chunks" to "1",
+                    "desired-state-0" to invalidUtf8,
+                ),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            LegacySettingsCodec.decode(
+                mapOf(
+                    "desired-state-chunks" to "2",
+                    "desired-state-0" to legacy("1\u001fProfile\u001fBackend"),
+                ),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            LegacySettingsCodec.decode(
+                mapOf(
+                    "desired-state-chunks" to "1",
+                    "desired-state-0" to legacy("   \n  "),
+                ),
+            )
+        }
+    }
 
     private fun legacy(value: String): String = Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray())
 }

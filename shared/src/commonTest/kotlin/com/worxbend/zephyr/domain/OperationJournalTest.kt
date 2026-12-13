@@ -112,6 +112,7 @@ class OperationJournalTest {
         assertNull(restore.withCommands(listOf(uninstallJava)))
         assertNull(restore.withCommands(listOf(installJava, installJava)))
         assertNull(restore.withCommands(listOf(setDefaultJava, installGradle)))
+        assertNull(restore.withCommands(listOf(setDefaultJava, setDefaultJavaAlt)))
         assertEquals(
             SdkmanTransaction.SnapshotRestore(listOf(installGradle, setDefaultJava)),
             restore.withCommands(listOf(installGradle, setDefaultJava)),
@@ -121,6 +122,7 @@ class OperationJournalTest {
         assertNull(activation.withCommands(listOf(uninstallJava)))
         assertNull(activation.withCommands(listOf(installJava, installJava)))
         assertNull(activation.withCommands(listOf(setDefaultJava, installGradle)))
+        assertNull(activation.withCommands(listOf(setDefaultJava, setDefaultJavaAlt)))
         assertEquals(
             SdkmanTransaction.ToolchainActivation("Team", listOf(setDefaultJava)),
             activation.withCommands(listOf(setDefaultJava)),

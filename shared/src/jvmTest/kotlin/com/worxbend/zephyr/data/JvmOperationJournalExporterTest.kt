@@ -149,9 +149,24 @@ class JvmOperationJournalExporterTest {
         runBlocking {
             val directory = operationTestDirectory("zephyr-csv-formula-")
             try {
-                val prefixes = listOf("=SUM(A1:A2)", "+1+1", "-2+3", "@SUM(1)", "\t=cmd", "\r=cmd")
+                val prefixes =
+                    listOf(
+                        "=SUM(A1:A2)",
+                        "+1+1",
+                        "-2+3",
+                        "@SUM(1)",
+                        "\t=cmd",
+                        "\r=cmd",
+                        "\n=cmd",
+                        "\nplain",
+                        " =SUM(A1:A2)",
+                        "   +1+1",
+                        "  -2+3",
+                        "   @SUM(1)",
+                    )
+                val benign = "   Installed cleanly"
                 val entries =
-                    prefixes.mapIndexed { index, payload ->
+                    (prefixes + benign).mapIndexed { index, payload ->
                         OperationJournalEntry(
                             id = index + 1L,
                             transaction = SdkmanTransaction.Install("java", "21-tem"),
@@ -169,6 +184,8 @@ class JvmOperationJournalExporterTest {
                 prefixes.forEach { payload ->
                     assertTrue(csv.contains("\"'$payload\""), "Expected formula neutralization for $payload in:\n$csv")
                 }
+                assertTrue(csv.contains("\"$benign\""), "Benign leading-space value should remain unprefixed:\n$csv")
+                assertFalse(csv.contains("\"'$benign\""), "Benign leading-space value should not be neutralized:\n$csv")
             } finally {
                 directory.toFile().deleteRecursively()
             }

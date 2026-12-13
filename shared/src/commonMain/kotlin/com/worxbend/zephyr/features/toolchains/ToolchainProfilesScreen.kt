@@ -21,7 +21,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.settings.AppSettings
@@ -38,11 +41,13 @@ internal fun ToolchainProfilesScreen(
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
 ) {
     val metrics = LocalZephyrMetrics.current
-    var profileName by remember { mutableStateOf("") }
     val currentDefaults =
-        state.candidates.mapNotNull { candidate ->
-            candidate.defaultVersion?.let { InstallTarget(candidate.name, it) }
+        remember(state.candidates) {
+            state.candidates.mapNotNull { candidate ->
+                candidate.defaultVersion?.let { InstallTarget(candidate.name, it) }
+            }
         }
+    val candidatesByName = remember(state.candidates) { state.candidates.associateBy(Candidate::name) }
     val saveProfile: (String) -> Unit = { name ->
         val profile = ToolchainProfile(name.trim(), currentDefaults)
         onSettingsChange {
@@ -65,39 +70,10 @@ internal fun ToolchainProfilesScreen(
             "Toolchain Profiles",
             "Save named default-version sets, compare them with this machine, and activate the complete environment.",
         )
-        ZephyrPanel(Modifier.fillMaxWidth()) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedTextField(
-                    value = profileName,
-                    onValueChange = { profileName = it.take(60) },
-                    modifier = Modifier.width(300.dp),
-                    singleLine = true,
-                    label = { Text("Profile name") },
-                    placeholder = { Text("Backend, Android, Data…") },
-                )
-                Column {
-                    Text("Capture current defaults", fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "${currentDefaults.size} candidate default(s) will be saved.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                ZephyrToolbarButton(
-                    label = "Save profile",
-                    onClick = {
-                        saveProfile(profileName)
-                        profileName = ""
-                    },
-                    enabled = profileName.isNotBlank() && currentDefaults.isNotEmpty(),
-                )
-            }
-        }
+        ToolchainProfileCreationPanel(
+            currentDefaultCount = currentDefaults.size,
+            onSaveProfile = saveProfile,
+        )
         if (settings.toolchainProfiles.isEmpty()) {
             EmptyState(
                 "No profiles saved",
@@ -121,11 +97,42 @@ internal fun ToolchainProfilesScreen(
             verticalArrangement = Arrangement.spacedBy(metrics.spacing),
         ) {
             items(settings.toolchainProfiles, key = ToolchainProfile::name) { profile ->
-                val activationPlan = planToolchainActivation(profile.targets, state.candidates)
-                val profileDesiredState = desiredStateFromProfileOrNull(profile)
+                val presentation =
+                    remember(profile, state.candidates, candidatesByName) {
+                        val activationPlan = planToolchainActivation(profile.targets, state.candidates)
+                        val desiredState = desiredStateFromProfileOrNull(profile)
+                        val missingCount = activationPlan.count { it.action == SdkmanCommandAction.Install }
+                        val defaultChangeCount = activationPlan.count { it.action == SdkmanCommandAction.SetDefault }
+                        val targetBadges =
+                            profile.targets.map { target ->
+                                val current = candidatesByName[target.candidate]
+                                val installed =
+                                    current
+                                        ?.installedVersions
+                                        .orEmpty()
+                                        .any { it.isInstalled && it.version == target.version }
+                                val isDefault = current?.defaultVersion == target.version
+                                ProfileTargetBadge(
+                                    label = "${target.candidate} ${target.version}",
+                                    tone =
+                                        when {
+                                            isDefault -> BadgeTone.Success
+                                            !installed -> BadgeTone.Warning
+                                            else -> BadgeTone.Primary
+                                        },
+                                )
+                            }
+                        ToolchainProfilePresentation(
+                            activationPlan = activationPlan,
+                            desiredState = desiredState,
+                            missingCount = missingCount,
+                            defaultChangeCount = defaultChangeCount,
+                            targetBadges = targetBadges,
+                        )
+                    }
+                val activationPlan = presentation.activationPlan
+                val profileDesiredState = presentation.desiredState
                 val isDesiredState = profileDesiredState != null && settings.desiredToolchainState == profileDesiredState
-                val missingCount = activationPlan.count { it.action == SdkmanCommandAction.Install }
-                val defaultChangeCount = activationPlan.count { it.action == SdkmanCommandAction.SetDefault }
                 ZephyrPanel(Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
@@ -138,8 +145,13 @@ internal fun ToolchainProfilesScreen(
                                     Text(profile.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
                                         when {
-                                            activationPlan.isEmpty() -> "${profile.targets.size} target(s) active"
-                                            else -> "$missingCount missing • $defaultChangeCount default change(s)"
+                                            activationPlan.isEmpty() -> {
+                                                "${profile.targets.size} target(s) active"
+                                            }
+
+                                            else -> {
+                                                "${presentation.missingCount} missing • ${presentation.defaultChangeCount} default change(s)"
+                                            }
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -187,22 +199,8 @@ internal fun ToolchainProfilesScreen(
                             horizontalArrangement = Arrangement.spacedBy(7.dp),
                             verticalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            profile.targets.forEach { target ->
-                                val current = state.candidates.firstOrNull { it.name == target.candidate }
-                                val installed =
-                                    current
-                                        ?.installedVersions
-                                        .orEmpty()
-                                        .any { it.isInstalled && it.version == target.version }
-                                val isDefault = current?.defaultVersion == target.version
-                                Badge(
-                                    "${target.candidate} ${target.version}",
-                                    when {
-                                        isDefault -> BadgeTone.Success
-                                        !installed -> BadgeTone.Warning
-                                        else -> BadgeTone.Primary
-                                    },
-                                )
+                            presentation.targetBadges.forEach { badge ->
+                                Badge(badge.label, badge.tone)
                             }
                         }
                     }
@@ -211,3 +209,58 @@ internal fun ToolchainProfilesScreen(
         }
     }
 }
+
+@Composable
+private fun ToolchainProfileCreationPanel(
+    currentDefaultCount: Int,
+    onSaveProfile: (String) -> Unit,
+) {
+    val metrics = LocalZephyrMetrics.current
+    var profileName by remember { mutableStateOf("") }
+    ZephyrPanel(Modifier.fillMaxWidth()) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = profileName,
+                onValueChange = { profileName = it.take(60) },
+                modifier = Modifier.width(300.dp),
+                singleLine = true,
+                label = { Text("Profile name") },
+                placeholder = { Text("Backend, Android, Data…") },
+            )
+            Column {
+                Text("Capture current defaults", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "$currentDefaultCount candidate default(s) will be saved.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            ZephyrToolbarButton(
+                label = "Save profile",
+                onClick = {
+                    onSaveProfile(profileName)
+                    profileName = ""
+                },
+                enabled = profileName.isNotBlank() && currentDefaultCount > 0,
+            )
+        }
+    }
+}
+
+private data class ProfileTargetBadge(
+    val label: String,
+    val tone: BadgeTone,
+)
+
+private data class ToolchainProfilePresentation(
+    val activationPlan: List<PlannedSdkmanCommand>,
+    val desiredState: DesiredToolchainState?,
+    val missingCount: Int,
+    val defaultChangeCount: Int,
+    val targetBadges: List<ProfileTargetBadge>,
+)

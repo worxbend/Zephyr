@@ -37,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +50,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
@@ -57,8 +59,10 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -126,14 +130,55 @@ internal fun ZephyrScreen(
         navigationWidth = resolvedNavigationWidth
     }
     val displayDensity = LocalDensity.current.density
+    val shellFocusRequester = remember { FocusRequester() }
     var activeSearchMode by remember { mutableStateOf<SearchOverlayMode?>(null) }
     var navigationOverlayOpen by remember { mutableStateOf(false) }
+    val activeTask = navigationTaskFor(state.route)
+    var userExpandedTasks by remember { mutableStateOf(setOfNotNull(activeTask)) }
+    var lastObservedActiveTask by remember { mutableStateOf(activeTask) }
+    val expandedTasks =
+        if (activeTask != null && activeTask != lastObservedActiveTask) {
+            userExpandedTasks + activeTask
+        } else {
+            userExpandedTasks
+        }
+    SideEffect {
+        if (activeTask != lastObservedActiveTask) {
+            if (activeTask != null) {
+                userExpandedTasks = userExpandedTasks + activeTask
+            }
+            lastObservedActiveTask = activeTask
+        }
+    }
+    val onToggleTask: (NavigationTask) -> Unit = { task ->
+        userExpandedTasks = expandedTasks.toggled(task)
+        lastObservedActiveTask = activeTask
+    }
+    val openSearch: (SearchOverlayMode) -> Unit = { mode ->
+        navigationOverlayOpen = false
+        activeSearchMode = mode
+    }
     val activateSearchTarget: (GlobalSearchTarget) -> Unit = { target ->
         activeSearchMode = null
+        navigationOverlayOpen = false
         when (target) {
             is GlobalSearchTarget.Navigate -> viewModel.navigate(target.route)
             is GlobalSearchTarget.Execute -> zephyrActionHandler(viewModel).handle(target.request)
         }
+    }
+
+    val overlayOpen = activeSearchMode != null || state.activityCenterOpen
+    var hadOverlayOpen by remember { mutableStateOf(overlayOpen) }
+    LaunchedEffect(Unit) {
+        if (!overlayOpen) {
+            shellFocusRequester.requestFocus()
+        }
+    }
+    LaunchedEffect(overlayOpen) {
+        if (hadOverlayOpen && !overlayOpen) {
+            shellFocusRequester.requestFocus()
+        }
+        hadOverlayOpen = overlayOpen
     }
 
     LaunchedEffect(state.route) {
@@ -188,7 +233,11 @@ internal fun ZephyrScreen(
                             false
                         }
                     }
-                } else if (event.type != KeyEventType.KeyDown || (!event.isCtrlPressed && !event.isMetaPressed)) {
+                } else if (
+                    event.type != KeyEventType.KeyDown ||
+                    event.isAltPressed ||
+                    (!event.isCtrlPressed && !event.isMetaPressed)
+                ) {
                     false
                 } else {
                     val workspaceRoute =
@@ -201,12 +250,12 @@ internal fun ZephyrScreen(
                         }
                     when {
                         event.key == Key.K && !event.isShiftPressed -> {
-                            activeSearchMode = SearchOverlayMode.GlobalSearch
+                            openSearch(SearchOverlayMode.GlobalSearch)
                             true
                         }
 
                         event.key == Key.P && event.isShiftPressed -> {
-                            activeSearchMode = SearchOverlayMode.CommandPalette
+                            openSearch(SearchOverlayMode.CommandPalette)
                             true
                         }
 
@@ -240,7 +289,8 @@ internal fun ZephyrScreen(
                         }
                     }
                 }
-            },
+            }.focusRequester(shellFocusRequester)
+            .focusable(),
     ) {
         val scaledWidthDp = maxWidth.value / zephyrContentScale()
         val shellLayout = shellLayoutForWidth(scaledWidthDp)
@@ -257,7 +307,7 @@ internal fun ZephyrScreen(
                 showSdkmanHome = settings.showSdkmanHome,
                 onBack = viewModel::goBack,
                 onToggleNavigation = { navigationOverlayOpen = !navigationOverlayOpen },
-                onOpenSearch = { activeSearchMode = SearchOverlayMode.GlobalSearch },
+                onOpenSearch = { openSearch(SearchOverlayMode.GlobalSearch) },
                 onToggleActivity = viewModel::toggleActivityCenter,
                 onToggleTheme = onToggleTheme,
                 onRefresh = viewModel::refreshInstalled,
@@ -271,7 +321,9 @@ internal fun ZephyrScreen(
                     if (shellLayout.hasPersistentNavigation) {
                         WorkbenchSidebar(
                             state = state,
-                            width = navigationWidth.dp,
+                            widthProvider = { navigationWidth.dp },
+                            expandedTasks = expandedTasks,
+                            onToggleTask = onToggleTask,
                             onNavigate = viewModel::navigate,
                         )
                         NavigationResizeHandle(
@@ -306,7 +358,10 @@ internal fun ZephyrScreen(
                             .fillMaxSize()
                             .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.24f))
                             .semantics { contentDescription = "Close navigation" }
-                            .clickable { navigationOverlayOpen = false },
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { navigationOverlayOpen = false },
                     )
                     Surface(
                         modifier =
@@ -321,7 +376,9 @@ internal fun ZephyrScreen(
                     ) {
                         WorkbenchSidebar(
                             state = state,
-                            width = 320.dp,
+                            widthProvider = { 320.dp },
+                            expandedTasks = expandedTasks,
+                            onToggleTask = onToggleTask,
                             onNavigate = { route ->
                                 navigationOverlayOpen = false
                                 viewModel.navigate(route)
@@ -370,7 +427,13 @@ internal fun TransactionPreviewDialog(
         shape = MaterialTheme.shapes.large,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large),
-        title = { Text(transaction.title, style = MaterialTheme.typography.titleLarge) },
+        title = {
+            Text(
+                transaction.title,
+                modifier = Modifier.semantics { heading() },
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
         text = {
             Column(
                 modifier =
@@ -803,7 +866,7 @@ internal fun ActivityCenterPanel(
                     ) {
                         Text(
                             "Activity",
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).semantics { heading() },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -883,28 +946,68 @@ internal fun ActivityCenterPanel(
     }
 }
 
+private data class SidebarCounts(
+    val installedCandidates: Int,
+    val installedSdks: Int,
+    val installedJdkVersions: Int?,
+    val localOnly: Int,
+)
+
+private fun Modifier.deferredWidth(widthProvider: () -> Dp): Modifier =
+    layout { measurable, constraints ->
+        val widthPx = widthProvider().roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
+        val placeable = measurable.measure(constraints.copy(minWidth = widthPx, maxWidth = widthPx))
+        layout(placeable.width, placeable.height) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+
 @Composable
 private fun WorkbenchSidebar(
     state: ZephyrUiState.Ready,
-    width: Dp,
+    widthProvider: () -> Dp,
+    expandedTasks: Set<NavigationTask>,
+    onToggleTask: (NavigationTask) -> Unit,
     onNavigate: (ZephyrRoute) -> Unit,
 ) {
     val metrics = LocalZephyrMetrics.current
-    val installedSdks = state.candidates.count { it.kind == CandidateKind.Sdk }
-    val localOnly = state.candidates.sumOf { it.localOnlyVersionCount }
+    val counts =
+        remember(state.candidates) {
+            var sdkCount = 0
+            var jdkCount = 0
+            var jdkVersionCount: Int? = null
+            var localOnlyCount = 0
+            state.candidates.forEach { candidate ->
+                when (candidate.kind) {
+                    CandidateKind.Sdk -> {
+                        sdkCount++
+                    }
+
+                    CandidateKind.Jdk -> {
+                        jdkCount++
+                        if (jdkVersionCount == null) {
+                            jdkVersionCount = candidate.installedVersions.count { it.isInstalled }
+                        }
+                    }
+                }
+                localOnlyCount += candidate.localOnlyVersionCount
+            }
+            SidebarCounts(
+                installedCandidates = sdkCount + jdkCount,
+                installedSdks = sdkCount,
+                installedJdkVersions = jdkVersionCount,
+                localOnly = localOnlyCount,
+            )
+        }
     val updates =
         remember(state.candidates, state.catalog) {
             availableCandidateUpdates(state.candidates, state.catalog).size
         }
     val activeTask = navigationTaskFor(state.route)
-    var expandedTasks by remember { mutableStateOf(setOfNotNull(activeTask)) }
-    LaunchedEffect(activeTask) {
-        if (activeTask != null) expandedTasks = expandedTasks + activeTask
-    }
     Column(
         modifier =
             Modifier
-                .width(width)
+                .deferredWidth(widthProvider)
                 .fillMaxHeight()
                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
                 .verticalScroll(rememberScrollState())
@@ -934,30 +1037,24 @@ private fun WorkbenchSidebar(
             glyph = "I",
             expanded = NavigationTask.Installed in expandedTasks,
             active = activeTask == NavigationTask.Installed,
-            badge = (installedSdks + state.candidates.count { it.kind == CandidateKind.Jdk }).toString(),
-            onToggle = {
-                expandedTasks = expandedTasks.toggled(NavigationTask.Installed)
-            },
+            badge = counts.installedCandidates.toString(),
+            onToggle = { onToggleTask(NavigationTask.Installed) },
         ) {
-            ZephyrNavigationItem(
-                "J",
-                "Installed JDK",
-                state.route is ZephyrRoute.InstalledJdk,
-                { onNavigate(ZephyrRoute.InstalledJdk) },
-                Modifier.padding(start = 14.dp),
-                state.candidates
-                    .firstOrNull { it.kind == CandidateKind.Jdk }
-                    ?.installedVersions
-                    ?.count { it.isInstalled }
-                    ?.toString(),
+            NavigationChild(
+                glyph = "J",
+                label = "Installed JDK",
+                selected = state.route is ZephyrRoute.InstalledJdk,
+                route = ZephyrRoute.InstalledJdk,
+                onNavigate = onNavigate,
+                badge = counts.installedJdkVersions?.toString(),
             )
-            ZephyrNavigationItem(
-                "S",
-                "Installed SDKs",
-                state.route is ZephyrRoute.InstalledSdks,
-                { onNavigate(ZephyrRoute.InstalledSdks) },
-                Modifier.padding(start = 14.dp),
-                installedSdks.toString(),
+            NavigationChild(
+                glyph = "S",
+                label = "Installed SDKs",
+                selected = state.route is ZephyrRoute.InstalledSdks,
+                route = ZephyrRoute.InstalledSdks,
+                onNavigate = onNavigate,
+                badge = counts.installedSdks.toString(),
             )
         }
         NavigationTaskGroup(
@@ -965,7 +1062,7 @@ private fun WorkbenchSidebar(
             glyph = "⌕",
             expanded = NavigationTask.Discover in expandedTasks,
             active = activeTask == NavigationTask.Discover,
-            onToggle = { expandedTasks = expandedTasks.toggled(NavigationTask.Discover) },
+            onToggle = { onToggleTask(NavigationTask.Discover) },
         ) {
             NavigationChild("+J", "Browse JDKs", state.route is ZephyrRoute.BrowseJdks, ZephyrRoute.BrowseJdks, onNavigate)
             NavigationChild("+S", "Browse SDKs", state.route is ZephyrRoute.BrowseSdks, ZephyrRoute.BrowseSdks, onNavigate)
@@ -976,7 +1073,7 @@ private fun WorkbenchSidebar(
             glyph = "P",
             expanded = NavigationTask.Projects in expandedTasks,
             active = activeTask == NavigationTask.Projects,
-            onToggle = { expandedTasks = expandedTasks.toggled(NavigationTask.Projects) },
+            onToggle = { onToggleTask(NavigationTask.Projects) },
         ) {
             NavigationChild("W", "Workspaces", state.route is ZephyrRoute.ProjectWorkspaces, ZephyrRoute.ProjectWorkspaces, onNavigate)
             NavigationChild("P", "Profiles", state.route is ZephyrRoute.Profiles, ZephyrRoute.Profiles, onNavigate)
@@ -996,8 +1093,8 @@ private fun WorkbenchSidebar(
             glyph = "▣",
             expanded = NavigationTask.Storage in expandedTasks,
             active = activeTask == NavigationTask.Storage,
-            badge = localOnly.takeIf { it > 0 }?.toString(),
-            onToggle = { expandedTasks = expandedTasks.toggled(NavigationTask.Storage) },
+            badge = counts.localOnly.takeIf { it > 0 }?.toString(),
+            onToggle = { onToggleTask(NavigationTask.Storage) },
         ) {
             NavigationChild("▣", "Storage overview", state.route is ZephyrRoute.Storage, ZephyrRoute.Storage, onNavigate)
             NavigationChild("!", "Local-only", state.route is ZephyrRoute.LocalOnly, ZephyrRoute.LocalOnly, onNavigate)
@@ -1012,7 +1109,7 @@ private fun WorkbenchSidebar(
                 state.operationJournal.size
                     .takeIf { it > 0 }
                     ?.toString(),
-            onToggle = { expandedTasks = expandedTasks.toggled(NavigationTask.Activity) },
+            onToggle = { onToggleTask(NavigationTask.Activity) },
         ) {
             NavigationChild("D", "Diagnostics", state.route is ZephyrRoute.Diagnostics, ZephyrRoute.Diagnostics, onNavigate)
             NavigationChild("T", "Task Center", state.route is ZephyrRoute.History, ZephyrRoute.History, onNavigate)
@@ -1056,6 +1153,7 @@ private fun NavigationChild(
     selected: Boolean,
     route: ZephyrRoute,
     onNavigate: (ZephyrRoute) -> Unit,
+    badge: String? = null,
 ) {
     ZephyrNavigationItem(
         glyph = glyph,
@@ -1063,6 +1161,7 @@ private fun NavigationChild(
         selected = selected,
         onClick = { onNavigate(route) },
         modifier = Modifier.padding(start = 14.dp),
+        badge = badge,
     )
 }
 

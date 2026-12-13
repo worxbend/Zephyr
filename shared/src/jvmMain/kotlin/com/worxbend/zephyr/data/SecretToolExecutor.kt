@@ -1,5 +1,7 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.logging.ZephyrLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -7,10 +9,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal sealed interface SecretToolResult {
@@ -65,8 +70,12 @@ internal class SecretToolExecutor(
                     } else {
                         kotlinx.coroutines.runBlocking { stop(child, emptyList(), isolated) }
                     }
-                } catch (_: Exception) {
-                    started.completeExceptionally(IllegalStateException("Secret process launch failed."))
+                } catch (failure: Throwable) {
+                    logSecretFailure("launch", failure)
+                    started.completeExceptionally(
+                        if (failure is Error) failure else IllegalStateException("Secret process launch failed."),
+                    )
+                    if (failure is Error) throw failure
                 }
             }
             val descendants = mutableMapOf<Long, ProcessHandle>()
@@ -77,7 +86,10 @@ internal class SecretToolExecutor(
                     if (System.nanoTime() >= deadline) return@withContext SecretToolResult.Failed
                     delay(5)
                 }
-                if (started.isCompletedExceptionally) return@withContext SecretToolResult.Unavailable
+                if (started.isCompletedExceptionally) {
+                    rethrowIfError(started)
+                    return@withContext SecretToolResult.Unavailable
+                }
                 val process = started.get()
                 currentCoroutineContext().ensureActive()
                 val overflow = AtomicBoolean(false)
@@ -90,17 +102,28 @@ internal class SecretToolExecutor(
                             if (input != null) stream.write(input.toByteArray(StandardCharsets.UTF_8))
                         }
                         stdin.complete(true)
-                    } catch (_: Exception) {
+                    } catch (failure: Throwable) {
+                        logSecretFailure("stdin", failure)
+                        if (failure is Error) {
+                            stdin.completeExceptionally(failure)
+                            throw failure
+                        }
                         stdin.complete(false)
                     }
                 }
                 while (process.isAlive || !stdout.isDone || !stderr.isDone || !stdin.isDone) {
                     currentCoroutineContext().ensureActive()
+                    rethrowIfError(stdin)
+                    rethrowIfError(stdout)
+                    rethrowIfError(stderr)
                     process.descendants().use { handles -> handles.forEach { descendants[it.pid()] = it } }
                     if (overflow.get() || System.nanoTime() >= deadline) return@withContext SecretToolResult.Failed
                     delay(10)
                 }
                 currentCoroutineContext().ensureActive()
+                rethrowIfError(stdin)
+                rethrowIfError(stdout)
+                rethrowIfError(stderr)
                 if (overflow.get() || System.nanoTime() >= deadline || !stdin.get() ||
                     stdout.isCompletedExceptionally || stderr.isCompletedExceptionally
                 ) {
@@ -164,8 +187,12 @@ internal class SecretToolExecutor(
                     }
                     result.complete(output.toByteArray())
                 }
-            } catch (_: Exception) {
-                result.completeExceptionally(IllegalStateException("Secret output read failed."))
+            } catch (failure: Throwable) {
+                logSecretFailure("output-read", failure)
+                result.completeExceptionally(
+                    if (failure is Error) failure else IllegalStateException("Secret output read failed."),
+                )
+                if (failure is Error) throw failure
             }
         }
         return result
@@ -190,9 +217,22 @@ internal class SecretToolExecutor(
         while ((process.isAlive || handles.any { it.isAlive }) && System.nanoTime() < deadline) delay(5)
         // Closing Java pipe streams can contend with a reader lock: never join an unbounded reader/closer.
         daemon("zephyr-secret-close") {
-            runCatching { process.outputStream.close() }
-            runCatching { process.inputStream.close() }
-            runCatching { process.errorStream.close() }
+            closeStream("stdin", process.outputStream)
+            closeStream("stdout", process.inputStream)
+            closeStream("stderr", process.errorStream)
+        }
+    }
+
+    private fun closeStream(
+        name: String,
+        stream: Closeable,
+    ) {
+        try {
+            stream.close()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            logSecretFailure("close-$name", failure)
         }
     }
 
@@ -201,15 +241,45 @@ internal class SecretToolExecutor(
         signal: String,
         deadline: Long,
     ) {
-        runCatching {
-            val killer =
+        var killer: Process? = null
+        try {
+            killer =
                 ProcessBuilder("/bin/kill", "-$signal", "--", "-$pid")
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start()
             val remaining = ((deadline - System.nanoTime()) / 1_000_000).coerceIn(1, 25)
-            if (!killer.waitFor(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)) killer.destroyForcibly()
+            if (!killer.waitFor(remaining, TimeUnit.MILLISECONDS)) {
+                killer.destroyForcibly()
+            }
+        } catch (cancelled: CancellationException) {
+            killer?.destroyForcibly()
+            throw cancelled
+        } catch (_: InterruptedException) {
+            killer?.destroyForcibly()
+            Thread.currentThread().interrupt()
+            ZephyrLogger.warn("Secret tool signal-$signal interrupted (InterruptedException).")
+        } catch (failure: Exception) {
+            killer?.destroyForcibly()
+            logSecretFailure("signal-$signal", failure)
         }
+    }
+
+    private fun rethrowIfError(future: CompletableFuture<*>) {
+        if (!future.isCompletedExceptionally) return
+        try {
+            future.getNow(null)
+        } catch (failure: CompletionException) {
+            (failure.cause as? Error)?.let { throw it }
+        }
+    }
+
+    private fun logSecretFailure(
+        operation: String,
+        failure: Throwable,
+    ) {
+        val exceptionType = failure::class.simpleName ?: failure.javaClass.name
+        ZephyrLogger.warn("Secret tool $operation failed ($exceptionType).")
     }
 
     private fun daemon(

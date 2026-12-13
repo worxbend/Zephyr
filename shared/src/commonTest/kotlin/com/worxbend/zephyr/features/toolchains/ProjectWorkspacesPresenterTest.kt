@@ -164,4 +164,111 @@ class ProjectWorkspacesPresenterTest {
             assertEquals(setOf(retainedRef.sdkmanRcPath), presenter.state.value.failedLaunchKeys)
             presenter.close()
         }
+
+    @Test
+    fun launchGatesConcurrentSpawnsPerWorkspaceKeyAndAllowsDistinctWorkspaces() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val launchDispatcher = StandardTestDispatcher(testScheduler)
+            val firstRef = ProjectWorkspaceReference("/tmp/a/.sdkmanrc", "Project A")
+            val secondRef = ProjectWorkspaceReference("/tmp/b/.sdkmanrc", "Project B")
+            val firstDoc = ProjectWorkspaceDocument(firstRef, "/tmp/a", ports.project)
+            val secondDoc = ProjectWorkspaceDocument(secondRef, "/tmp/b", ports.project)
+            val launchedDirs = mutableListOf<String>()
+            val terminal =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ) = TerminalLaunchResult(true, "Opened")
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ): TerminalLaunchResult {
+                        launchedDirs += workingDirectory
+                        return TerminalLaunchResult(true, "Opened $workingDirectory")
+                    }
+                }
+            val presenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope, launchDispatcher)
+
+            presenter.launch("/tmp/sdkman", firstDoc)
+            presenter.launch("/tmp/sdkman", firstDoc)
+            presenter.launch("/tmp/sdkman", secondDoc)
+            runCurrent()
+
+            assertEquals(listOf("/tmp/a", "/tmp/b"), launchedDirs)
+
+            presenter.launch("/tmp/sdkman", firstDoc)
+            runCurrent()
+            assertEquals(listOf("/tmp/a", "/tmp/b", "/tmp/a"), launchedDirs)
+            presenter.close()
+        }
+
+    @Test
+    fun inFlightLaunchIgnoresWriteAfterWorkspaceIsRemovedByRefresh() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val launchDispatcher = StandardTestDispatcher(testScheduler)
+            val retainedRef = ProjectWorkspaceReference("/tmp/keep/.sdkmanrc", "Keep")
+            val removedRef = ProjectWorkspaceReference("/tmp/drop/.sdkmanrc", "Drop")
+            val removedDoc = ProjectWorkspaceDocument(removedRef, "/tmp/drop", ports.project)
+            val terminal =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ) = TerminalLaunchResult(false, "Failed")
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ) = TerminalLaunchResult(false, "Failed in $workingDirectory")
+                }
+            val presenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope, launchDispatcher)
+
+            presenter.launch("/tmp/sdkman", removedDoc)
+            presenter.refresh(listOf(retainedRef))
+            runCurrent()
+
+            assertFalse(removedRef.sdkmanRcPath in presenter.state.value.launchMessages)
+            assertFalse(removedRef.sdkmanRcPath in presenter.state.value.failedLaunchKeys)
+            presenter.close()
+        }
+
+    @Test
+    fun pinDoesNotMutateSettingsWhenClosedBeforeChooseWorkspaceReturns() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val selectedRef = ProjectWorkspaceReference("/tmp/new/.sdkmanrc", "New Project")
+            val selectedDoc = ProjectWorkspaceDocument(selectedRef, "/tmp/new", ports.project)
+            var presenter: ProjectWorkspacesPresenter? = null
+            val service =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun chooseWorkspace(): ProjectWorkspaceDocument? {
+                        presenter?.close()
+                        return selectedDoc
+                    }
+                }
+            presenter =
+                ProjectWorkspacesPresenter(
+                    service = service,
+                    terminal = ports.terminal,
+                    parentScope = backgroundScope,
+                    launchDispatcher = StandardTestDispatcher(testScheduler),
+                )
+
+            var settingsMutated = false
+            presenter.pin { _ ->
+                settingsMutated = true
+            }
+            runCurrent()
+
+            assertFalse(settingsMutated)
+            assertFalse(presenter.state.value.pinning)
+        }
 }

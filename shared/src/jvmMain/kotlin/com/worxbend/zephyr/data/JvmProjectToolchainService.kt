@@ -3,14 +3,18 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import com.worxbend.zephyr.storage.UserDocumentFiles
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 
 internal class JvmProjectToolchainService(
     private val dialogs: DocumentDialogs = SwingDocumentDialogs,
     private val files: UserDocumentFiles = UserDocumentFiles(),
+    private val parsePath: (String) -> Path = Path::of,
 ) : ProjectToolchainService {
     override suspend fun chooseAndRead(): SdkmanRcDocument? =
         withContext(Dispatchers.IO) {
@@ -26,7 +30,13 @@ internal class JvmProjectToolchainService(
 
     override suspend fun readWorkspace(reference: ProjectWorkspaceReference): ProjectWorkspaceDocument =
         withContext(Dispatchers.IO) {
-            val path = validateWorkspacePath(Path.of(reference.sdkmanRcPath))
+            val rawPath =
+                try {
+                    parsePath(reference.sdkmanRcPath)
+                } catch (failure: InvalidPathException) {
+                    throw IllegalArgumentException("Project workspace path is not a valid filesystem path.", failure)
+                }
+            val path = validateWorkspacePath(rawPath)
             ProjectWorkspaceDocument(
                 reference = referenceFor(path),
                 projectDirectory = requireNotNull(path.parent).toString(),
@@ -37,16 +47,17 @@ internal class JvmProjectToolchainService(
     override suspend fun chooseAndWrite(targets: List<com.worxbend.zephyr.domain.InstallTarget>): SdkmanRcExportResult? =
         withContext(Dispatchers.IO) {
             require(targets.isNotEmpty()) { "Select at least one default to export." }
-            val path =
-                dialogs.chooseSave("Export SDKMAN project file", ".sdkmanrc", "sdkmanrc")
-                    ?: return@withContext null
+            val path = dialogs.chooseSave("Export SDKMAN project file", ".sdkmanrc", "sdkmanrc")
+            currentCoroutineContext().ensureActive()
+            if (path == null) return@withContext null
             if (!files.write(path, renderSdkmanRc(targets)) { dialogs.confirmOverwrite(path) }) return@withContext null
             SdkmanRcExportResult(path.fileName.toString(), targets.size)
         }
 
-    private fun chooseSdkmanRcPath(): Path? {
-        val selected = dialogs.chooseOpen("Choose a project .sdkmanrc", "sdkmanrc") ?: return null
-        return validateWorkspacePath(selected)
+    private suspend fun chooseSdkmanRcPath(): Path? {
+        val selected = dialogs.chooseOpen("Choose a project .sdkmanrc", "sdkmanrc")
+        currentCoroutineContext().ensureActive()
+        return selected?.let(::validateWorkspacePath)
     }
 }
 

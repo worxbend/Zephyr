@@ -73,15 +73,14 @@ private fun List<OperationJournalEntry>.toCsv(sensitivePaths: List<String>): Str
     }
 
 private fun String.csvField(): String {
-    val neutralized =
-        if (isNotEmpty() && first() in CSV_FORMULA_PREFIXES) {
-            "'$this"
-        } else {
-            this
-        }
+    val needsNeutralization =
+        isNotEmpty() &&
+            (first() in CSV_FORMULA_PREFIXES || trimStart().firstOrNull() in CSV_FORMULA_TRIGGERS)
+    val neutralized = if (needsNeutralization) "'$this" else this
     return "\"${neutralized.replace("\"", "\"\"")}\""
 }
 
-private val CSV_FORMULA_PREFIXES = setOf('=', '+', '-', '@', '\t', '\r')
+private val CSV_FORMULA_TRIGGERS = setOf('=', '+', '-', '@')
+private val CSV_FORMULA_PREFIXES = CSV_FORMULA_TRIGGERS + setOf('\t', '\r', '\n')
 private val FILE_TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
 private val DISPLAY_TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")

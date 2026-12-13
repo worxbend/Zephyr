@@ -1,8 +1,11 @@
 package com.worxbend.zephyr.settings
 
-import kotlinx.coroutines.Dispatchers
+import com.worxbend.zephyr.InMemoryPreferences
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
-import java.util.prefs.AbstractPreferences
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import java.util.prefs.Preferences
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -12,7 +15,7 @@ class SettingsPersistenceReliabilityTest {
     @Test
     fun oversizedSnapshotNeverChangesPreviouslySavedSettings() =
         runBlocking {
-            val preferences = MemorySettingsPreferences()
+            val preferences = InMemoryPreferences()
             val repository = JvmAppSettingsRepository(preferences)
             val previous = AppSettings(themePreference = ThemePreference.Dark)
             repository.save(previous)
@@ -25,9 +28,10 @@ class SettingsPersistenceReliabilityTest {
             assertEquals(previous, repository.load())
         }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun unchangedUpdateRetriesFailedSave() =
-        runBlocking {
+        runTest {
             var attempts = 0
             var durable = AppSettings()
             val repository =
@@ -40,50 +44,19 @@ class SettingsPersistenceReliabilityTest {
                         durable = settings
                     }
                 }
-            val store = AppSettingsStore(repository, Dispatchers.Unconfined)
-            store.update { it.copy(themePreference = ThemePreference.Dark) }
-            store.update { it.copy(themePreference = ThemePreference.Dark) }
-            assertEquals(2, attempts)
-            assertEquals(store.state.value, durable)
-            store.close()
+            val store = AppSettingsStore(repository, StandardTestDispatcher(testScheduler))
+            try {
+                runCurrent()
+                store.update { it.copy(themePreference = ThemePreference.Dark) }
+                runCurrent()
+                assertEquals(1, attempts)
+                store.update { it.copy(themePreference = ThemePreference.Dark) }
+                runCurrent()
+                assertEquals(2, attempts)
+                assertEquals(store.state.value, durable)
+            } finally {
+                store.close()
+                runCurrent()
+            }
         }
-}
-
-internal class MemorySettingsPreferences(
-    parent: AbstractPreferences? = null,
-    name: String = "",
-    private val failure: (() -> Unit)? = null,
-) : AbstractPreferences(parent, name) {
-    val values = linkedMapOf<String, String>()
-    private val children = linkedMapOf<String, MemorySettingsPreferences>()
-
-    override fun putSpi(
-        key: String,
-        value: String,
-    ) {
-        failure?.invoke()
-        values[key] = value
-    }
-
-    override fun getSpi(key: String): String? = values[key]
-
-    override fun removeSpi(key: String) {
-        values.remove(key)
-    }
-
-    override fun removeNodeSpi() {
-        values.clear()
-    }
-
-    override fun keysSpi(): Array<String> = values.keys.toTypedArray()
-
-    override fun childrenNamesSpi(): Array<String> = children.keys.toTypedArray()
-
-    override fun childSpi(name: String): AbstractPreferences = children.getOrPut(name) { MemorySettingsPreferences(this, name, failure) }
-
-    override fun syncSpi() = Unit
-
-    override fun flushSpi() {
-        failure?.invoke()
-    }
 }

@@ -1,7 +1,6 @@
 package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
@@ -21,15 +20,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
@@ -46,10 +48,15 @@ import com.worxbend.zephyr.domain.UpdateActivationTarget
 import com.worxbend.zephyr.domain.calculateDesiredStateDrift
 import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.domain.javaProviderName
+import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 @Composable
@@ -78,48 +85,30 @@ internal fun OverviewScreen(
         modifier = Modifier.fillMaxSize(),
     ) {
         PageTitle("Overview", "Your SDKMAN toolchain at a glance.")
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val tiles: @Composable (Modifier) -> Unit = { tileModifier ->
-                ZephyrMetricTile(
-                    label = "Default JDK",
-                    value = jdk?.defaultVersion ?: "Not set",
-                    detail =
-                        if (jdk ==
-                            null
-                        ) {
-                            "Install a JDK to get started"
-                        } else {
-                            "${jdk.installedVersions.count { it.isInstalled }} installed"
-                        },
-                    tone = if (jdk?.defaultVersion != null) StatusTone.Success else StatusTone.Warning,
-                    modifier = tileModifier,
-                )
-                ZephyrMetricTile(
-                    label = "Installed SDKs",
-                    value = sdks.toString(),
-                    detail = "$installedVersions total versions",
-                    tone = StatusTone.Accent,
-                    modifier = tileModifier,
-                )
-                ZephyrMetricTile(
-                    label = "Local-only",
-                    value = localOnly.toString(),
-                    detail = if (localOnly == 0) "No cleanup needed" else "Review before cleaning",
-                    tone = if (localOnly == 0) StatusTone.Success else StatusTone.Warning,
-                    modifier = tileModifier,
-                )
-            }
-            // Row weights divide the actual pixel budget, including spacing. Independently
-            // rounded Dp widths in a FlowRow can overflow by one pixel and wrap tile three.
-            if (maxWidth >= 840.dp * zephyrContentScale()) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(metrics.spacing)) {
-                    tiles(Modifier.weight(1f))
-                }
-            } else {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(metrics.spacing)) {
-                    tiles(Modifier.fillMaxWidth())
-                }
-            }
+        OverviewMetricRow(spacing = metrics.spacing, modifier = Modifier.fillMaxWidth()) {
+            ZephyrMetricTile(
+                label = "Default JDK",
+                value = jdk?.defaultVersion ?: "Not set",
+                detail =
+                    if (jdk == null) {
+                        "Install a JDK to get started"
+                    } else {
+                        "${jdk.installedVersions.count { it.isInstalled }} installed"
+                    },
+                tone = if (jdk?.defaultVersion != null) StatusTone.Success else StatusTone.Warning,
+            )
+            ZephyrMetricTile(
+                label = "Installed SDKs",
+                value = sdks.toString(),
+                detail = "$installedVersions total versions",
+                tone = StatusTone.Accent,
+            )
+            ZephyrMetricTile(
+                label = "Local-only",
+                value = localOnly.toString(),
+                detail = if (localOnly == 0) "No cleanup needed" else "Review before cleaning",
+                tone = if (localOnly == 0) StatusTone.Success else StatusTone.Warning,
+            )
         }
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             PanelHeading("Quick actions", "Common SDKMAN workflows")
@@ -294,20 +283,107 @@ internal fun OverviewScreen(
 }
 
 @Composable
+private fun OverviewMetricRow(
+    spacing: Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val contentScale = zephyrContentScale()
+    Layout(
+        modifier = modifier,
+        content = content,
+    ) { measurables, constraints ->
+        if (measurables.isEmpty()) {
+            return@Layout layout(constraints.constrainWidth(0), constraints.constrainHeight(0)) {}
+        }
+        val maxWidth = constraints.maxWidth
+        val breakpointPx = (840.dp * contentScale).roundToPx()
+        val gapPx = spacing.roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        if (!constraints.hasBoundedWidth || maxWidth < breakpointPx) {
+            val itemConstraints =
+                if (constraints.hasBoundedWidth) loose.copy(minWidth = maxWidth, maxWidth = maxWidth) else loose
+            val placeables = measurables.map { it.measure(itemConstraints) }
+            val width =
+                if (constraints.hasBoundedWidth) {
+                    maxWidth
+                } else {
+                    constraints.constrainWidth(placeables.maxOf { it.width })
+                }
+            val height = constraints.constrainHeight(placeables.sumOf { it.height } + gapPx * (placeables.size - 1))
+            layout(width, height) {
+                var y = 0
+                placeables.forEach { placeable ->
+                    placeable.placeRelative(0, y)
+                    y += placeable.height + gapPx
+                }
+            }
+        } else {
+            val totalGap = gapPx * (measurables.size - 1)
+            val availableWidth = (maxWidth - totalGap).coerceAtLeast(0)
+            val baseWidth = availableWidth / measurables.size
+            val remainder = availableWidth % measurables.size
+            // Divide the exact pixel budget across equal tiles so rounding never overflows the row.
+            val placeables =
+                measurables.mapIndexed { index, measurable ->
+                    val itemWidth = baseWidth + if (index < remainder) 1 else 0
+                    measurable.measure(loose.copy(minWidth = itemWidth, maxWidth = itemWidth))
+                }
+            val height = constraints.constrainHeight(placeables.maxOf { it.height })
+            layout(maxWidth, height) {
+                var x = 0
+                placeables.forEach { placeable ->
+                    placeable.placeRelative(x, 0)
+                    x += placeable.width + gapPx
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun OverviewColumns(
     primary: @Composable () -> Unit,
     secondary: @Composable () -> Unit,
 ) {
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        if (maxWidth >= 960.dp * zephyrContentScale()) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                Column(Modifier.weight(3f), verticalArrangement = Arrangement.spacedBy(24.dp)) { primary() }
-                Column(Modifier.weight(2f), verticalArrangement = Arrangement.spacedBy(24.dp)) { secondary() }
+    val contentScale = zephyrContentScale()
+    Layout(
+        modifier = Modifier.fillMaxWidth(),
+        content = {
+            Column(verticalArrangement = Arrangement.spacedBy(24.dp)) { primary() }
+            Column(verticalArrangement = Arrangement.spacedBy(24.dp)) { secondary() }
+        },
+    ) { measurables, constraints ->
+        val maxWidth = constraints.maxWidth
+        val breakpointPx = (960.dp * contentScale).roundToPx()
+        val gapPx = 24.dp.roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        if (!constraints.hasBoundedWidth || maxWidth < breakpointPx) {
+            val itemConstraints =
+                if (constraints.hasBoundedWidth) loose.copy(minWidth = maxWidth, maxWidth = maxWidth) else loose
+            val primaryPlaceable = measurables[0].measure(itemConstraints)
+            val secondaryPlaceable = measurables[1].measure(itemConstraints)
+            val width =
+                if (constraints.hasBoundedWidth) {
+                    maxWidth
+                } else {
+                    constraints.constrainWidth(maxOf(primaryPlaceable.width, secondaryPlaceable.width))
+                }
+            val height = constraints.constrainHeight(primaryPlaceable.height + gapPx + secondaryPlaceable.height)
+            layout(width, height) {
+                primaryPlaceable.placeRelative(0, 0)
+                secondaryPlaceable.placeRelative(0, primaryPlaceable.height + gapPx)
             }
         } else {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                primary()
-                secondary()
+            val available = (maxWidth - gapPx).coerceAtLeast(0)
+            val primaryWidth = (available * 3f / 5f).roundToInt()
+            val secondaryWidth = (available - primaryWidth).coerceAtLeast(0)
+            val primaryPlaceable = measurables[0].measure(loose.copy(minWidth = primaryWidth, maxWidth = primaryWidth))
+            val secondaryPlaceable = measurables[1].measure(loose.copy(minWidth = secondaryWidth, maxWidth = secondaryWidth))
+            val height = constraints.constrainHeight(maxOf(primaryPlaceable.height, secondaryPlaceable.height))
+            layout(maxWidth, height) {
+                primaryPlaceable.placeRelative(0, 0)
+                secondaryPlaceable.placeRelative(primaryWidth + gapPx, 0)
             }
         }
     }
@@ -337,17 +413,18 @@ internal fun UpdateCenterScreen(
 ) {
     val metrics = LocalZephyrMetrics.current
     val browserLauncher = LocalAppServices.current.browserLauncher
+    val coroutineScope = rememberCoroutineScope()
     val updates = remember(state.candidates, state.catalog) { availableCandidateUpdates(state.candidates, state.catalog) }
-    val updateIds = remember(updates) { updates.map { "${it.candidate}:${it.targetVersion}" } }
-    val updateIdSet = remember(updateIds) { updateIds.toSet() }
+    val updateIdSet =
+        remember(updates) {
+            updates.mapTo(linkedSetOf()) { "${it.candidate}:${it.targetVersion}" }
+        }
     val groupedUpdates = remember(updates) { updates.groupBy { it.kind } }
     val missingCount = remember(updates) { updates.count { it.state == StableTargetState.Missing } }
     val activationCount = remember(updates) { updates.count { it.state == StableTargetState.InstalledInactive } }
     var selected by remember { mutableStateOf(emptySet<String>()) }
+    val effectiveSelected = remember(selected, updateIdSet) { selected.intersect(updateIdSet) }
     var releaseNotesMessage by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(updateIdSet) {
-        selected = selected.intersect(updateIdSet)
-    }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -415,24 +492,24 @@ internal fun UpdateCenterScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ZephyrToolbarButton(
-                        label = if (selected.size == updates.size) "Clear selection" else "Select all",
+                        label = if (effectiveSelected.size == updateIdSet.size) "Clear selection" else "Select all",
                         onClick = {
-                            selected = if (selected.size == updates.size) emptySet() else updateIdSet
+                            selected = if (effectiveSelected.size == updateIdSet.size) emptySet() else updateIdSet
                         },
                     )
                     Text(
-                        "${selected.size} selected • " +
+                        "${effectiveSelected.size} selected • " +
                             "$missingCount install(s) • " +
                             "$activationCount activation(s)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     ZephyrToolbarButton(
-                        label = "Review selected (${selected.size})",
+                        label = "Review selected (${effectiveSelected.size})",
                         onClick = {
                             val targets =
                                 updates
-                                    .filter { "${it.candidate}:${it.targetVersion}" in selected }
+                                    .filter { "${it.candidate}:${it.targetVersion}" in effectiveSelected }
                                     .map {
                                         UpdateActivationTarget(
                                             it.candidate,
@@ -444,7 +521,7 @@ internal fun UpdateCenterScreen(
                                 viewModel.requestTransaction(SdkmanTransaction.UpdateActivation(targets))
                             }
                         },
-                        enabled = selected.isNotEmpty(),
+                        enabled = effectiveSelected.isNotEmpty(),
                     )
                 }
                 if (state.updateActivationProgress.isNotEmpty()) {
@@ -509,10 +586,14 @@ internal fun UpdateCenterScreen(
                                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
                                             Checkbox(
-                                                checked = id in selected,
+                                                checked = id in effectiveSelected,
                                                 onCheckedChange = { checked ->
-                                                    selected = if (checked) selected + id else selected - id
+                                                    selected = if (checked) effectiveSelected + id else effectiveSelected - id
                                                 },
+                                                modifier =
+                                                    Modifier.semantics {
+                                                        contentDescription = "Select ${update.displayName} ${update.targetVersion}"
+                                                    },
                                             )
                                             CandidateIcon(update.kind)
                                             Column(
@@ -559,12 +640,28 @@ internal fun UpdateCenterScreen(
                                         ZephyrToolbarButton(
                                             label = "Release notes",
                                             onClick = {
-                                                releaseNotesMessage =
-                                                    if (browserLauncher.openHttps(url)) {
-                                                        "Opened upstream release notes for ${update.displayName}."
-                                                    } else {
-                                                        "A browser could not be opened for the validated release-notes URL."
-                                                    }
+                                                coroutineScope.launch {
+                                                    val opened =
+                                                        try {
+                                                            withContext(Dispatchers.Default) {
+                                                                browserLauncher.openHttps(url)
+                                                            }
+                                                        } catch (cancelled: CancellationException) {
+                                                            throw cancelled
+                                                        } catch (failure: Exception) {
+                                                            ZephyrLogger.warn(
+                                                                "Unable to open release notes for ${update.candidate} ${update.targetVersion}.",
+                                                                failure,
+                                                            )
+                                                            false
+                                                        }
+                                                    releaseNotesMessage =
+                                                        if (opened) {
+                                                            "Opened upstream release notes for ${update.displayName}."
+                                                        } else {
+                                                            "A browser could not be opened for the validated release-notes URL."
+                                                        }
+                                                }
                                             },
                                         )
                                     }

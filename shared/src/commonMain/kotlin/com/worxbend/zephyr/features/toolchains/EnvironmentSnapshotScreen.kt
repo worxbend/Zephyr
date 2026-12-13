@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.diffEnvironmentSnapshots
 import com.worxbend.zephyr.data.planSnapshotRestore
 import com.worxbend.zephyr.domain.BatchItemStatus
+import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.displayNameFor
@@ -50,13 +51,20 @@ internal fun EnvironmentSnapshotScreen(
             )
         }
     DisposableEffect(presenter) { onDispose(presenter::close) }
-    LaunchedEffect(state.candidates) { presenter.updateCandidates(state.candidates) }
+    val lastSyncedCandidates = remember(presenter) { LastSyncedCandidates(state.candidates) }
+    LaunchedEffect(presenter, state.candidates) {
+        if (lastSyncedCandidates.value != state.candidates) {
+            lastSyncedCandidates.value = state.candidates
+            presenter.updateCandidates(state.candidates)
+        }
+    }
     val workflow by presenter.state.collectAsState()
     val current = workflow.current
     val baseline = workflow.baseline
     val restoreSnapshot = workflow.restoreSnapshot
     val choosingSnapshot = workflow.choosing
     val exporting = workflow.exporting
+    val busy = choosingSnapshot || exporting
     val message = workflow.message
     val error = workflow.error
     val changes =
@@ -67,6 +75,14 @@ internal fun EnvironmentSnapshotScreen(
     val restorePlan =
         remember(restoreSnapshot, state.candidates) {
             restoreSnapshot?.let { planSnapshotRestore(it, state.candidates) }.orEmpty()
+        }
+    val importedDesiredState =
+        remember(restoreSnapshot) {
+            restoreSnapshot?.let(::desiredStateFromSnapshotOrNull)
+        }
+    val currentDesiredState =
+        remember(current) {
+            desiredStateFromSnapshotOrNull(current)
         }
     val versionCount = remember(current.candidates) { current.candidates.sumOf { it.installedVersions.size } }
 
@@ -86,7 +102,7 @@ internal fun EnvironmentSnapshotScreen(
             ZephyrToolbarButton(
                 label = if (choosingSnapshot) "Choosing…" else "Import restore…",
                 onClick = { presenter.importRestore() },
-                enabled = !choosingSnapshot && !state.isRefreshing,
+                enabled = !busy && !state.isRefreshing,
             )
             ZephyrToolbarButton(
                 label =
@@ -120,7 +136,7 @@ internal fun EnvironmentSnapshotScreen(
             ZephyrToolbarButton(
                 label = if (exporting) "Exporting…" else "Export snapshot",
                 onClick = { presenter.export() },
-                enabled = !exporting && current.candidates.isNotEmpty(),
+                enabled = !busy && current.candidates.isNotEmpty(),
             )
         }
         message?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
@@ -168,10 +184,11 @@ internal fun EnvironmentSnapshotScreen(
                     }
                     ZephyrToolbarButton(
                         "Use imported as desired",
-                        enabled = it.candidates.any { candidate -> candidate.installedVersions.isNotEmpty() },
+                        enabled = importedDesiredState != null,
                         onClick = {
-                            onSettingsChange {
-                                it.copy(desiredToolchainState = desiredStateFromSnapshot(restoreSnapshot))
+                            val desired = importedDesiredState ?: return@ZephyrToolbarButton
+                            onSettingsChange { settings ->
+                                settings.copy(desiredToolchainState = desired)
                             }
                             presenter.message("Imported snapshot is now the desired state.")
                         },
@@ -231,13 +248,13 @@ internal fun EnvironmentSnapshotScreen(
             ) {
                 ZephyrToolbarButton(
                     "Use current as desired",
+                    enabled = currentDesiredState != null,
                     onClick = {
-                        desiredStateFromSnapshotOrNull(current)?.let { desired ->
-                            onSettingsChange {
-                                it.copy(desiredToolchainState = desired)
-                            }
-                            presenter.message("Current environment is now the desired state.")
+                        val desired = currentDesiredState ?: return@ZephyrToolbarButton
+                        onSettingsChange { settings ->
+                            settings.copy(desiredToolchainState = desired)
                         }
+                        presenter.message("Current environment is now the desired state.")
                     },
                 )
             }
@@ -295,3 +312,7 @@ internal fun EnvironmentSnapshotScreen(
         }
     }
 }
+
+private class LastSyncedCandidates(
+    var value: List<Candidate>,
+)

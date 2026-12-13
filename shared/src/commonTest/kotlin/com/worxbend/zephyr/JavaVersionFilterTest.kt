@@ -26,10 +26,59 @@ class JavaVersionFilterTest {
         assertEquals(listOf("22.0.1-tem", "21.0.5-tem"), filtered.map { it.identifier })
     }
 
+    @Test
+    fun versionSortUsesNaturalNumericOrdering() {
+        val versions =
+            listOf(
+                javaVersion("8.0.432-tem", "tem", "Eclipse Temurin", installed = true, available = true),
+                javaVersion("21.0.5-tem", "tem", "Eclipse Temurin", installed = true, available = true),
+                javaVersion("17.0.12-tem", "tem", "Eclipse Temurin", installed = true, available = true),
+                javaVersion("21.0.10-tem", "tem", "Eclipse Temurin", installed = true, available = true),
+            )
+
+        val sorted =
+            versions.filterAndSort(
+                query = "",
+                status = JavaVersionStatusFilter.All,
+                providerCode = null,
+                sort = JavaVersionSort.Version,
+            )
+
+        assertEquals(
+            listOf("21.0.10-tem", "21.0.5-tem", "17.0.12-tem", "8.0.432-tem"),
+            sorted.map(JavaVersion::identifier),
+        )
+    }
+
+    @Test
+    fun vendorSortOrdersCaseInsensitivelyWithNullsLastAndNaturalVersionDescending() {
+        val versions =
+            listOf(
+                javaVersion("21.0.5-custom", null, null, installed = true, available = true),
+                javaVersion("8.0.432-tem", "tem", "Eclipse Temurin", installed = true, available = true),
+                javaVersion("21.0.10-tem", "tem", "eclipse temurin", installed = true, available = true),
+                javaVersion("17.0.12-zulu", "zulu", "Azul Zulu", installed = true, available = true),
+                javaVersion("21.0.5-zulu", "zulu", "Azul Zulu", installed = true, available = true),
+            )
+
+        val sorted =
+            versions.filterAndSort(
+                query = "",
+                status = JavaVersionStatusFilter.All,
+                providerCode = null,
+                sort = JavaVersionSort.Vendor,
+            )
+
+        assertEquals(
+            listOf("21.0.5-zulu", "17.0.12-zulu", "21.0.10-tem", "8.0.432-tem", "21.0.5-custom"),
+            sorted.map(JavaVersion::identifier),
+        )
+    }
+
     private fun javaVersion(
         identifier: String,
-        providerCode: String,
-        providerName: String,
+        providerCode: String?,
+        providerName: String?,
         installed: Boolean,
         available: Boolean,
     ) = JavaVersion(

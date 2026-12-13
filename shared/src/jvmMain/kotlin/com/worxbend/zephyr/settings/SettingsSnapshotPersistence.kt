@@ -49,8 +49,10 @@ internal class PreferencesSettingsPersistence(
         val previous = preferences.get(ACTIVE_KEY, null)
         require(previous == null || previous == "a" || previous == "b") { "Unsupported settings generation." }
         val next = if (previous == "a") "b" else "a"
-        chunks.forEachIndexed { index, chunk -> preferences.put("$SNAPSHOT_PREFIX$next-$index", chunk) }
-        preferences.putInt("$SNAPSHOT_PREFIX$next-count", chunks.size)
+        val nextPrefix = "$SNAPSHOT_PREFIX$next-"
+        chunks.forEachIndexed { index, chunk -> preferences.put("$nextPrefix$index", chunk) }
+        removeOrphanedChunks(nextPrefix, chunks.size)
+        preferences.putInt("${nextPrefix}count", chunks.size)
         preferences.flush()
         try {
             preferences.put(ACTIVE_KEY, next)
@@ -66,6 +68,20 @@ internal class PreferencesSettingsPersistence(
             }
             throw failure
         }
+    }
+
+    private fun removeOrphanedChunks(
+        generationPrefix: String,
+        chunkCount: Int,
+    ) {
+        preferences
+            .keys()
+            .filter { key ->
+                if (!key.startsWith(generationPrefix)) return@filter false
+                val suffix = key.removePrefix(generationPrefix)
+                val index = suffix.toIntOrNull()
+                index != null && suffix == index.toString() && index >= chunkCount
+            }.forEach(preferences::remove)
     }
 
     internal companion object {

@@ -45,10 +45,55 @@ import kotlinx.coroutines.sync.Mutex
                 self.assertIn("CORE_DEPENDENCY", self.rules(f"import {PACKAGE}.{target}", "application/Execute.kt"))
 
     def test_compose_imports_are_forbidden_in_core_and_presenters(self):
-        for suffix in ("domain/Plan.kt", "application/Execute.kt", "features/settings/SettingsPresenter.kt"):
+        for suffix in (
+            "domain/Plan.kt",
+            "application/Execute.kt",
+            "actions/Contract.kt",
+            "logging/Logger.kt",
+            "data/Port.kt",
+            "settings/Model.kt",
+            "features/settings/SettingsPresenter.kt",
+        ):
             for target in ("androidx.compose.runtime.*", "org.jetbrains.compose.resources.DrawableResource"):
                 with self.subTest(suffix=suffix, target=target):
                     self.assertIn("CORE_DEPENDENCY", self.rules(f"import {target}", suffix))
+
+    def test_actions_logging_data_and_settings_enforce_inward_dependencies(self):
+        self.assertEqual([], self.check(f"package {PACKAGE}.actions\nimport {PACKAGE}.domain.Candidate\n", "actions/Contract.kt"))
+        self.assertEqual([], self.check(f"package {PACKAGE}.logging\nimport {PACKAGE}.logging.ZephyrLogger\n", "logging/Log.kt"))
+        self.assertEqual(
+            [],
+            self.check(
+                f"package {PACKAGE}.data\nimport {PACKAGE}.domain.Candidate\nimport {PACKAGE}.settings.PortablePreferences\n",
+                "data/Port.kt",
+            ),
+        )
+        self.assertEqual(
+            [],
+            self.check(
+                f"package {PACKAGE}.settings\nimport {PACKAGE}.domain.InstallTarget\nimport {PACKAGE}.logging.ZephyrLogger\n",
+                "settings/Model.kt",
+            ),
+        )
+        forbidden = [
+            ("actions/Contract.kt", ("data.SdkmanRepository", "viewmodel.ZephyrViewModel", "features.catalog.Screen", "App")),
+            ("logging/Log.kt", ("domain.Candidate", "data.SdkmanRepository", "viewmodel.ZephyrViewModel", "features.catalog.Screen")),
+            ("data/Port.kt", ("application.OperationCoordinator", "viewmodel.ZephyrViewModel", "features.settings.SettingsPresenter", "App")),
+            ("settings/Model.kt", ("data.SdkmanRepository", "application.OperationCoordinator", "viewmodel.ZephyrViewModel", "features.settings.SettingsScreen")),
+        ]
+        for suffix, targets in forbidden:
+            for target in targets:
+                with self.subTest(suffix=suffix, target=target, form="import"):
+                    self.assertIn("CORE_DEPENDENCY", self.rules(f"import {PACKAGE}.{target}", suffix))
+                with self.subTest(suffix=suffix, target=target, form="qualified"):
+                    self.assertIn("CORE_DEPENDENCY", self.rules(f"val leaked = {PACKAGE}.{target}()", suffix))
+
+    def test_okio_is_forbidden_anywhere_in_common_main(self):
+        for suffix in ("App.kt", "features/settings/SettingsScreen.kt", "data/Port.kt"):
+            with self.subTest(suffix=suffix, form="import"):
+                self.assertIn("COMMON_PLATFORM", self.rules("import okio.FileSystem", suffix))
+            with self.subTest(suffix=suffix, form="qualified"):
+                self.assertIn("COMMON_PLATFORM", self.rules("val fs = okio.FileSystem.SYSTEM", suffix))
 
     def test_compose_screen_can_depend_on_ports_and_compose(self):
         self.assertEqual([], self.check(f"""package {PACKAGE}.features.settings
@@ -132,6 +177,14 @@ val quote = '\\''
     def test_comment_delimiters_inside_strings_do_not_swallow_following_code(self):
         violations = self.check('val text = "/*"\nval service = createClipboardService()', "FutureScreen.kt")
         self.assertEqual([2], [item.line for item in violations])
+
+    def test_raw_strings_with_extra_trailing_quotes_do_not_swallow_following_code(self):
+        for literal in ('"""hello""""', '""""""', '"""hello"""""'):
+            source = f'val text = {literal}\nval service = createClipboardService()\nval file = java.nio.file.Files.readString(path)'
+            with self.subTest(literal=literal):
+                violations = self.check(source, "FutureScreen.kt")
+                self.assertEqual([2], [item.line for item in violations if item.rule == "COMMON_FACTORY"])
+                self.assertEqual([3], [item.line for item in violations if item.rule == "COMMON_PLATFORM"])
 
     def test_executable_templates_are_checked_in_normal_and_raw_strings(self):
         for source in ('val text = "${createClipboardService()}"', 'val text = """${java.nio.file.Files.readString(path)}"""', 'val text = "${run { "${createClipboardService()}" }}"', 'val text = "$GlobalScope"'):

@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.settings
 
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 
@@ -97,13 +98,35 @@ fun renderPortablePreferences(value: PortablePreferences): String =
         }
     }
 
+private val V1_SCALAR_KEYS: Set<String> =
+    setOf(
+        "theme",
+        "density",
+        "text-scale",
+        "motion",
+        "refresh",
+        "update-notifications",
+        "operation-notifications",
+        "cleanup-grace",
+        "show-sdkman-home",
+        "installed-view",
+        "catalog-view",
+        "navigation-width",
+    )
+
 fun parsePortablePreferences(content: String): PortablePreferences {
     val lines = content.lineSequence().filter(String::isNotBlank).toList()
     require(lines.firstOrNull() == "zephyr-portable-preferences=1") { "Unsupported portable preferences schema." }
-    val scalars =
-        lines.drop(1).filter { '\t' !in it }.associate {
-            it.substringBefore('=') to it.substringAfter('=', "")
-        }
+    val scalars = linkedMapOf<String, String>()
+    for (line in lines.drop(1)) {
+        if ('\t' in line) continue
+        val separatorIndex = line.indexOf('=')
+        require(separatorIndex > 0) { "Malformed portable preference line." }
+        val key = line.substring(0, separatorIndex)
+        require(key in V1_SCALAR_KEYS) { "Unsupported portable preference key: $key." }
+        require(key !in scalars) { "Duplicate portable preference key: $key." }
+        scalars[key] = line.substring(separatorIndex + 1)
+    }
 
     fun scalar(key: String) = requireNotNull(scalars[key]) { "Missing $key preference." }
     val favoriteCandidates = linkedSetOf<String>()
@@ -153,7 +176,7 @@ fun parsePortablePreferences(content: String): PortablePreferences {
         }
     }
 
-    val profiles = profileTargets.map { (name, targets) -> ToolchainProfile(name, targets) }
+    val profiles = profileTargets.map { (name, targets) -> ToolchainProfile(name, targets.toList()) }
     return PortablePreferences(
         enumValueOf(scalar("theme")),
         enumValueOf(scalar("density")),
@@ -164,14 +187,14 @@ fun parsePortablePreferences(content: String): PortablePreferences {
         enumValueOf(scalar("operation-notifications")),
         enumValueOf(scalar("cleanup-grace")),
         scalar("show-sdkman-home").toBooleanStrict(),
-        favoriteCandidates,
-        favoriteJdkVendors,
-        recentCandidates,
-        profiles,
+        favoriteCandidates.toSet(),
+        favoriteJdkVendors.toSet(),
+        recentCandidates.toList(),
+        profiles.toList(),
         scalar("navigation-width").toInt().normalizedNavigationWidth(),
         enumValueOf(scalar("installed-view")),
         enumValueOf(scalar("catalog-view")),
-        savedJdkFilters,
+        savedJdkFilters.toList(),
     )
 }
 
@@ -181,13 +204,11 @@ private fun parseProfileTarget(rawFields: List<String>): Pair<String, InstallTar
     val candidate = rawFields[2].unescaped()
     val version = rawFields[3].unescaped()
     require(name.isNotBlank()) { "Profile name must not be blank." }
-    require(name.none(::isControlCharacter)) { "Profile name cannot contain control characters." }
+    require(!name.containsControlCharacters()) { "Profile name cannot contain control characters." }
     require(isValidSdkmanCandidateName(candidate)) { "Invalid profile candidate name." }
     require(isValidSdkmanVersion(version)) { "Invalid profile version identifier." }
     return name to InstallTarget(candidate, version)
 }
-
-private fun isControlCharacter(character: Char): Boolean = character.code < 32 || character.code == 127
 
 private fun String.escaped(): String =
     replace("\\", "\\\\")

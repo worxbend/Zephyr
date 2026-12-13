@@ -74,55 +74,60 @@ fun calculateDesiredStateDrift(
     currentCandidates: List<Candidate>,
 ): DesiredStateDrift {
     val currentByName = currentCandidates.associateBy(Candidate::name)
+    val installedByName =
+        currentByName.mapValues { (_, candidate) ->
+            candidate.installedVersions
+                .asSequence()
+                .filter(CandidateVersion::isInstalled)
+                .map(CandidateVersion::version)
+                .toSet()
+        }
     val desiredByName = desired.candidates.associateBy(DesiredCandidateState::candidate)
+    val sortedDesired = desired.candidates.sortedBy(DesiredCandidateState::candidate)
     val missing =
-        desired.candidates
-            .sortedBy(DesiredCandidateState::candidate)
-            .flatMap { target ->
-                val installed =
-                    currentByName[target.candidate]
-                        ?.installedVersions
-                        .orEmpty()
-                        .filter(CandidateVersion::isInstalled)
-                        .map(CandidateVersion::version)
-                        .toSet()
-                target.installedVersions
-                    .filterNot { it in installed }
-                    .sorted()
-                    .map { InstallTarget(target.candidate, it) }
-            }
+        sortedDesired.flatMap { target ->
+            val installed = installedByName[target.candidate].orEmpty()
+            target.installedVersions
+                .filterNot { it in installed }
+                .sorted()
+                .map { InstallTarget(target.candidate, it) }
+        }
     val defaults =
-        desired.candidates
-            .sortedBy(DesiredCandidateState::candidate)
-            .mapNotNull { target ->
-                target.defaultVersion
-                    ?.takeIf { it != currentByName[target.candidate]?.defaultVersion }
-                    ?.let { InstallTarget(target.candidate, it) }
-            }
+        sortedDesired.mapNotNull { target ->
+            val currentDefault = currentByName[target.candidate]?.defaultVersion
+            val installed = installedByName[target.candidate].orEmpty()
+            target.defaultVersion
+                ?.takeIf { it !in installed || it != currentDefault }
+                ?.let { InstallTarget(target.candidate, it) }
+        }
     val extras =
         currentCandidates
             .sortedBy(Candidate::name)
             .flatMap { current ->
                 val desiredVersions = desiredByName[current.name]?.installedVersions.orEmpty().toSet()
                 current.installedVersions
+                    .asSequence()
                     .filter { it.isInstalled && it.version !in desiredVersions }
                     .map { InstallTarget(current.name, it.version) }
+                    .distinct()
                     .sortedBy(InstallTarget::version)
-            }
+                    .toList()
+            }.distinct()
     val localOnlyDesired =
-        desired.candidates
-            .sortedBy(DesiredCandidateState::candidate)
-            .flatMap { target ->
-                val versions =
-                    currentByName[target.candidate]
-                        ?.installedVersions
-                        .orEmpty()
-                        .associateBy(CandidateVersion::version)
-                target.installedVersions
-                    .filter { versions[it]?.remoteAvailability == RemoteAvailability.LocalOnly }
-                    .sorted()
-                    .map { InstallTarget(target.candidate, it) }
-            }
+        sortedDesired.flatMap { target ->
+            val installedLocalOnly =
+                currentByName[target.candidate]
+                    ?.installedVersions
+                    .orEmpty()
+                    .asSequence()
+                    .filter { it.isInstalled && it.remoteAvailability == RemoteAvailability.LocalOnly }
+                    .map(CandidateVersion::version)
+                    .toSet()
+            target.installedVersions
+                .filter { it in installedLocalOnly }
+                .sorted()
+                .map { InstallTarget(target.candidate, it) }
+        }
     return DesiredStateDrift(
         missingVersions = missing,
         defaultChanges = defaults,

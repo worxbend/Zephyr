@@ -102,7 +102,12 @@ def build(root: Path, output: Path, release: object, source_sha: str = "local") 
     values = release_values(release)
     resolved_root = root.resolve()
     source = resolved_root / "site"
-    rendered = render((source / "index.html").read_text(encoding="utf-8"), values)
+    if not source.is_dir() or source.is_symlink():
+        raise ValueError(f"Missing or linked site source directory: {source}")
+    index_path = source / "index.html"
+    if not index_path.is_file() or index_path.is_symlink():
+        raise ValueError(f"Missing or linked site template: {index_path}")
+    rendered = render(index_path.read_text(encoding="utf-8"), values)
     copies = {
         "assets/styles.css": source / "assets/styles.css",
         "assets/app.js": source / "assets/app.js",

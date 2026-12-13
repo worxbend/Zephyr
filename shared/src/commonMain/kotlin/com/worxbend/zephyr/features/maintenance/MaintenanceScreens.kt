@@ -12,6 +12,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -203,11 +204,17 @@ internal fun LocalOnlyScreen(
     onClean: (String, List<String>) -> Unit,
 ) {
     val progress = state.localOnlyScanProgress
-    val items = state.candidates.filter { it.hasLocalOnlyVersions }
-    val versionCount = items.sumOf { it.localOnlyVersionCount }
+    val items = remember(state.candidates) { state.candidates.filter { it.hasLocalOnlyVersions } }
+    val versionCount = remember(items) { items.sumOf { it.localOnlyVersionCount } }
     val reviewDueCount =
-        reviewDueVersions.count { target ->
-            items.any { it.name == target.candidate && target.version in it.localOnlyVersions }
+        remember(reviewDueVersions, items) {
+            reviewDueVersions.count { target ->
+                items.any { it.name == target.candidate && target.version in it.localOnlyVersions }
+            }
+        }
+    val cleanupVersionsByCandidate =
+        remember(state.localOnlyScanProgress, state.protectedVersions, items) {
+            trustedCleanupVersionsByCandidate(state, items)
         }
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle(
@@ -246,7 +253,11 @@ internal fun LocalOnlyScreen(
                     }
                 },
             ) {
-                ZephyrToolbarButton("Scan again", onClick = onScan)
+                ZephyrToolbarButton(
+                    label = if (state.localOnlyScanInProgress) "Scanning…" else "Scan again",
+                    onClick = onScan,
+                    enabled = !state.localOnlyScanInProgress,
+                )
             }
         }
         progress?.let { scan ->
@@ -310,27 +321,37 @@ internal fun LocalOnlyScreen(
                 }
             }
         }
-        if (items.isEmpty()) {
-            EmptyState("No Local-Only Versions", "Run Scan whenever SDKMAN metadata changes.", "Run scan", onScan)
-        } else {
-            CandidateGrid(
-                candidates = items,
-                protectedVersions = state.protectedVersions,
-                reviewDueVersions = reviewDueVersions,
-                cleanupVersionsByCandidate = trustedCleanupVersionsByCandidate(state, items),
-                onOpen = { candidate ->
-                    onNavigate(
-                        if (candidate.kind ==
-                            CandidateKind.Jdk
-                        ) {
-                            ZephyrRoute.JdkDetail(candidate.name)
-                        } else {
-                            ZephyrRoute.SdkDetail(candidate.name)
-                        },
-                    )
-                },
-                onClean = onClean,
-            )
+        when {
+            state.localOnlyScanInProgress && items.isEmpty() -> {
+                if (progress?.running != true) {
+                    ZephyrProgressIndicator()
+                }
+            }
+
+            items.isEmpty() -> {
+                EmptyState("No Local-Only Versions", "Run Scan whenever SDKMAN metadata changes.", "Run scan", onScan)
+            }
+
+            else -> {
+                CandidateGrid(
+                    candidates = items,
+                    protectedVersions = state.protectedVersions,
+                    reviewDueVersions = reviewDueVersions,
+                    cleanupVersionsByCandidate = cleanupVersionsByCandidate,
+                    onOpen = { candidate ->
+                        onNavigate(
+                            if (candidate.kind ==
+                                CandidateKind.Jdk
+                            ) {
+                                ZephyrRoute.JdkDetail(candidate.name)
+                            } else {
+                                ZephyrRoute.SdkDetail(candidate.name)
+                            },
+                        )
+                    },
+                    onClean = onClean,
+                )
+            }
         }
     }
 }

@@ -1,3 +1,4 @@
+import org.gradle.process.CommandLineArgumentProvider
 import org.gradle.testing.jacoco.tasks.JacocoReport
 
 plugins {
@@ -23,7 +24,6 @@ kotlin {
             implementation(libs.compose.components.resources)
             implementation(libs.compose.uiToolingPreview)
             implementation(libs.kotlinx.coroutinesCore)
-            implementation(libs.okio)
         }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
@@ -32,6 +32,7 @@ kotlin {
         }
         jvmMain.dependencies {
             implementation(libs.commons.exec)
+            implementation(libs.okio)
         }
         jvmTest.dependencies {
             implementation(compose.desktop.currentOs)
@@ -65,39 +66,42 @@ val testCompilation =
         .compilations
         .getByName("test")
 tasks.register<JavaExec>("performanceProbe") {
-    val performanceTemp =
-        layout.buildDirectory
-            .dir("tmp/performanceProbe")
-            .get()
-            .asFile
+    val performanceTemp = layout.buildDirectory.dir("tmp/performanceProbe")
     group = "verification"
     description = "Report synthetic filtering, search, bounded-read, and inventory baselines without timing gates."
     dependsOn("jvmTestClasses")
     classpath = files(testCompilation.output.allOutputs, testCompilation.runtimeDependencyFiles)
     mainClass.set("com.worxbend.zephyr.quality.PerformanceProbeKt")
-    systemProperty("java.io.tmpdir", performanceTemp.absolutePath)
-    environment("TMPDIR", performanceTemp.absolutePath)
-    doFirst { performanceTemp.mkdirs() }
+    jvmArgumentProviders.add(
+        CommandLineArgumentProvider {
+            listOf("-Djava.io.tmpdir=${performanceTemp.get().asFile.absolutePath}")
+        },
+    )
+    doFirst {
+        val tempDir = performanceTemp.get().asFile
+        tempDir.mkdirs()
+        environment("TMPDIR", tempDir.absolutePath)
+    }
 }
 
 // Tests must never consult or mutate the developer's ambient preference tree.
 tasks.withType<Test>().configureEach {
-    val fixtureRoot =
-        layout.buildDirectory
-            .dir("test-fixtures")
-            .get()
-            .asFile
-    val preferencesRoot =
-        layout.buildDirectory
-            .dir("test-preferences")
-            .get()
-            .asFile
-    systemProperty("java.util.prefs.userRoot", preferencesRoot.absolutePath)
-    systemProperty("java.io.tmpdir", fixtureRoot.absolutePath)
+    val fixtureRoot = layout.buildDirectory.dir("test-fixtures")
+    val preferencesRoot = layout.buildDirectory.dir("test-preferences")
+    jvmArgumentProviders.add(
+        CommandLineArgumentProvider {
+            listOf(
+                "-Djava.util.prefs.userRoot=${preferencesRoot.get().asFile.absolutePath}",
+                "-Djava.io.tmpdir=${fixtureRoot.get().asFile.absolutePath}",
+            )
+        },
+    )
     // Shell fixtures and no-follow filesystem tests need the same task-owned root.
-    environment("TMPDIR", fixtureRoot.absolutePath)
     doFirst {
-        fixtureRoot.mkdirs()
-        preferencesRoot.mkdirs()
+        val fixtures = fixtureRoot.get().asFile
+        val preferences = preferencesRoot.get().asFile
+        fixtures.mkdirs()
+        preferences.mkdirs()
+        environment("TMPDIR", fixtures.absolutePath)
     }
 }

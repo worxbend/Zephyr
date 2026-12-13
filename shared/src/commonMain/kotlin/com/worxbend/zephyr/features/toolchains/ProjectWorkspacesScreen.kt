@@ -21,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.features.toolchains.ProjectWorkspacesPresenter
 import com.worxbend.zephyr.settings.AppSettings
@@ -45,7 +46,8 @@ internal fun ProjectWorkspacesScreen(
     val failedLaunchKeys = workflow.failedLaunchKeys
     val loading = workflow.loading
     val pinning = workflow.pinning
-    LaunchedEffect(settings.projectWorkspaces) { presenter.refresh(settings.projectWorkspaces) }
+    val candidatesByName = remember(state.candidates) { state.candidates.associateBy(Candidate::name) }
+    LaunchedEffect(presenter, settings.projectWorkspaces) { presenter.refresh(settings.projectWorkspaces) }
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
@@ -88,12 +90,21 @@ internal fun ProjectWorkspacesScreen(
             items(settings.projectWorkspaces, key = { it.sdkmanRcPath }) { reference ->
                 val document = documents[reference.sdkmanRcPath]
                 val error = errors[reference.sdkmanRcPath]
-                val diff = document?.let { compareProjectToolchain(it.targets, state.candidates) }.orEmpty()
-                val status = projectWorkspaceStatus(diff)
-                val missing =
-                    diff
-                        .filter { it.status == ProjectTargetStatus.Install }
-                        .map(ProjectTargetDiff::target)
+                val comparison =
+                    remember(document, candidatesByName) {
+                        val diff = document?.let { compareProjectToolchain(it.targets, candidatesByName) }.orEmpty()
+                        WorkspaceComparison(
+                            diff = diff,
+                            status = projectWorkspaceStatus(diff),
+                            missing =
+                                diff
+                                    .filter { it.status == ProjectTargetStatus.Install }
+                                    .map(ProjectTargetDiff::target),
+                        )
+                    }
+                val diff = comparison.diff
+                val status = comparison.status
+                val missing = comparison.missing
                 ZephyrPanel(Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
@@ -232,3 +243,9 @@ internal fun ProjectWorkspacesScreen(
 }
 
 private const val PIN_WORKSPACE_MESSAGE_KEY = ProjectWorkspacesPresenter.PIN_WORKSPACE_MESSAGE_KEY
+
+private data class WorkspaceComparison(
+    val diff: List<ProjectTargetDiff>,
+    val status: ProjectWorkspaceStatus,
+    val missing: List<InstallTarget>,
+)

@@ -2,7 +2,9 @@ package com.worxbend.zephyr.runtime
 
 import com.worxbend.zephyr.data.DesktopNotificationService
 import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.LocalOnlyCandidateScanProgress
 import com.worxbend.zephyr.domain.LocalOnlyCandidateScanStatus
 import com.worxbend.zephyr.domain.LocalOnlyScanProgress
@@ -17,6 +19,7 @@ import com.worxbend.zephyr.settings.AppSettingsStore
 import com.worxbend.zephyr.settings.CleanupGracePeriod
 import com.worxbend.zephyr.settings.LocalOnlyObservation
 import com.worxbend.zephyr.settings.OperationNotificationPolicy
+import com.worxbend.zephyr.settings.UpdateNotificationPolicy
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlinx.coroutines.CompletableDeferred
@@ -34,15 +37,18 @@ class AppPolicyCoordinatorTest {
     private fun ready(
         journal: List<OperationJournalEntry> = emptyList(),
         scan: LocalOnlyScanProgress? = null,
+        candidates: List<Candidate> = emptyList(),
+        catalog: List<CandidateCatalogItem> = emptyList(),
+        isCatalogLoading: Boolean = false,
     ) = ZephyrUiState.Ready(
         sdkmanStatus = SdkmanStatus(true, "fixture"),
         route = ZephyrRoute.Overview,
         previousRoute = null,
-        candidates = emptyList(),
-        catalog = emptyList(),
+        candidates = candidates,
+        catalog = catalog,
         selectedCandidate = null,
         isRefreshing = false,
-        isCatalogLoading = false,
+        isCatalogLoading = isCatalogLoading,
         localOnlyScanInProgress = false,
         errorMessage = null,
         lastOutcome = null,
@@ -237,6 +243,71 @@ class AppPolicyCoordinatorTest {
                     )
                 runCurrent()
                 assertEquals(listOf(LocalOnlyObservation("gradle", "7.6", 1L)), settings.state.value.localOnlyObservations)
+            } finally {
+                coordinator.close()
+                settings.close()
+            }
+        }
+
+    @Test
+    fun updateNotificationPolicyDeduplicatesAndRespectsLoadingResetForAllChecks() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    MemorySettings(AppSettings(updateNotificationPolicy = UpdateNotificationPolicy.AllChecks)),
+                    dispatcher,
+                )
+            val candidate =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("8.14", true, true, true)),
+                    defaultVersion = "8.14",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val catalog =
+                listOf(
+                    CandidateCatalogItem(
+                        name = "gradle",
+                        displayName = "Gradle",
+                        stableVersion = "8.14",
+                        description = null,
+                        websiteUrl = "https://gradle.org",
+                        kind = CandidateKind.Sdk,
+                        isInstalled = true,
+                    ),
+                )
+            val states = MutableStateFlow<ZephyrUiState>(ready(candidates = listOf(candidate), catalog = catalog))
+            val notifications = mutableListOf<String>()
+            val coordinator =
+                AppPolicyCoordinator(
+                    states,
+                    settings,
+                    object : DesktopNotificationService {
+                        override fun show(
+                            title: String,
+                            message: String,
+                        ): Boolean {
+                            notifications += title
+                            return true
+                        }
+                    },
+                    {},
+                    dispatcher,
+                )
+            try {
+                runCurrent()
+                assertEquals(listOf("Zephyr update check"), notifications)
+
+                states.value = ready(candidates = listOf(candidate), catalog = catalog, isCatalogLoading = true)
+                runCurrent()
+                states.value = ready(candidates = listOf(candidate), catalog = catalog, isCatalogLoading = false)
+                runCurrent()
+                assertEquals(listOf("Zephyr update check", "Zephyr update check"), notifications)
             } finally {
                 coordinator.close()
                 settings.close()

@@ -102,9 +102,6 @@ fun SdkmanTransaction.withCommands(commands: List<PlannedSdkmanCommand>): Sdkman
                     )
                 }
             }
-            if (defaultCommands.distinctBy(PlannedSdkmanCommand::candidate).size != defaultCommands.size) {
-                return null
-            }
             val defaultPairs =
                 defaultCommands
                     .map { requireNotNull(it.candidate) to requireNotNull(it.version) }

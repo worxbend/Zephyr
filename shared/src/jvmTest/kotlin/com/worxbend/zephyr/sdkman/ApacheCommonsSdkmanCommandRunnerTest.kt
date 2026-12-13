@@ -1,22 +1,21 @@
 package com.worxbend.zephyr.sdkman
 
+import com.worxbend.zephyr.awaitPidFile
+import com.worxbend.zephyr.awaitProcessStopped
 import com.worxbend.zephyr.domain.ConnectivityOutcome
 import com.worxbend.zephyr.domain.ConnectivityRouteKind
+import com.worxbend.zephyr.isProcessAlive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import okio.FileSystem
 import okio.Path
 import okio.Path.Companion.toPath
-import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -268,36 +267,82 @@ class ApacheCommonsSdkmanCommandRunnerTest {
         }
     }
 
-    private suspend fun awaitPidFile(
-        pidFile: NioPath,
-        timeout: Duration,
-    ): Long {
-        withTimeout(timeout) {
-            while (!Files.exists(pidFile)) {
-                delay(10)
+    @Test
+    fun rejectsSymlinkedBinInitAndSrcBeforeLaunchingBash() =
+        runBlocking {
+            val markerScript =
+                """
+                printf 'executed' > "${'$'}SDKMAN_DIR/executed.marker"
+                sdk() {
+                    printf 'SDKMAN! 5.18.2\n'
+                }
+                """.trimIndent()
+
+            // Symlinked bin directory must fail closed without launching Bash.
+            val symlinkedBinHome = sdkmanTestDirectory("zephyr-runner-symlink-bin-").toString().toPath()
+            val externalBin = sdkmanTestDirectory("zephyr-runner-ext-bin-").toString().toPath()
+            try {
+                FileSystem.SYSTEM.write(externalBin / "sdkman-init.sh") { writeUtf8(markerScript) }
+                FileSystem.SYSTEM.createSymlink(symlinkedBinHome / "bin", externalBin)
+
+                val result = ApacheCommonsSdkmanCommandRunner(symlinkedBinHome).run(SdkmanCommand.Version, 2.seconds)
+
+                assertFalse(result.success)
+                assertEquals(-1, result.exitCode)
+                assertFalse(FileSystem.SYSTEM.exists(symlinkedBinHome / "executed.marker"))
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(symlinkedBinHome, mustExist = false)
+                FileSystem.SYSTEM.deleteRecursively(externalBin, mustExist = false)
+            }
+
+            // Symlinked init script must fail closed without launching Bash.
+            val symlinkedInitHome = sdkmanTestDirectory("zephyr-runner-symlink-init-").toString().toPath()
+            try {
+                FileSystem.SYSTEM.createDirectories(symlinkedInitHome / "bin")
+                val externalInit = symlinkedInitHome / "outside-init.sh"
+                FileSystem.SYSTEM.write(externalInit) { writeUtf8(markerScript) }
+                FileSystem.SYSTEM.createSymlink(symlinkedInitHome / "bin" / "sdkman-init.sh", externalInit)
+
+                val result = ApacheCommonsSdkmanCommandRunner(symlinkedInitHome).run(SdkmanCommand.Version, 2.seconds)
+
+                assertFalse(result.success)
+                assertEquals(-1, result.exitCode)
+                assertFalse(FileSystem.SYSTEM.exists(symlinkedInitHome / "executed.marker"))
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(symlinkedInitHome, mustExist = false)
+            }
+
+            // Symlinked src directory (both live and dangling) must fail closed before Bash launches.
+            val symlinkedSrcHome = sdkmanTestDirectory("zephyr-runner-symlink-src-").toString().toPath()
+            val externalSrc = sdkmanTestDirectory("zephyr-runner-ext-src-").toString().toPath()
+            try {
+                FileSystem.SYSTEM.createDirectories(symlinkedSrcHome / "bin")
+                FileSystem.SYSTEM.write(symlinkedSrcHome / "bin" / "sdkman-init.sh") { writeUtf8(markerScript) }
+                FileSystem.SYSTEM.createSymlink(symlinkedSrcHome / "src", externalSrc)
+
+                val liveSymlinkResult =
+                    ApacheCommonsSdkmanCommandRunner(symlinkedSrcHome).run(SdkmanCommand.Version, 2.seconds)
+                assertFalse(liveSymlinkResult.success)
+                assertFalse(FileSystem.SYSTEM.exists(symlinkedSrcHome / "executed.marker"))
+
+                FileSystem.SYSTEM.delete(symlinkedSrcHome / "src")
+                FileSystem.SYSTEM.createSymlink(symlinkedSrcHome / "src", symlinkedSrcHome / "missing-src-target")
+                val danglingSymlinkResult =
+                    ApacheCommonsSdkmanCommandRunner(symlinkedSrcHome).run(SdkmanCommand.Version, 2.seconds)
+                assertFalse(danglingSymlinkResult.success)
+                assertFalse(FileSystem.SYSTEM.exists(symlinkedSrcHome / "executed.marker"))
+
+                // Ordinary src directory succeeds normally.
+                FileSystem.SYSTEM.delete(symlinkedSrcHome / "src")
+                FileSystem.SYSTEM.createDirectories(symlinkedSrcHome / "src")
+                val validResult = ApacheCommonsSdkmanCommandRunner(symlinkedSrcHome).run(SdkmanCommand.Version, 2.seconds)
+                assertTrue(validResult.success, validResult.stderr)
+                assertTrue(FileSystem.SYSTEM.exists(symlinkedSrcHome / "executed.marker"))
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(symlinkedSrcHome, mustExist = false)
+                FileSystem.SYSTEM.deleteRecursively(externalSrc, mustExist = false)
             }
         }
-        return Files.readString(pidFile).trim().toLong()
-    }
-
-    private suspend fun awaitProcessStopped(
-        pid: Long,
-        timeout: Duration,
-    ) {
-        withTimeout(timeout) {
-            while (isProcessAlive(pid)) {
-                delay(10)
-            }
-        }
-    }
-
-    private fun isProcessAlive(pid: Long): Boolean {
-        val stat = NioPath.of("/proc/$pid/stat")
-        if (Files.exists(stat) && runCatching { Files.readString(stat).substringAfterLast(") ").startsWith("Z ") }.getOrDefault(false)) {
-            return false
-        }
-        return ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
-    }
 
     private suspend fun withFakeSdkmanHome(
         script: String,

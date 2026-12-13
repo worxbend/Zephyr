@@ -3,14 +3,11 @@ package com.worxbend.zephyr.runtime
 import com.worxbend.zephyr.data.DesktopNotificationService
 import com.worxbend.zephyr.data.currentEpochMillis
 import com.worxbend.zephyr.domain.Candidate
-import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.operationNotification
 import com.worxbend.zephyr.settings.AppSettingsStore
-import com.worxbend.zephyr.settings.UpdateNotificationPolicy
 import com.worxbend.zephyr.settings.reconcileLocalOnlyObservations
-import com.worxbend.zephyr.updateNotification
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -98,7 +95,7 @@ class AppPolicyCoordinator(
 
     private fun launchUpdateNotificationPolicy(states: StateFlow<ZephyrUiState>) {
         scope.launch {
-            var lastKey: String? = null
+            val tracker = UpdateNotificationTracker()
             combine(
                 states
                     .map { state ->
@@ -106,31 +103,8 @@ class AppPolicyCoordinator(
                     }.distinctUntilChanged(),
                 settings.state.map { it.updateNotificationPolicy }.distinctUntilChanged(),
             ) { evidence, policy -> evidence to policy }.collect { (evidence, policy) ->
-                when {
-                    policy == UpdateNotificationPolicy.Off -> {
-                        lastKey = null
-                    }
-
-                    evidence == null -> {
-                        return@collect
-                    }
-
-                    evidence.loading -> {
-                        if (policy == UpdateNotificationPolicy.AllChecks) lastKey = null
-                    }
-
-                    evidence.catalog.isEmpty() -> {
-                        return@collect
-                    }
-
-                    else -> {
-                        val notification = updateNotification(policy, evidence.candidates, evidence.catalog)
-                        val key = "${policy.name}:${notification?.signature ?: "current"}"
-                        if (key != lastKey) {
-                            lastKey = key
-                            notification?.let { show(it.title, it.message) }
-                        }
-                    }
+                tracker.observe(evidence, policy)?.let { notification ->
+                    show(notification.title, notification.message)
                 }
             }
         }
@@ -161,9 +135,3 @@ class AppPolicyCoordinator(
         } ?: false
     }
 }
-
-private data class UpdateEvidence(
-    val candidates: List<Candidate>,
-    val catalog: List<CandidateCatalogItem>,
-    val loading: Boolean,
-)

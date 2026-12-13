@@ -23,6 +23,7 @@ import java.util.prefs.Preferences
 internal class JvmProxyConfigurationService(
     private val preferences: Preferences = Preferences.userNodeForPackage(JvmProxyConfigurationService::class.java),
     private val secrets: ProxySecretStore = SecretToolProxyStore(),
+    private val lock: Mutex = Mutex(),
 ) : ProxyConfigurationService {
     override suspend fun load(): ProxyConfiguration =
         withContext(Dispatchers.IO) {
@@ -47,6 +48,9 @@ internal class JvmProxyConfigurationService(
         newPassword: String?,
     ): ProxySaveResult {
         configuration.validationError()?.let { return ProxySaveResult(false, it) }
+        if (newPassword != null && newPassword.any(Char::isProxyControlCharacter)) {
+            return ProxySaveResult(false, "Proxy password cannot contain control characters or line breaks.")
+        }
         if (!newPassword.isNullOrEmpty() && configuration.host.isBlank()) {
             return ProxySaveResult(false, "Proxy host is required to bind a password to its destination.")
         }
@@ -346,9 +350,6 @@ internal class JvmProxyConfigurationService(
     private companion object {
         const val SNAPSHOT = "proxy-snapshot-v1"
         const val MAX_PENDING_CLEANUP = 64
-
-        // Serializes app-local instances (settings presenter and repository factory). Multi-process writers unsupported.
-        val lock = Mutex()
     }
 }
 

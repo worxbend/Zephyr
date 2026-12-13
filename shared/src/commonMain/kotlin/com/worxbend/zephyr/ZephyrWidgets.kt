@@ -175,7 +175,7 @@ internal fun ZephyrNavigationItem(
         modifier =
             modifier
                 .fillMaxWidth()
-                .height(metrics.controlHeight)
+                .heightIn(min = metrics.controlHeight)
                 .background(background, RoundedCornerShape(metrics.cornerRadius))
                 .border(
                     1.dp,
@@ -186,7 +186,7 @@ internal fun ZephyrNavigationItem(
                 .clip(RoundedCornerShape(metrics.cornerRadius))
                 .hoverable(interactions)
                 .clickable(role = Role.Button, onClick = onClick)
-                .padding(horizontal = 9.dp),
+                .padding(horizontal = 9.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
@@ -241,10 +241,16 @@ internal fun ZephyrToolbarButton(
                 else -> MaterialTheme.colorScheme.surfaceContainerHigh
             },
         )
+    val foregroundColor =
+        when {
+            suggested && enabled && pressed -> MaterialTheme.colorScheme.onPrimaryContainer
+            suggested -> MaterialTheme.colorScheme.onPrimary
+            else -> MaterialTheme.colorScheme.onSurface
+        }
     Surface(
         modifier =
             modifier
-                .height(metrics.controlHeight)
+                .heightIn(min = metrics.controlHeight)
                 .alpha(if (enabled) 1f else 0.5f)
                 .clip(MaterialTheme.shapes.small)
                 .hoverable(interactionSource, enabled)
@@ -265,7 +271,7 @@ internal fun ZephyrToolbarButton(
             ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 11.dp),
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
@@ -273,16 +279,15 @@ internal fun ZephyrToolbarButton(
                 label,
                 style = MaterialTheme.typography.labelMedium,
                 maxLines = 1,
-                color =
-                    when {
-                        suggested && enabled && pressed -> MaterialTheme.colorScheme.onPrimaryContainer
-                        suggested -> MaterialTheme.colorScheme.onPrimary
-                        else -> MaterialTheme.colorScheme.onSurface
-                    },
+                color = foregroundColor,
             )
             detail?.let {
                 StatusDot(tone = if (it == "failed" || it == "offline") StatusTone.Error else StatusTone.Accent)
-                Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    it,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (suggested) foregroundColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

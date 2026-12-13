@@ -1,5 +1,8 @@
 package com.worxbend.zephyr.sdkman
 
+import com.worxbend.zephyr.InMemoryPreferences
+import com.worxbend.zephyr.data.CandidateMetadataCache
+import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CommandOutcomeStatus
 import com.worxbend.zephyr.domain.ConnectivityDiagnostic
 import com.worxbend.zephyr.domain.ConnectivityOutcome
@@ -11,12 +14,16 @@ import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.IntegrityCheckId
 import com.worxbend.zephyr.domain.IntegrityStatus
 import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.RemoteEvidenceState
 import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageCleanupDisposition
 import com.worxbend.zephyr.domain.StorageMeasurement
 import com.worxbend.zephyr.domain.StorageUnknownReason
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import okio.FileMetadata
 import okio.FileSystem
@@ -25,6 +32,7 @@ import okio.Path
 import okio.Path.Companion.toPath
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -324,7 +332,7 @@ class JvmSdkmanRepositoryTest {
 
     @Test
     fun protectedVersionsPersistAcrossStoreInstances() {
-        val preferences = SdkmanMemoryPreferences()
+        val preferences = InMemoryPreferences()
         val protected =
             setOf(
                 ProtectedVersion("java", "21.0.5-tem"),
@@ -694,7 +702,7 @@ class JvmSdkmanRepositoryTest {
 
     @Test
     fun preferencesProtectedVersionStoreSkipsBlankLinesAndRejectsCorruptEntries() {
-        val preferences = SdkmanMemoryPreferences()
+        val preferences = InMemoryPreferences()
         preferences.put(
             "protected-versions",
             "\n  \njava\t21.0.5-tem\ncorrupt-without-tab\ngradle\t8.14\textra\n../bad\t1.0\ngradle\t9.0.0\n",
@@ -774,6 +782,347 @@ class JvmSdkmanRepositoryTest {
                 FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
             }
         }
+
+    @Test
+    fun incompleteOutputBlocksTrustedVersionReportAndCatalogCaching() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-incomplete-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val savedCatalogs = mutableListOf<List<CandidateCatalogItem>>()
+                val cacheStore =
+                    object : CandidateMetadataCacheStore {
+                        override fun load(): CandidateMetadataCache? = null
+
+                        override fun save(items: List<CandidateCatalogItem>) {
+                            savedCatalogs += items
+                        }
+                    }
+                val listCandidatesCalls = AtomicInteger(0)
+                val runner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            when (command) {
+                                SdkmanCommand.ListCandidates -> {
+                                    listCandidatesCalls.incrementAndGet()
+                                    SdkmanCommandResult(
+                                        exitCode = 0,
+                                        stdout = CATALOG_OUTPUT,
+                                        stderr = "",
+                                        outputIncomplete = true,
+                                    )
+                                }
+
+                                is SdkmanCommand.ListVersions -> {
+                                    SdkmanCommandResult(
+                                        exitCode = 0,
+                                        stdout = JAVA_VERSIONS_OUTPUT,
+                                        stderr = "",
+                                        outputIncomplete = true,
+                                    )
+                                }
+
+                                else -> {
+                                    SdkmanCommandResult(exitCode = 0, stdout = "", stderr = "")
+                                }
+                            }
+                    }
+                val repository =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home },
+                        candidateCacheStore = cacheStore,
+                    ) { runner }
+
+                val merged = repository.mergedCandidate("java")
+                val cleanup = repository.cleanLocalOnly("java", listOf("17.0.1-tem"))
+                assertEquals(RemoteEvidenceState.LivePartial, merged?.remoteEvidence)
+                assertTrue(merged?.localOnlyVersions.isNullOrEmpty())
+                assertFalse(cleanup.success)
+                assertEquals("Cleanup is blocked because live SDKMAN version evidence is incomplete.", cleanup.message)
+
+                assertFailsWith<IllegalStateException> { repository.catalog(refreshMetadata = false) }
+                assertFailsWith<IllegalStateException> { repository.catalog(refreshMetadata = false) }
+                assertEquals(2, listCandidatesCalls.get(), "Incomplete catalog output must not populate in-memory cache")
+                assertTrue(savedCatalogs.isEmpty(), "Incomplete catalog output must not persist to cache store")
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun catalogRedactsCredentialUrlStraddlingPreviewBoundary() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-straddle-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val prefix = "x".repeat(285)
+                val straddlingUrl = "https://proxy-user:straddling-secret-password@proxy.internal:8080/catalog"
+                val runner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            SdkmanCommandResult(
+                                exitCode = 0,
+                                stdout = "$prefix $straddlingUrl",
+                                stderr = "",
+                            )
+                    }
+                val repository = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { runner }
+
+                val failure = assertFailsWith<IllegalStateException> { repository.catalog(refreshMetadata = false) }
+                val message = failure.message.orEmpty()
+
+                assertFalse("proxy-user" in message, message)
+                assertFalse("straddling-secret-password" in message, message)
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun cliVersionReturnsNullOnNonZeroExitAndRedactsReturnedLine() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-cliversion-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val failingRunner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            SdkmanCommandResult(
+                                exitCode = 1,
+                                stdout = "SDKMAN! 5.18.2",
+                                stderr = "command failed",
+                            )
+                    }
+                val failingRepo = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { failingRunner }
+                assertNull(failingRepo.cliVersion())
+
+                val leakingRunner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            SdkmanCommandResult(
+                                exitCode = 0,
+                                stdout = "SDKMAN! 5.18.2 https://alice:topsecret@proxy.internal:8080 $home/bin",
+                                stderr = "",
+                            )
+                    }
+                val leakingRepo = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { leakingRunner }
+                val version = requireNotNull(leakingRepo.cliVersion())
+                assertFalse("topsecret" in version, version)
+                assertFalse(home.toString() in version, version)
+                assertTrue("<redacted-credentials>" in version, version)
+                assertTrue("<redacted-path>" in version, version)
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun catalogCacheHandlesMutationRacesHomeChangesAndFinallyInvalidation() =
+        runBlocking {
+            val home1 = sdkmanTestDirectory("zephyr-sdkman-cache-race-1-").toString().toPath()
+            val home2 = sdkmanTestDirectory("zephyr-sdkman-cache-race-2-").toString().toPath()
+            try {
+                createSdkmanHome(home1)
+                createSdkmanHome(home2)
+
+                // 1. In-flight catalog() cannot publish pre-mutation results after install() completes.
+                val firstCatalogStarted = CompletableDeferred<Unit>()
+                val releaseFirstCatalog = CompletableDeferred<Unit>()
+                val catalogCalls = AtomicInteger(0)
+                val savedCatalogs = mutableListOf<List<CandidateCatalogItem>>()
+                val cacheStore =
+                    object : CandidateMetadataCacheStore {
+                        override fun load(): CandidateMetadataCache? = null
+
+                        override fun save(items: List<CandidateCatalogItem>) {
+                            savedCatalogs += items
+                        }
+                    }
+                val racingRunner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            when (command) {
+                                SdkmanCommand.ListCandidates -> {
+                                    val callNumber = catalogCalls.incrementAndGet()
+                                    if (callNumber == 1) {
+                                        firstCatalogStarted.complete(Unit)
+                                        releaseFirstCatalog.await()
+                                    }
+                                    SdkmanCommandResult(exitCode = 0, stdout = CATALOG_OUTPUT, stderr = "")
+                                }
+
+                                is SdkmanCommand.Install -> {
+                                    FileSystem.SYSTEM.createDirectories(home1 / "candidates" / command.candidate / command.version)
+                                    SdkmanCommandResult(exitCode = 0, stdout = "Installed", stderr = "")
+                                }
+
+                                is SdkmanCommand.Uninstall -> {
+                                    throw IllegalStateException("simulated uninstall crash")
+                                }
+
+                                else -> {
+                                    SdkmanCommandResult(exitCode = 0, stdout = "", stderr = "")
+                                }
+                            }
+                    }
+                val activeHome = AtomicReference(home1)
+                val home2CatalogCalls = AtomicInteger(0)
+                val home2Runner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult {
+                            if (command == SdkmanCommand.ListCandidates) home2CatalogCalls.incrementAndGet()
+                            return SdkmanCommandResult(exitCode = 0, stdout = CATALOG_OUTPUT, stderr = "")
+                        }
+                    }
+                val repository =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = activeHome::get,
+                        candidateCacheStore = cacheStore,
+                    ) { home ->
+                        if (home == FileSystem.SYSTEM.canonicalize(home1)) racingRunner else home2Runner
+                    }
+
+                val inFlightCatalog = async(Dispatchers.Default) { repository.catalog(refreshMetadata = false) }
+                firstCatalogStarted.await()
+                val installOutcome = repository.install("java", "25.0.1-tem")
+                assertTrue(installOutcome.success)
+                releaseFirstCatalog.complete(Unit)
+                inFlightCatalog.await()
+
+                assertTrue(savedCatalogs.isEmpty(), "Stale pre-mutation catalog must not be persisted")
+                repository.catalog(refreshMetadata = false)
+                assertEquals(2, catalogCalls.get(), "Next catalog() must miss cache after in-flight mutation race")
+                assertEquals(1, savedCatalogs.size)
+
+                // 2. Mutation exception still clears catalogCache in finally.
+                assertFailsWith<IllegalStateException> { repository.uninstall("java", "17.0.1-tem") }
+                repository.catalog(refreshMetadata = false)
+                assertEquals(3, catalogCalls.get(), "Failed uninstall must invalidate catalogCache in finally")
+
+                // 3. Home change in detect()/refreshEnvironment() invalidates catalogCache.
+                activeHome.set(home2)
+                assertTrue(repository.detect().isInstalled)
+                repository.catalog(refreshMetadata = false)
+                assertEquals(1, home2CatalogCalls.get(), "Home change must invalidate prior home's catalogCache")
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home1, mustExist = false)
+                FileSystem.SYSTEM.deleteRecursively(home2, mustExist = false)
+            }
+        }
+
+    @Test
+    fun unreadableCandidatesDirectorySurfacesFailureInsteadOfEmptyOrPassing() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-unreadable-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val canonicalHome = FileSystem.SYSTEM.canonicalize(home)
+                val unreadableRootFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun list(dir: Path): List<Path> {
+                            if (dir == canonicalHome / "candidates") throw IOException("permission denied")
+                            return super.list(dir)
+                        }
+                    }
+                val rootRepo = JvmSdkmanRepository(unreadableRootFs, { home }) { RecordingRunner() }
+
+                assertFailsWith<IllegalStateException> { rootRepo.installedCandidates() }
+                val rootChecks = rootRepo.integrityChecks().associateBy { it.id }
+                assertEquals(IntegrityStatus.Failed, rootChecks[IntegrityCheckId.CandidatesDirectory]?.status)
+
+                val unreadableCandidateFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun list(dir: Path): List<Path> {
+                            if (dir == canonicalHome / "candidates" / "java") throw IOException("permission denied")
+                            return super.list(dir)
+                        }
+                    }
+                val candidateRepo = JvmSdkmanRepository(unreadableCandidateFs, { home }) { RecordingRunner() }
+
+                assertFailsWith<IllegalStateException> { candidateRepo.installedCandidates() }
+                val candidateChecks = candidateRepo.integrityChecks().associateBy { it.id }
+                assertEquals(IntegrityStatus.Passed, candidateChecks[IntegrityCheckId.CandidatesDirectory]?.status)
+                assertEquals(IntegrityStatus.Failed, candidateChecks[IntegrityCheckId.VersionEntries]?.status)
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun integrityChecksRejectSymlinkedScriptParentsAndNonRegularScripts() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-script-integrity-").toString().toPath()
+            val externalSrc = sdkmanTestDirectory("zephyr-sdkman-ext-src-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                REQUIRED_TEST_SCRIPTS.forEach { relative ->
+                    val name = relative.substringAfter('/')
+                    FileSystem.SYSTEM.write(externalSrc / name) { writeUtf8("# test") }
+                }
+                FileSystem.SYSTEM.createSymlink(home / "src", externalSrc)
+
+                val symlinkedSrcRepo = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { RecordingRunner() }
+                val symlinkedChecks = symlinkedSrcRepo.integrityChecks().associateBy { it.id }
+                assertEquals(IntegrityStatus.Failed, symlinkedChecks[IntegrityCheckId.RequiredScripts]?.status)
+
+                // Replace symlinked src with a real directory and simulate a non-regular special file for one script.
+                FileSystem.SYSTEM.delete(home / "src")
+                FileSystem.SYSTEM.createDirectories(home / "src")
+                REQUIRED_TEST_SCRIPTS.forEach { relative ->
+                    FileSystem.SYSTEM.write(home / relative) { writeUtf8("# test") }
+                }
+                val canonicalHome = FileSystem.SYSTEM.canonicalize(home)
+                val specialFileFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (path == canonicalHome / "src" / "sdkman-main.sh") {
+                                return FileMetadata(isRegularFile = false, isDirectory = false)
+                            }
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val specialFileRepo = JvmSdkmanRepository(specialFileFs, { home }) { RecordingRunner() }
+                val specialChecks = specialFileRepo.integrityChecks().associateBy { it.id }
+                assertEquals(IntegrityStatus.Failed, specialChecks[IntegrityCheckId.RequiredScripts]?.status)
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+                FileSystem.SYSTEM.deleteRecursively(externalSrc, mustExist = false)
+            }
+        }
+
+    @Test
+    fun resolveDefaultSdkmanHomeRejectsBlankOrNullUserHome() {
+        assertFailsWith<IllegalArgumentException> { resolveDefaultSdkmanHome(sdkmanDir = null, userHome = null) }
+        assertFailsWith<IllegalArgumentException> { resolveDefaultSdkmanHome(sdkmanDir = "  ", userHome = "   ") }
+        assertEquals(
+            "/home/tester/.sdkman".toPath(),
+            resolveDefaultSdkmanHome(sdkmanDir = null, userHome = "/home/tester"),
+        )
+        assertEquals(
+            "/custom/sdkman".toPath(),
+            resolveDefaultSdkmanHome(sdkmanDir = "/custom/sdkman", userHome = null),
+        )
+    }
 
     private fun createSdkmanHome(home: Path) {
         val fileSystem = FileSystem.SYSTEM

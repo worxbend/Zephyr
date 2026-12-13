@@ -38,19 +38,29 @@ import com.worxbend.zephyr.viewmodel.ZephyrViewModel
 fun App(
     viewModel: ZephyrViewModel,
     settingsStore: AppSettingsStore,
+    systemDarkMode: Boolean? = null,
+    systemReducedMotion: Boolean? = null,
 ) {
     val state by viewModel.state.collectAsState()
     val settings by settingsStore.state.collectAsState()
     val settingsSaveStatus by settingsStore.saveStatus.collectAsState()
-    var systemDarkTheme by remember { mutableStateOf(false) }
-    var systemReducedMotion by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        systemDarkTheme = isSystemDarkMode()
-        systemReducedMotion = isSystemReducedMotion()
+    var probedDarkTheme by remember { mutableStateOf(false) }
+    var probedReducedMotion by remember { mutableStateOf(false) }
+    if (systemDarkMode == null || systemReducedMotion == null) {
+        LaunchedEffect(systemDarkMode == null, systemReducedMotion == null) {
+            if (systemDarkMode == null) {
+                probedDarkTheme = isSystemDarkMode()
+            }
+            if (systemReducedMotion == null) {
+                probedReducedMotion = isSystemReducedMotion()
+            }
+        }
     }
+    val effectiveSystemDarkTheme = systemDarkMode ?: probedDarkTheme
+    val effectiveSystemReducedMotion = systemReducedMotion ?: probedReducedMotion
     val darkTheme =
         when (settings.themePreference) {
-            ThemePreference.System -> systemDarkTheme
+            ThemePreference.System -> effectiveSystemDarkTheme
             ThemePreference.Light -> false
             ThemePreference.Dark -> true
         }
@@ -59,7 +69,7 @@ fun App(
         darkTheme = darkTheme,
         density = settings.uiDensity,
         textScale = settings.textScale,
-        reducedMotion = settings.motionPreference.reducesMotion(systemReducedMotion),
+        reducedMotion = settings.motionPreference.reducesMotion(effectiveSystemReducedMotion),
     ) {
         Surface(Modifier.fillMaxSize()) {
             when (val current = state) {

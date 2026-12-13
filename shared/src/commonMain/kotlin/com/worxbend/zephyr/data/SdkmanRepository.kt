@@ -20,7 +20,39 @@ enum class CommandSatisfaction {
     Indeterminate,
 }
 
-interface SdkmanRepository {
+interface SdkmanCommandExecutor {
+    suspend fun refreshCandidateMetadata(): CommandOutcome
+
+    suspend fun selfUpdate(): SdkmanSelfUpdateStatus
+
+    suspend fun install(
+        candidate: String,
+        version: String,
+    ): CommandOutcome
+
+    suspend fun uninstall(
+        candidate: String,
+        version: String,
+    ): CommandOutcome
+
+    suspend fun setDefault(
+        candidate: String,
+        version: String,
+    ): CommandOutcome
+
+    suspend fun cleanLocalOnly(
+        candidate: String,
+        versions: List<String>,
+    ): CommandOutcome
+}
+
+interface SdkmanPostconditionVerifier {
+    suspend fun commandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction = CommandSatisfaction.Indeterminate
+}
+
+interface SdkmanRepository :
+    SdkmanCommandExecutor,
+    SdkmanPostconditionVerifier {
     suspend fun detect(): SdkmanStatus
 
     suspend fun cliVersion(): String?
@@ -50,32 +82,6 @@ interface SdkmanRepository {
         version: String,
         protected: Boolean,
     ): CommandOutcome
-
-    suspend fun refreshCandidateMetadata(): CommandOutcome
-
-    suspend fun selfUpdate(): SdkmanSelfUpdateStatus
-
-    suspend fun install(
-        candidate: String,
-        version: String,
-    ): CommandOutcome
-
-    suspend fun uninstall(
-        candidate: String,
-        version: String,
-    ): CommandOutcome
-
-    suspend fun setDefault(
-        candidate: String,
-        version: String,
-    ): CommandOutcome
-
-    suspend fun cleanLocalOnly(
-        candidate: String,
-        versions: List<String>,
-    ): CommandOutcome
-
-    suspend fun commandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction = CommandSatisfaction.Indeterminate
 }
 
 data class CandidateMetadataCache(

@@ -3,6 +3,7 @@ package com.worxbend.zephyr
 import com.worxbend.zephyr.data.isValidHttpsUrl
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.domain.javaProviderCode
+import com.worxbend.zephyr.domain.jdkVendorKnowledge
 
 internal fun releaseNotesUrl(
     candidate: String,
@@ -12,16 +13,7 @@ internal fun releaseNotesUrl(
     val url =
         when (candidate) {
             "java" -> {
-                when (javaProviderCode(targetVersion)) {
-                    "tem" -> "https://adoptium.net/temurin/release-notes/"
-                    "zulu" -> "https://docs.azul.com/core/release-notes"
-                    "amzn" -> "https://docs.aws.amazon.com/corretto/latest/corretto-8-ug/change-log.html"
-                    "graal" -> "https://www.graalvm.org/release-notes/"
-                    "librca" -> "https://bell-sw.com/pages/liberica-release-notes/"
-                    "ms" -> "https://github.com/microsoft/openjdk/releases"
-                    "oracle" -> "https://www.oracle.com/java/technologies/javase/jdk-relnotes-index.html"
-                    else -> null
-                }
+                jdkVendorKnowledge(javaProviderCode(targetVersion))?.releaseNotesUrl
             }
 
             "gradle" -> {

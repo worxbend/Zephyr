@@ -162,4 +162,24 @@ class PortablePreferencesTest {
             }
         }
     }
+
+    @Test
+    fun malformedUnknownAndDuplicateScalarLinesFailWithIllegalArgumentException() {
+        val base = renderPortablePreferences(AppSettings().portablePreferences())
+        val invalidScalarLines =
+            listOf(
+                "not-a-key-value-pair",
+                "=missing-key",
+                "unknown-key=value",
+                "zephyr-portable-preferences=1",
+                "theme=Dark",
+                "navigation-width=240",
+            )
+
+        invalidScalarLines.forEach { line ->
+            assertFailsWith<IllegalArgumentException>("Expected rejection for scalar line: $line") {
+                parsePortablePreferences("$base$line\n")
+            }
+        }
+    }
 }

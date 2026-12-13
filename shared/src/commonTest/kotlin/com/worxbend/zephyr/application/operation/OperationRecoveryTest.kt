@@ -1,10 +1,12 @@
 package com.worxbend.zephyr.application.operation
 
 import com.worxbend.zephyr.data.CommandSatisfaction
+import com.worxbend.zephyr.data.SdkmanPostconditionVerifier
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus
 import com.worxbend.zephyr.domain.OperationStep
 import com.worxbend.zephyr.domain.OperationStepStatus
+import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.UpdateActivationTarget
 import com.worxbend.zephyr.domain.resumeTransaction
@@ -41,7 +43,7 @@ class OperationRecoveryTest {
             listOf(CommandSatisfaction.Unsatisfied, CommandSatisfaction.Indeterminate).forEach { satisfaction ->
                 val recovery =
                     OperationRecovery(
-                        repository = StubOperationRepository(satisfaction = mapOf(transaction.commands.single() to satisfaction)),
+                        verifier = StubOperationRepository(satisfaction = mapOf(transaction.commands.single() to satisfaction)),
                         clock = { 500L },
                     )
                 val reviewed = recovery.reconcileForReview(failedEntry)
@@ -74,7 +76,7 @@ class OperationRecoveryTest {
                             ),
                     )
                 val repository = StubOperationRepository(satisfactionReader = { CommandSatisfaction.Satisfied })
-                val recovery = OperationRecovery(repository = repository, clock = { 900L })
+                val recovery = OperationRecovery(verifier = repository, clock = { 900L })
 
                 val reviewed = recovery.reconcileForReview(failedEntry)
                 assertEquals(failedEntry, reviewed)
@@ -115,7 +117,7 @@ class OperationRecoveryTest {
 
             val allSatisfied =
                 OperationRecovery(
-                    repository =
+                    verifier =
                         StubOperationRepository(
                             satisfaction =
                                 mapOf(
@@ -132,7 +134,7 @@ class OperationRecoveryTest {
 
             val onlyInstallSatisfied =
                 OperationRecovery(
-                    repository =
+                    verifier =
                         StubOperationRepository(
                             satisfaction =
                                 mapOf(
@@ -176,7 +178,7 @@ class OperationRecoveryTest {
                 )
             val recovery =
                 OperationRecovery(
-                    repository = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Indeterminate)),
+                    verifier = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Indeterminate)),
                     clock = { 400L },
                 )
 
@@ -232,7 +234,7 @@ class OperationRecoveryTest {
                 StubOperationRepository(
                     satisfaction = mapOf(defaultGradle to CommandSatisfaction.Unsatisfied),
                 )
-            val recovery = OperationRecovery(repository = repository, clock = { 250L })
+            val recovery = OperationRecovery(verifier = repository, clock = { 250L })
 
             val reconciled = recovery.reconcileAfterRestart(crashed)
             assertEquals(1, repository.commandSatisfactionCalls)
@@ -255,7 +257,7 @@ class OperationRecoveryTest {
                 StubOperationRepository(
                     satisfactionReader = { error("filesystem unavailable") },
                 )
-            val recovery = OperationRecovery(repository = repository, clock = { 320L })
+            val recovery = OperationRecovery(verifier = repository, clock = { 320L })
 
             val running =
                 OperationJournalEntry(
@@ -285,5 +287,155 @@ class OperationRecoveryTest {
                 )
             val reconciledFailed = recovery.reconcileForReview(failed)
             assertEquals(failed, reconciledFailed)
+        }
+
+    @Test
+    fun reconciliationPreservesPendingAndInterruptedNonVerifiableStepsAsResumable() =
+        runTest {
+            listOf(SdkmanTransaction.RefreshMetadata, SdkmanTransaction.SelfUpdate).forEachIndexed { idx, transaction ->
+                listOf(OperationStepStatus.Pending, OperationStepStatus.Interrupted).forEach { stepStatus ->
+                    var verifierCalls = 0
+                    val verifier =
+                        object : SdkmanPostconditionVerifier {
+                            override suspend fun commandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction {
+                                verifierCalls += 1
+                                return CommandSatisfaction.Satisfied
+                            }
+                        }
+                    val entry =
+                        OperationJournalEntry(
+                            id = idx * 10L + stepStatus.ordinal + 1L,
+                            transaction = transaction,
+                            startedAtEpochMillis = 200L,
+                            completedAtEpochMillis = 210L,
+                            status = OperationStatus.Interrupted,
+                            outcome = "Interrupted before dispatch.",
+                            steps =
+                                listOf(
+                                    OperationStep(
+                                        index = 0,
+                                        command = transaction.commands.single(),
+                                        status = stepStatus,
+                                        outcome = if (stepStatus == OperationStepStatus.Interrupted) "Interrupted" else null,
+                                    ),
+                                ),
+                        )
+                    val recovery = OperationRecovery(verifier = verifier, clock = { 500L })
+
+                    val reviewed = recovery.reconcileForReview(entry)
+                    assertEquals(0, verifierCalls)
+                    assertEquals(OperationStatus.Interrupted, reviewed.status)
+                    assertEquals(stepStatus, reviewed.steps.single().status)
+                    assertEquals(transaction, reviewed.resumeTransaction())
+
+                    val restarted = recovery.reconcileAfterRestart(entry)
+                    assertEquals(0, verifierCalls)
+                    assertEquals(OperationStatus.Interrupted, restarted.status)
+                    assertEquals(stepStatus, restarted.steps.single().status)
+                    assertEquals(transaction, restarted.resumeTransaction())
+                }
+            }
+        }
+
+    @Test
+    fun reconciliationPreservesPendingAndInterruptedVerifiableStepsOnIndeterminateWhileAllowingSatisfied() =
+        runTest {
+            val transaction =
+                SdkmanTransaction.UpdateActivation(
+                    listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = true)),
+                )
+            val installCommand = transaction.commands[0]
+            val defaultCommand = transaction.commands[1]
+            val entry =
+                OperationJournalEntry(
+                    id = 20L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 200L,
+                    completedAtEpochMillis = 210L,
+                    status = OperationStatus.Interrupted,
+                    steps =
+                        listOf(
+                            OperationStep(0, installCommand, OperationStepStatus.Interrupted, "Stopped before install."),
+                            OperationStep(1, defaultCommand, OperationStepStatus.Pending),
+                        ),
+                )
+
+            val indeterminateRecovery =
+                OperationRecovery(
+                    verifier =
+                        object : SdkmanPostconditionVerifier {
+                            override suspend fun commandSatisfaction(command: PlannedSdkmanCommand) = CommandSatisfaction.Indeterminate
+                        },
+                    clock = { 400L },
+                )
+            val reviewedIndeterminate = indeterminateRecovery.reconcileForReview(entry)
+            assertEquals(OperationStatus.Interrupted, reviewedIndeterminate.status)
+            assertEquals(
+                listOf(OperationStepStatus.Interrupted, OperationStepStatus.Pending),
+                reviewedIndeterminate.steps.map { it.status },
+            )
+            assertEquals("Stopped before install.", reviewedIndeterminate.steps[0].outcome)
+            assertEquals(transaction, reviewedIndeterminate.resumeTransaction())
+
+            val satisfiedRecovery =
+                OperationRecovery(
+                    verifier =
+                        object : SdkmanPostconditionVerifier {
+                            override suspend fun commandSatisfaction(command: PlannedSdkmanCommand) =
+                                if (command == installCommand) CommandSatisfaction.Satisfied else CommandSatisfaction.Indeterminate
+                        },
+                    clock = { 400L },
+                )
+            val reviewedPartial = satisfiedRecovery.reconcileForReview(entry)
+            assertEquals(OperationStatus.Interrupted, reviewedPartial.status)
+            assertEquals(
+                listOf(OperationStepStatus.Succeeded, OperationStepStatus.Pending),
+                reviewedPartial.steps.map { it.status },
+            )
+            assertEquals(400L, reviewedPartial.steps[0].completedAtEpochMillis)
+            assertEquals(
+                SdkmanTransaction.UpdateActivation(listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = false))),
+                reviewedPartial.resumeTransaction(),
+            )
+        }
+
+    @Test
+    fun reconciliationClampsCompletedAtWhenWallClockStepsBackward() =
+        runTest {
+            val transaction = SdkmanTransaction.Install("java", "21.0.5-tem")
+            val command = transaction.commands.single()
+            val runningEntry =
+                OperationJournalEntry(
+                    id = 30L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 1_000L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Running,
+                    steps = listOf(OperationStep(0, command, OperationStepStatus.Running)),
+                )
+            val satisfiedRecovery =
+                OperationRecovery(
+                    verifier =
+                        object : SdkmanPostconditionVerifier {
+                            override suspend fun commandSatisfaction(command: PlannedSdkmanCommand) = CommandSatisfaction.Satisfied
+                        },
+                    clock = { 500L },
+                )
+            val reconciledSatisfied = satisfiedRecovery.reconcileAfterRestart(runningEntry)
+            assertEquals(OperationStatus.Succeeded, reconciledSatisfied.status)
+            assertEquals(1_000L, reconciledSatisfied.completedAtEpochMillis)
+            assertEquals(1_000L, reconciledSatisfied.steps.single().completedAtEpochMillis)
+
+            val unsatisfiedRecovery =
+                OperationRecovery(
+                    verifier =
+                        object : SdkmanPostconditionVerifier {
+                            override suspend fun commandSatisfaction(command: PlannedSdkmanCommand) = CommandSatisfaction.Unsatisfied
+                        },
+                    clock = { 500L },
+                )
+            val reconciledInterrupted = unsatisfiedRecovery.reconcileAfterRestart(runningEntry)
+            assertEquals(OperationStatus.Interrupted, reconciledInterrupted.status)
+            assertEquals(1_000L, reconciledInterrupted.completedAtEpochMillis)
         }
 }

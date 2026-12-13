@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -166,14 +166,18 @@ internal fun SearchField(
         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
         modifier =
             modifier
-                .height(metrics.controlHeight)
+                .heightIn(min = metrics.controlHeight)
                 .clip(RoundedCornerShape(metrics.cornerRadius))
                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
                 .border(if (focused) 2.dp else 1.dp, borderColor, RoundedCornerShape(metrics.cornerRadius))
                 .onFocusChanged { focused = it.isFocused },
         decorationBox = { innerTextField ->
             Row(
-                modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = metrics.controlHeight)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -189,16 +193,22 @@ internal fun SearchField(
                     innerTextField()
                 }
                 if (value.isNotEmpty()) {
-                    Text(
-                        text = "×",
+                    Box(
                         modifier =
                             Modifier
+                                .clip(MaterialTheme.shapes.extraSmall)
                                 .semantics { contentDescription = "Clear search" }
                                 .clickable(role = Role.Button) { onValueChange("") }
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.titleMedium,
-                    )
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "×",
+                            modifier = Modifier.clearAndSetSemantics {},
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
                 }
             }
         },
@@ -339,7 +349,12 @@ internal fun AccordionHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(if (collapsed) "›" else "⌄", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+        Text(
+            if (collapsed) "›" else "⌄",
+            modifier = Modifier.clearAndSetSemantics {},
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
         Text(title, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
         Badge("$count")
         if (actionLabel != null && onAction != null) {
@@ -371,7 +386,12 @@ internal fun EmptyState(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("○", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.primary)
+            Text(
+                "○",
+                modifier = Modifier.clearAndSetSemantics {},
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
             Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             Text(
                 text,
@@ -385,7 +405,7 @@ internal fun EmptyState(
 
 @Composable
 internal fun CandidateIcon(kind: CandidateKind) {
-    val size = if (LocalZephyrMetrics.current.controlHeight <= 32.dp) 42.dp else 48.dp
+    val size = LocalZephyrMetrics.current.candidateIconSize
     Box(
         Modifier.size(size).clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.primaryContainer),
         contentAlignment = Alignment.Center,

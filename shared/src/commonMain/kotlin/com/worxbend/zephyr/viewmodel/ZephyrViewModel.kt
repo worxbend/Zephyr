@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.viewmodel
 
+import com.worxbend.zephyr.application.GenerationJobSlot
 import com.worxbend.zephyr.application.operation.OperationAdmission
 import com.worxbend.zephyr.application.operation.OperationCoordinator
 import com.worxbend.zephyr.application.operation.OperationReview
@@ -53,6 +54,7 @@ import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -63,11 +65,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.TimeSource
 
 sealed interface ZephyrRoute {
     data object Overview : ZephyrRoute
@@ -162,6 +164,8 @@ sealed interface ZephyrUiState {
         val operationLedgerError: String? = null,
         // Kept in the same CAS state as findings so invalidation fences every publication.
         val localOnlyAuditGeneration: Long = 0L,
+        val storageInventoryGeneration: Long = 0L,
+        val transactionPreviewGeneration: Long = 0L,
     ) : ZephyrUiState
 }
 
@@ -187,11 +191,10 @@ class ZephyrViewModel(
     private val nextActivityId = MutableStateFlow(1L)
     private val activityLedgerReadable = MutableStateFlow(false)
     private val pendingActivityPersistJobs = MutableStateFlow<Set<Job>>(emptySet())
-    private val detailGeneration = MutableStateFlow(0L)
-    private val detailReadJob = MutableStateFlow<Job?>(null)
-    private val transactionPreviewGeneration = MutableStateFlow(0L)
-    private val transactionPreviewJob = MutableStateFlow<Job?>(null)
-    private val scheduledMetadataRefreshTracker = MutableStateFlow(ScheduledMetadataRefreshTracker())
+    private val detailReadSlot = GenerationJobSlot()
+    private val transactionPreviewSlot = GenerationJobSlot()
+    private val refreshAllPending = MutableStateFlow(false)
+    private val scheduledMetadataRefreshTracker = ScheduledMetadataRefreshTracker()
     private val operations = OperationCoordinator(repository, operationStore, dispatcher, clock, ::operationCompleted)
 
     init {
@@ -202,6 +205,7 @@ class ZephyrViewModel(
                         ready.copy(
                             operationJournal = operationState.entries,
                             liveOperationIds = operationState.liveOperationIds,
+                            isRefreshing = ready.isRefreshing || operationState.liveOperationIds.isNotEmpty(),
                             operationLedgerError = operationState.ledgerFailure,
                             errorMessage = operationState.ledgerFailure ?: ready.errorMessage,
                         )
@@ -218,65 +222,139 @@ class ZephyrViewModel(
     }
 
     suspend fun shutdownAndJoin(timeoutMillis: Long = 10_000L): Boolean {
-        val persisted = operations.shutdownAndJoin(timeoutMillis)
-        withTimeoutOrNull(timeoutMillis) {
+        val totalBudgetMillis = timeoutMillis.coerceAtLeast(0L)
+        val started = TimeSource.Monotonic.markNow()
+
+        fun remainingBudgetMillis(): Long = (totalBudgetMillis - started.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
+
+        var persisted = false
+        var activityDrained = false
+        var activityDrainTimedOut = false
+        var joined = false
+        val completedWithinBudget =
+            try {
+                withTimeoutOrNull(totalBudgetMillis) {
+                    var drainingActivity = false
+                    try {
+                        persisted = operations.shutdownAndJoin(remainingBudgetMillis())
+                        drainingActivity = true
+                        activityDrained = drainActivityPersistence(remainingBudgetMillis())
+                        drainingActivity = false
+                        if (!activityDrained) {
+                            activityDrainTimedOut = true
+                        }
+                    } catch (cancelled: CancellationException) {
+                        if (drainingActivity && !activityDrained) {
+                            activityDrainTimedOut = true
+                        }
+                        throw cancelled
+                    } finally {
+                        scope.cancel()
+                    }
+                    joined = joinScope(remainingBudgetMillis())
+                    true
+                } != null
+            } finally {
+                operations.close()
+                scope.cancel()
+            }
+        if (activityDrainTimedOut) {
+            ZephyrLogger.warn("Activity ledger persistence drain timed out during shutdown.")
+        } else if (!completedWithinBudget) {
+            ZephyrLogger.warn("ViewModel shutdown timed out after ${totalBudgetMillis}ms.")
+        }
+        return completedWithinBudget && persisted && activityDrained && joined
+    }
+
+    private suspend fun drainActivityPersistence(budgetMillis: Long): Boolean {
+        if (budgetMillis <= 0L) {
+            return pendingActivityPersistJobs.value.isEmpty() && !activityStoreMutex.isLocked
+        }
+        return withTimeoutOrNull(budgetMillis) {
             while (true) {
                 val pending = pendingActivityPersistJobs.value
                 if (pending.isEmpty()) break
                 pending.forEach { it.join() }
             }
             activityStoreMutex.withLock {}
-        }
-        scope.cancel()
-        val joined =
-            withTimeoutOrNull(timeoutMillis) {
-                scope.coroutineContext[Job]?.join()
-                true
-            } ?: false
-        return persisted && joined
+            true
+        } ?: false
+    }
+
+    private suspend fun joinScope(budgetMillis: Long): Boolean {
+        val job = scope.coroutineContext[Job] ?: return true
+        if (job.isCompleted) return true
+        if (budgetMillis <= 0L) return false
+        return withTimeoutOrNull(budgetMillis) {
+            job.join()
+            true
+        } ?: false
     }
 
     suspend fun retryOperationPersistence(): Boolean = operations.retryPersistence()
 
     fun refreshAll() {
-        cancelDetailRead()
-        cancelTransactionPreview()
-        launchOperation {
-            _state.value = ZephyrUiState.Loading
-            runCatchingCancellable {
-                val detected = repository.detect()
-                if (!detected.isInstalled) {
-                    _state.value = ZephyrUiState.SdkmanMissing(detected.reason ?: "SDKMAN could not be found.")
-                } else {
-                    _state.value =
-                        hydrateReadyState(
-                            detected = detected,
-                            route = ZephyrRoute.Overview,
-                            lastOutcome = { candidates -> "Loaded ${candidates.size} installed SDKMAN package(s)." },
-                        )
-                    refreshConnectivity()
-                }
-            }.onFailure { failure ->
-                ZephyrLogger.error("Initial SDKMAN load failed.", failure)
-                runCatchingCancellable {
-                    val detected = repository.detect()
-                    if (detected.isInstalled) {
-                        _state.value =
-                            hydrateReadyState(
-                                detected = detected,
-                                route = ZephyrRoute.Overview,
-                                fallbackError = "Initial SDKMAN load failed: ${failure.message ?: "unexpected error"}",
-                            )
-                        refreshConnectivity()
-                    } else {
-                        _state.value = ZephyrUiState.SdkmanMissing(detected.reason ?: failure.message ?: "SDKMAN could not be found.")
+        if (!refreshAllPending.compareAndSet(false, true)) return
+        detailReadSlot.cancel()
+        transactionPreviewSlot.cancel()
+        _state.updateReady { ready ->
+            ready.copy(
+                detailLoadingCandidate = null,
+                transactionPreviewLoading = false,
+                transactionPreviewGeneration = ready.transactionPreviewGeneration + 1L,
+            )
+        }
+        val job =
+            launchQueuedOperation {
+                try {
+                    detailReadSlot.cancel()
+                    transactionPreviewSlot.cancel()
+                    _state.value = ZephyrUiState.Loading
+                    runCatchingCancellable {
+                        val detected = repository.detect()
+                        if (!detected.isInstalled) {
+                            _state.value = ZephyrUiState.SdkmanMissing(detected.reason ?: "SDKMAN could not be found.")
+                        } else {
+                            _state.value =
+                                hydrateReadyState(
+                                    detected = detected,
+                                    route = ZephyrRoute.Overview,
+                                    lastOutcome = { candidates -> "Loaded ${candidates.size} installed SDKMAN package(s)." },
+                                )
+                            refreshConnectivity()
+                        }
+                    }.onFailure { failure ->
+                        ZephyrLogger.error("Initial SDKMAN load failed.", failure)
+                        runCatchingCancellable {
+                            val detected = repository.detect()
+                            if (detected.isInstalled) {
+                                _state.value =
+                                    hydrateReadyState(
+                                        detected = detected,
+                                        route = ZephyrRoute.Overview,
+                                        fallbackError = "Initial SDKMAN load failed: ${failureDetail(failure)}",
+                                        allowDegradedInstalledCandidates = true,
+                                    )
+                                refreshConnectivity()
+                            } else {
+                                _state.value =
+                                    ZephyrUiState.SdkmanMissing(
+                                        detected.reason ?: failure.message?.takeIf(String::isNotBlank) ?: "SDKMAN could not be found.",
+                                    )
+                            }
+                        }.onFailure { fallbackFailure ->
+                            ZephyrLogger.error("Failed to build fallback UI after SDKMAN load failure.", fallbackFailure)
+                            _state.value =
+                                ZephyrUiState.SdkmanMissing(
+                                    failure.message?.takeIf(String::isNotBlank) ?: "SDKMAN could not be loaded.",
+                                )
+                        }
                     }
-                }.onFailure { fallbackFailure ->
-                    ZephyrLogger.error("Failed to build fallback UI after SDKMAN load failure.", fallbackFailure)
-                    _state.value = ZephyrUiState.SdkmanMissing(failure.message ?: "SDKMAN could not be loaded.")
+                } finally {
+                    refreshAllPending.value = false
                 }
             }
-        }
+        job.invokeOnCompletion { refreshAllPending.value = false }
     }
 
     private suspend fun hydrateReadyState(
@@ -284,16 +362,42 @@ class ZephyrViewModel(
         route: ZephyrRoute,
         fallbackError: String? = null,
         lastOutcome: ((List<Candidate>) -> String?)? = null,
+        allowDegradedInstalledCandidates: Boolean = false,
     ): ZephyrUiState.Ready {
-        val version = repository.cliVersion()
+        val warnings = mutableListOf<String>()
+        val version =
+            runCatchingCancellable { repository.cliVersion() }
+                .getOrElse { failure ->
+                    ZephyrLogger.warn("Unable to read SDKMAN CLI version.", failure)
+                    warnings += "SDKMAN CLI version could not be read: ${failureDetail(failure)}"
+                    null
+                }
         val status = detected.copy(cliVersion = version)
-        val candidates = repository.installedCandidates()
-        val cachedCatalog = repository.cachedCatalog()
+        val candidates =
+            if (allowDegradedInstalledCandidates) {
+                runCatchingCancellable { repository.installedCandidates() }
+                    .getOrElse { failure ->
+                        ZephyrLogger.warn("Unable to load installed SDKMAN candidates during startup recovery.", failure)
+                        warnings += "Installed SDKMAN candidates could not be read: ${failureDetail(failure)}"
+                        emptyList()
+                    }
+            } else {
+                repository.installedCandidates()
+            }
+        val cachedCatalog =
+            runCatchingCancellable { repository.cachedCatalog() }
+                .getOrElse { failure ->
+                    ZephyrLogger.warn("Unable to load cached candidate catalog.", failure)
+                    warnings += "Cached candidate catalog could not be loaded: ${failureDetail(failure)}"
+                    null
+                }
         val protectedVersions = loadProtectedVersions()
         val integrityChecks = loadIntegrityChecks()
         val operationJournal = loadAndReconcileOperations()
         val activityEvents = loadActivityEvents()
-        val ledgerFailure = operations.state.value.ledgerFailure
+        val operationState = operations.state.value
+        val ledgerFailure = operationState.ledgerFailure
+        val startupWarning = warnings.takeIf { it.isNotEmpty() }?.joinToString(" ")
         return ZephyrUiState.Ready(
             sdkmanStatus = status,
             route = route,
@@ -303,14 +407,14 @@ class ZephyrViewModel(
             catalogCachedAtEpochMillis = cachedCatalog?.cachedAtEpochMillis,
             catalogIsCached = cachedCatalog != null,
             selectedCandidate = null,
-            isRefreshing = false,
+            isRefreshing = operationState.liveOperationIds.isNotEmpty(),
             isCatalogLoading = false,
             localOnlyScanInProgress = false,
-            errorMessage = ledgerFailure ?: fallbackError,
+            errorMessage = ledgerFailure ?: fallbackError ?: startupWarning,
             lastOutcome = lastOutcome?.invoke(candidates),
             operationJournal = operationJournal,
             operationLedgerError = ledgerFailure,
-            liveOperationIds = operations.state.value.liveOperationIds,
+            liveOperationIds = operationState.liveOperationIds,
             activityEvents = activityEvents,
             protectedVersions = protectedVersions,
             integrityChecks = integrityChecks,
@@ -319,7 +423,7 @@ class ZephyrViewModel(
 
     fun navigate(route: ZephyrRoute) {
         if (_state.value !is ZephyrUiState.Ready) return
-        cancelDetailRead()
+        detailReadSlot.cancel()
         _state.updateReady { ready ->
             ready.copy(
                 route = route,
@@ -361,7 +465,7 @@ class ZephyrViewModel(
 
     fun goBack() {
         if (_state.value !is ZephyrUiState.Ready) return
-        cancelDetailRead()
+        detailReadSlot.cancel()
         _state.updateReady { ready ->
             ready.copy(
                 route = ready.previousRoute ?: ZephyrRoute.Overview,
@@ -374,22 +478,28 @@ class ZephyrViewModel(
     }
 
     fun clearMessages() {
-        val currentId =
-            (_state.value as? ZephyrUiState.Ready)
-                ?.activityEvents
-                ?.firstOrNull { !it.acknowledged }
-                ?.id
-        _state.updateReady {
-            it.copy(
+        var acknowledgedActivity = false
+        _state.updateReady { ready ->
+            acknowledgedActivity = false
+            val currentId = ready.activityEvents.firstOrNull { !it.acknowledged }?.id
+            val updatedEvents =
+                if (currentId == null) {
+                    ready.activityEvents
+                } else {
+                    acknowledgedActivity = true
+                    ready.activityEvents.map { event ->
+                        if (event.id == currentId) event.copy(acknowledged = true) else event
+                    }
+                }
+            ready.copy(
                 errorMessage = null,
                 lastOutcome = null,
-                activityEvents =
-                    it.activityEvents.map { event ->
-                        if (event.id == currentId) event.copy(acknowledged = true) else event
-                    },
+                activityEvents = updatedEvents,
             )
         }
-        persistActivityEventsAsync()
+        if (acknowledgedActivity) {
+            persistActivityEventsAsync()
+        }
     }
 
     fun toggleActivityCenter() {
@@ -397,15 +507,23 @@ class ZephyrViewModel(
     }
 
     fun dismissActivity(eventId: Long) {
-        _state.updateReady {
-            it.copy(
-                activityEvents =
-                    it.activityEvents.map { event ->
-                        if (event.id == eventId) event.copy(acknowledged = true) else event
-                    },
-            )
+        var changed = false
+        _state.updateReady { ready ->
+            changed = false
+            val updatedEvents =
+                ready.activityEvents.map { event ->
+                    if (event.id == eventId && !event.acknowledged) {
+                        changed = true
+                        event.copy(acknowledged = true)
+                    } else {
+                        event
+                    }
+                }
+            if (changed) ready.copy(activityEvents = updatedEvents) else ready
         }
-        persistActivityEventsAsync()
+        if (changed) {
+            persistActivityEventsAsync()
+        }
     }
 
     fun handleActivityAction(action: ActivityAction) {
@@ -417,6 +535,7 @@ class ZephyrViewModel(
 
     fun requestTransaction(transaction: SdkmanTransaction) {
         var admitted = false
+        var previewGeneration = 0L
         _state.updateReady { ready ->
             admitted = false
             when {
@@ -437,21 +556,24 @@ class ZephyrViewModel(
 
                 else -> {
                     admitted = true
+                    previewGeneration = ready.transactionPreviewGeneration + 1L
                     ready.copy(
                         transactionPreviewLoading = true,
                         pendingTransactionDiskImpact = null,
+                        transactionPreviewGeneration = previewGeneration,
                     )
                 }
             }
         }
         if (!admitted) return
-        val generation = cancelTransactionPreview()
+        val slotGeneration = transactionPreviewSlot.nextGeneration()
+        if ((_state.value as? ZephyrUiState.Ready)?.transactionPreviewGeneration != previewGeneration) return
         val job =
             scope.launch {
                 try {
                     if (transaction.requiresNetwork && !checkOnline()) {
                         _state.updateReady {
-                            if (transactionPreviewGeneration.value == generation) {
+                            if (it.transactionPreviewGeneration == previewGeneration && transactionPreviewSlot.isCurrent(slotGeneration)) {
                                 it.copy(
                                     transactionPreviewLoading = false,
                                     errorMessage = "This operation requires the SDKMAN service, but Zephyr is offline.",
@@ -470,11 +592,11 @@ class ZephyrViewModel(
                             DiskImpactEstimate(
                                 kind = DiskImpactKind.Unknown,
                                 confidence = EstimateConfidence.Unknown,
-                                explanation = "Disk impact could not be measured: ${failure.message ?: "unknown error"}.",
+                                explanation = "Disk impact could not be measured: ${failureDetail(failure, "unknown error")}.",
                             )
                         }
                     _state.updateReady {
-                        if (transactionPreviewGeneration.value == generation) {
+                        if (it.transactionPreviewGeneration == previewGeneration && transactionPreviewSlot.isCurrent(slotGeneration)) {
                             it.copy(
                                 pendingTransaction = transaction,
                                 pendingTransactionDiskImpact = estimate,
@@ -486,7 +608,7 @@ class ZephyrViewModel(
                     }
                 } catch (cancelled: CancellationException) {
                     _state.updateReady {
-                        if (transactionPreviewGeneration.value == generation) {
+                        if (it.transactionPreviewGeneration == previewGeneration) {
                             it.copy(transactionPreviewLoading = false)
                         } else {
                             it
@@ -495,7 +617,7 @@ class ZephyrViewModel(
                     throw cancelled
                 }
             }
-        installTransactionPreviewJob(generation, job)
+        transactionPreviewSlot.install(slotGeneration, job)
     }
 
     fun refreshConnectivity() {
@@ -511,22 +633,29 @@ class ZephyrViewModel(
     fun refreshIntegrity() {
         launchOperation {
             if (!beginRefresh()) return@launchOperation
-            runCatchingCancellable {
-                retryRead(RetryableReadOperation.IntegrityChecks) {
-                    repository.integrityChecks()
+            try {
+                runCatchingCancellable {
+                    retryRead(RetryableReadOperation.IntegrityChecks) {
+                        repository.integrityChecks()
+                    }
+                }.onSuccess { checks ->
+                    _state.updateReady {
+                        it.copy(
+                            integrityChecks = checks,
+                            isRefreshing = it.liveOperationIds.isNotEmpty(),
+                            lastOutcome = "SDKMAN integrity checks completed.",
+                            errorMessage = null,
+                        )
+                    }
+                }.onFailure { failure ->
+                    ZephyrLogger.warn("SDKMAN integrity checks failed.", failure)
+                    fail("SDKMAN integrity checks failed: ${failureDetail(failure)}") {
+                        it.copy(isRefreshing = it.liveOperationIds.isNotEmpty())
+                    }
                 }
-            }.onSuccess { checks ->
-                _state.updateReady {
-                    it.copy(
-                        integrityChecks = checks,
-                        isRefreshing = false,
-                        lastOutcome = "SDKMAN integrity checks completed.",
-                        errorMessage = null,
-                    )
-                }
-            }.onFailure { failure ->
-                ZephyrLogger.warn("SDKMAN integrity checks failed.", failure)
-                fail("SDKMAN integrity checks failed: ${failure.message}")
+            } catch (cancelled: CancellationException) {
+                _state.updateReady { it.copy(isRefreshing = it.liveOperationIds.isNotEmpty()) }
+                throw cancelled
             }
         }
     }
@@ -586,19 +715,20 @@ class ZephyrViewModel(
             }.onFailure { failure ->
                 ZephyrLogger.warn("Task resume review failed for operation #$entryId.", failure)
                 _state.updateReady {
-                    it.copy(errorMessage = "Unable to review remaining task steps: ${failure.message ?: "unexpected error"}")
+                    it.copy(errorMessage = "Unable to review remaining task steps: ${failureDetail(failure)}")
                 }
             }
         }
     }
 
     fun dismissTransaction() {
-        cancelTransactionPreview()
+        transactionPreviewSlot.cancel()
         _state.updateReady {
             it.copy(
                 pendingTransaction = null,
                 pendingTransactionDiskImpact = null,
                 transactionPreviewLoading = false,
+                transactionPreviewGeneration = it.transactionPreviewGeneration + 1L,
             )
         }
     }
@@ -613,30 +743,36 @@ class ZephyrViewModel(
                 pendingTransaction = null,
                 pendingTransactionDiskImpact = null,
                 transactionPreviewLoading = false,
+                transactionPreviewGeneration = ready.transactionPreviewGeneration + 1L,
             )
         }
         val confirmed = transaction ?: return null
-        cancelTransactionPreview()
+        transactionPreviewSlot.cancel()
         return submitTransaction(confirmed)
     }
 
     private fun submitTransaction(
         transaction: SdkmanTransaction,
-        scheduledMetadataRefresh: Boolean = false,
-        requireIdle: Boolean = false,
+        mode: SubmissionMode = SubmissionMode.Immediate,
     ): Deferred<OperationAdmission>? {
         var admitted = false
+        var previewGeneration = 0L
         _state.updateReady { ready ->
             admitted = false
-            if (requireIdle && (ready.hasActiveOperation() || ready.pendingTransaction != null)) {
+            if (
+                mode.requireIdle &&
+                (ready.operationLedgerError != null || ready.hasActiveOperation() || ready.pendingTransaction != null)
+            ) {
                 ready
             } else {
                 admitted = true
+                previewGeneration = ready.transactionPreviewGeneration + 1L
                 ready.copy(
-                    localOnlyAuditGeneration = ready.localOnlyAuditGeneration + 1,
+                    localOnlyAuditGeneration = ready.localOnlyAuditGeneration + 1L,
                     localOnlyScanProgress = null,
                     localOnlyScanInProgress = false,
                     transactionPreviewLoading = true,
+                    transactionPreviewGeneration = previewGeneration,
                     isRefreshing = true,
                     errorMessage = null,
                 )
@@ -644,48 +780,61 @@ class ZephyrViewModel(
         }
         if (!admitted) return null
         localOnlyBaseline.value = null
-        if (scheduledMetadataRefresh) {
-            scheduledMetadataRefreshTracker.update { it.copy(pendingSubmissions = it.pendingSubmissions + 1) }
+        if (mode.trackScheduledMetadataRefresh) {
+            scheduledMetadataRefreshTracker.recordSubmission()
         }
         val admission =
             try {
                 operations.submit(transaction)
             } catch (cancelled: CancellationException) {
-                if (scheduledMetadataRefresh) {
-                    scheduledMetadataRefreshTracker.update {
-                        it.copy(pendingSubmissions = (it.pendingSubmissions - 1).coerceAtLeast(0))
-                    }
+                if (mode.trackScheduledMetadataRefresh) {
+                    scheduledMetadataRefreshTracker.recordRejected()
                 }
                 throw cancelled
             }
         scope.launch {
-            when (val result = admission.await()) {
-                is OperationAdmission.Accepted -> {
-                    if (scheduledMetadataRefresh) {
-                        scheduledMetadataRefreshTracker.update { tracker ->
-                            if (result.operationId in tracker.consumedDuringSubmitIds) {
-                                tracker.copy(consumedDuringSubmitIds = tracker.consumedDuringSubmitIds - result.operationId)
+            try {
+                when (val result = admission.await()) {
+                    is OperationAdmission.Accepted -> {
+                        if (mode.trackScheduledMetadataRefresh) {
+                            scheduledMetadataRefreshTracker.recordAccepted(result.operationId)
+                        }
+                        _state.updateReady { ready ->
+                            if (ready.transactionPreviewGeneration == previewGeneration) {
+                                ready.copy(transactionPreviewLoading = false)
                             } else {
-                                tracker.copy(
-                                    pendingSubmissions = (tracker.pendingSubmissions - 1).coerceAtLeast(0),
-                                    acceptedOperationIds = tracker.acceptedOperationIds + result.operationId,
-                                )
+                                ready
                             }
                         }
                     }
-                    _state.updateReady { it.copy(transactionPreviewLoading = false) }
-                }
 
-                is OperationAdmission.Rejected -> {
-                    if (scheduledMetadataRefresh) {
-                        scheduledMetadataRefreshTracker.update {
-                            it.copy(pendingSubmissions = (it.pendingSubmissions - 1).coerceAtLeast(0))
+                    is OperationAdmission.Rejected -> {
+                        if (mode.trackScheduledMetadataRefresh) {
+                            scheduledMetadataRefreshTracker.recordRejected()
+                        }
+                        _state.updateReady { ready ->
+                            ready.copy(
+                                transactionPreviewLoading =
+                                    if (ready.transactionPreviewGeneration == previewGeneration) {
+                                        false
+                                    } else {
+                                        ready.transactionPreviewLoading
+                                    },
+                                isRefreshing = ready.liveOperationIds.isNotEmpty(),
+                                errorMessage = result.reason,
+                            )
                         }
                     }
-                    _state.updateReady {
-                        it.copy(transactionPreviewLoading = false, isRefreshing = false, errorMessage = result.reason)
+                }
+            } catch (cancelled: CancellationException) {
+                _state.updateReady { ready ->
+                    if (ready.transactionPreviewGeneration == previewGeneration) {
+                        ready.copy(transactionPreviewLoading = false)
+                    } else {
+                        ready
                     }
                 }
+                throw cancelled
             }
         }
         return admission
@@ -727,7 +876,7 @@ class ZephyrViewModel(
                     _state.updateReady {
                         it.copy(
                             journalExportInProgress = false,
-                            errorMessage = "Operation journal export failed: ${failure.message}",
+                            errorMessage = "Operation journal export failed: ${failureDetail(failure)}",
                         )
                     }
                 }
@@ -781,7 +930,7 @@ class ZephyrViewModel(
                     _state.updateReady {
                         it.copy(
                             diagnosticsExportInProgress = false,
-                            errorMessage = "Support bundle export failed: ${failure.message}",
+                            errorMessage = "Support bundle export failed: ${failureDetail(failure)}",
                         )
                     }
                 }
@@ -799,32 +948,39 @@ class ZephyrViewModel(
     ) {
         launchOperation {
             if (!beginRefresh()) return@launchOperation
-            runCatchingCancellable {
-                val outcome = repository.setVersionProtected(candidate, version, protected)
-                outcome to repository.protectedVersions()
-            }.onSuccess { (outcome, protectedVersions) ->
-                _state.updateReady {
-                    it.copy(
-                        protectedVersions = protectedVersions,
-                        storageInventory =
-                            it.storageInventory?.copy(
-                                versions =
-                                    it.storageInventory.versions.map { entry ->
-                                        if (entry.candidate == candidate && entry.version == version) {
-                                            entry.copy(isProtected = ProtectedVersion(candidate, version) in protectedVersions)
-                                        } else {
-                                            entry
-                                        }
-                                    },
-                            ),
-                        isRefreshing = false,
-                        lastOutcome = outcome.message,
-                        errorMessage = if (outcome.success) null else outcome.message,
-                    )
+            try {
+                runCatchingCancellable {
+                    val outcome = repository.setVersionProtected(candidate, version, protected)
+                    outcome to repository.protectedVersions()
+                }.onSuccess { (outcome, protectedVersions) ->
+                    _state.updateReady {
+                        it.copy(
+                            protectedVersions = protectedVersions,
+                            storageInventory =
+                                it.storageInventory?.copy(
+                                    versions =
+                                        it.storageInventory.versions.map { entry ->
+                                            if (entry.candidate == candidate && entry.version == version) {
+                                                entry.copy(isProtected = ProtectedVersion(candidate, version) in protectedVersions)
+                                            } else {
+                                                entry
+                                            }
+                                        },
+                                ),
+                            isRefreshing = it.liveOperationIds.isNotEmpty(),
+                            lastOutcome = outcome.message,
+                            errorMessage = if (outcome.success) null else outcome.message,
+                        )
+                    }
+                }.onFailure { failure ->
+                    ZephyrLogger.warn("Protected-version update failed.", failure)
+                    fail("Protected-version update failed: ${failureDetail(failure)}") {
+                        it.copy(isRefreshing = it.liveOperationIds.isNotEmpty())
+                    }
                 }
-            }.onFailure { failure ->
-                ZephyrLogger.warn("Protected-version update failed.", failure)
-                fail("Protected-version update failed: ${failure.message}")
+            } catch (cancelled: CancellationException) {
+                _state.updateReady { it.copy(isRefreshing = it.liveOperationIds.isNotEmpty()) }
+                throw cancelled
             }
         }
     }
@@ -832,62 +988,86 @@ class ZephyrViewModel(
     fun refreshInstalled() {
         launchOperation {
             if (!beginRefresh()) return@launchOperation
-            runCatchingCancellable {
-                val candidates =
-                    retryRead(RetryableReadOperation.InstalledCandidates) {
-                        repository.installedCandidates()
+            try {
+                runCatchingCancellable {
+                    val candidates =
+                        retryRead(RetryableReadOperation.InstalledCandidates) {
+                            repository.installedCandidates()
+                        }
+                    _state.updateReady {
+                        it.copy(
+                            candidates = candidates,
+                            catalog = it.catalog.withInstalledCandidates(candidates),
+                            storageInventory = null,
+                            storageInventoryGeneration = it.storageInventoryGeneration + 1L,
+                            localOnlyScanProgress = null,
+                            localOnlyAuditGeneration = it.localOnlyAuditGeneration + 1L,
+                            isRefreshing = it.liveOperationIds.isNotEmpty(),
+                            errorMessage = null,
+                        )
                     }
-                _state.updateReady {
-                    it.copy(
-                        candidates = candidates,
-                        catalog = it.catalog.withInstalledCandidates(candidates),
-                        storageInventory = null,
-                        localOnlyScanProgress = null,
-                        localOnlyAuditGeneration = it.localOnlyAuditGeneration + 1,
-                        isRefreshing = false,
-                        errorMessage = null,
-                    )
+                    localOnlyBaseline.value = null
+                    refreshSelectedDetailIfNeeded()
+                }.onFailure { failure ->
+                    ZephyrLogger.warn("Refresh failed.", failure)
+                    fail("Refresh failed: ${failureDetail(failure)}") {
+                        it.copy(isRefreshing = it.liveOperationIds.isNotEmpty())
+                    }
                 }
-                localOnlyBaseline.value = null
-                refreshSelectedDetailIfNeeded()
-            }.onFailure {
-                ZephyrLogger.warn("Refresh failed.", it)
-                fail("Refresh failed: ${it.message}")
+            } catch (cancelled: CancellationException) {
+                _state.updateReady { it.copy(isRefreshing = it.liveOperationIds.isNotEmpty()) }
+                throw cancelled
             }
         }
     }
 
     fun refreshStorage() {
         launchOperation {
-            val ready = _state.value as? ZephyrUiState.Ready ?: return@launchOperation
-            if (
-                ready.storageScanInProgress ||
-                ready.isRefreshing ||
-                ready.isCatalogLoading ||
-                ready.localOnlyScanInProgress ||
-                ready.transactionPreviewLoading
-            ) {
-                return@launchOperation
-            }
-            _state.updateReady {
-                it.copy(
-                    storageScanInProgress = true,
-                    errorMessage = null,
-                )
-            }
-            runCatchingCancellable {
-                repository.storageInventory(ready.candidates)
-            }.onSuccess { inventory ->
-                _state.updateReady {
-                    it.copy(
-                        storageInventory = inventory,
-                        storageScanInProgress = false,
-                        lastOutcome = "Measured ${inventory.versions.size} installed version payload(s).",
+            var admittedCandidates: List<Candidate>? = null
+            var storageGeneration = 0L
+            _state.updateReady { ready ->
+                admittedCandidates = null
+                if (ready.hasActiveOperation()) {
+                    ready
+                } else {
+                    admittedCandidates = ready.candidates
+                    storageGeneration = ready.storageInventoryGeneration
+                    ready.copy(
+                        storageScanInProgress = true,
+                        errorMessage = null,
                     )
                 }
-            }.onFailure { failure ->
-                ZephyrLogger.warn("Storage inventory failed.", failure)
-                fail("Storage inventory failed: ${failure.message}")
+            }
+            val candidates = admittedCandidates ?: return@launchOperation
+            try {
+                runCatchingCancellable {
+                    repository.storageInventory(candidates)
+                }.onSuccess { inventory ->
+                    _state.updateReady { ready ->
+                        if (ready.storageInventoryGeneration == storageGeneration) {
+                            ready.copy(
+                                storageInventory = inventory,
+                                storageScanInProgress = false,
+                                lastOutcome = "Measured ${inventory.versions.size} installed version payload(s).",
+                            )
+                        } else {
+                            ready.copy(storageScanInProgress = false)
+                        }
+                    }
+                }.onFailure { failure ->
+                    ZephyrLogger.warn("Storage inventory failed.", failure)
+                    val isCurrent = (_state.value as? ZephyrUiState.Ready)?.storageInventoryGeneration == storageGeneration
+                    if (isCurrent) {
+                        fail("Storage inventory failed: ${failureDetail(failure)}") {
+                            it.copy(storageScanInProgress = false)
+                        }
+                    } else {
+                        _state.updateReady { it.copy(storageScanInProgress = false) }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                _state.updateReady { it.copy(storageScanInProgress = false) }
+                throw cancelled
             }
         }
     }
@@ -896,13 +1076,12 @@ class ZephyrViewModel(
 
     fun refreshMetadataIfIdle() {
         val ready = _state.value as? ZephyrUiState.Ready ?: return
-        if (ready.hasActiveOperation() || ready.pendingTransaction != null) return
+        if (ready.operationLedgerError != null || ready.hasActiveOperation() || ready.pendingTransaction != null) return
         scope.launch {
             if (!checkOnline()) return@launch
             submitTransaction(
                 transaction = SdkmanTransaction.RefreshMetadata,
-                scheduledMetadataRefresh = true,
-                requireIdle = true,
+                mode = SubmissionMode.ScheduledMetadataRefresh,
             )
         }
     }
@@ -966,54 +1145,73 @@ class ZephyrViewModel(
             }
             val ready = admittedReady ?: return@launchOperation
             val generation = ready.localOnlyAuditGeneration
-            if (!checkOnline(auditGeneration = generation)) {
-                fail("Local-only scanning requires the SDKMAN service, but Zephyr is offline.", auditGeneration = generation)
-                return@launchOperation
-            }
-            if (!isCurrentLocalOnlyAudit(generation)) return@launchOperation
-            runCatchingCancellable {
-                val plan = buildLocalOnlyAuditPlan(mode, ready, generation) ?: return@runCatchingCancellable
-                localOnlyBaseline.value = LocalOnlyAuditBaseline(generation, plan.snapshot, plan.baseline)
-                localOnlyAudit.scan(
-                    installedSnapshot = plan.snapshot,
-                    initialProgress = plan.initialProgress,
-                    targetCandidates = plan.targets,
-                    readCandidate = repository::mergedCandidate,
-                ) { progress ->
-                    val findings =
-                        progress.candidates
-                            .mapNotNull { item -> item.finding?.let { item.candidate to it } }
-                            .toMap()
-                    val audited = plan.baseline.map { candidate -> findings[candidate.name] ?: candidate }
-                    _state.updateReady {
-                        if (it.localOnlyAuditGeneration != generation) {
-                            it
-                        } else {
-                            it.copy(
-                                candidates = audited,
-                                storageInventory = null,
-                                localOnlyScanInProgress = progress.running,
-                                localOnlyScanProgress = progress,
-                                selectedCandidate =
-                                    it.selectedCandidate?.let { selected ->
-                                        audited.firstOrNull { candidate -> candidate.name == selected.name } ?: selected
-                                    },
-                                lastOutcome =
-                                    if (!progress.running) {
-                                        "Audited ${progress.completed} of ${progress.total} installed candidates; " +
-                                            "${progress.failures.size} read(s) failed."
-                                    } else {
-                                        it.lastOutcome
-                                    },
-                            )
+            try {
+                if (!checkOnline(auditGeneration = generation)) {
+                    fail(
+                        "Local-only scanning requires the SDKMAN service, but Zephyr is offline.",
+                        auditGeneration = generation,
+                    ) {
+                        it.copy(localOnlyScanInProgress = false)
+                    }
+                    return@launchOperation
+                }
+                if (!isCurrentLocalOnlyAudit(generation)) return@launchOperation
+                runCatchingCancellable {
+                    val plan = buildLocalOnlyAuditPlan(mode, ready, generation) ?: return@runCatchingCancellable
+                    localOnlyBaseline.value = LocalOnlyAuditBaseline(generation, plan.snapshot, plan.baseline)
+                    localOnlyAudit.scan(
+                        installedSnapshot = plan.snapshot,
+                        initialProgress = plan.initialProgress,
+                        targetCandidates = plan.targets,
+                        readCandidate = repository::mergedCandidate,
+                    ) { progress ->
+                        val findings =
+                            progress.candidates
+                                .mapNotNull { item -> item.finding?.let { item.candidate to it } }
+                                .toMap()
+                        val audited = plan.baseline.map { candidate -> findings[candidate.name] ?: candidate }
+                        _state.updateReady {
+                            if (it.localOnlyAuditGeneration != generation) {
+                                it
+                            } else {
+                                it.copy(
+                                    candidates = audited,
+                                    storageInventory = null,
+                                    storageInventoryGeneration = it.storageInventoryGeneration + 1L,
+                                    localOnlyScanInProgress = progress.running,
+                                    localOnlyScanProgress = progress,
+                                    selectedCandidate =
+                                        it.selectedCandidate?.let { selected ->
+                                            audited.firstOrNull { candidate -> candidate.name == selected.name } ?: selected
+                                        },
+                                    lastOutcome =
+                                        if (!progress.running) {
+                                            "Audited ${progress.completed} of ${progress.total} installed candidates; " +
+                                                "${progress.failures.size} read(s) failed."
+                                        } else {
+                                            it.lastOutcome
+                                        },
+                                )
+                            }
+                        }
+                    }
+                }.onFailure { failure ->
+                    if (isCurrentLocalOnlyAudit(generation)) {
+                        ZephyrLogger.warn("Local-only scan failed.", failure)
+                        fail("Local-only scan failed: ${failureDetail(failure)}", auditGeneration = generation) {
+                            it.copy(localOnlyScanInProgress = false)
                         }
                     }
                 }
-            }.onFailure {
-                if (isCurrentLocalOnlyAudit(generation)) {
-                    ZephyrLogger.warn("Local-only scan failed.", it)
-                    fail("Local-only scan failed: ${it.message}", auditGeneration = generation)
+            } catch (cancelled: CancellationException) {
+                _state.updateReady { currentReady ->
+                    if (currentReady.localOnlyAuditGeneration == generation) {
+                        currentReady.copy(localOnlyScanInProgress = false)
+                    } else {
+                        currentReady
+                    }
                 }
+                throw cancelled
             }
         }
     }
@@ -1069,20 +1267,22 @@ class ZephyrViewModel(
 
     private fun operationCompleted(entry: OperationJournalEntry) {
         localOnlyBaseline.value = null
+        val operationState = operations.state.value
         val message = entry.outcome.orEmpty()
         _state.updateReady {
             it.copy(
-                operationJournal = operations.state.value.entries,
-                liveOperationIds = operations.state.value.liveOperationIds,
+                operationJournal = operationState.entries,
+                liveOperationIds = operationState.liveOperationIds,
                 storageInventory = null,
+                storageInventoryGeneration = it.storageInventoryGeneration + 1L,
                 localOnlyScanProgress = null,
                 localOnlyScanInProgress = false,
-                localOnlyAuditGeneration = it.localOnlyAuditGeneration + 1,
+                localOnlyAuditGeneration = it.localOnlyAuditGeneration + 1L,
                 transactionPreviewLoading = false,
-                isRefreshing = false,
+                isRefreshing = operationState.liveOperationIds.isNotEmpty(),
                 lastOutcome = message,
                 errorMessage =
-                    operations.state.value.ledgerFailure ?: if (entry.status == OperationStatus.Succeeded) {
+                    operationState.ledgerFailure ?: if (entry.status == OperationStatus.Succeeded) {
                         null
                     } else {
                         if (entry.transaction == SdkmanTransaction.SelfUpdate) "SDKMAN self-update failed: $message" else message
@@ -1099,118 +1299,77 @@ class ZephyrViewModel(
             entry.completedAtEpochMillis ?: clock(),
             ActivityAction.OpenTaskCenter,
         )
-        if (entry.status == OperationStatus.Interrupted) return
+        if (entry.status == OperationStatus.Interrupted || !operationState.accepting) return
         refreshAfterOperation(entry)
     }
 
     /** Read failures are presentation warnings, never execution receipts. */
     private fun refreshAfterOperation(entry: OperationJournalEntry) {
         val scheduled =
-            entry.transaction == SdkmanTransaction.RefreshMetadata && consumeScheduledMetadataRefresh(entry.id)
+            entry.transaction == SdkmanTransaction.RefreshMetadata && scheduledMetadataRefreshTracker.consume(entry.id)
         launchQueuedOperation {
-            _state.updateReady { it.copy(isRefreshing = true) }
-            runCatchingCancellable {
-                when (entry.transaction) {
-                    SdkmanTransaction.RefreshMetadata -> {
-                        val catalog = repository.catalog(refreshMetadata = false)
-                        _state.updateReady {
-                            it.copy(
-                                catalog = catalog,
-                                catalogCachedAtEpochMillis = null,
-                                catalogIsCached = false,
-                                sdkmanStatus =
-                                    it.sdkmanStatus.copy(
-                                        metadataStatus =
-                                            if (entry.status == OperationStatus.Succeeded) {
-                                                CandidateMetadataStatus.Refreshed
+            _state.updateReady { ready ->
+                ready
+                    .withOperationReceiptStatus(entry)
+                    .copy(isRefreshing = true)
+            }
+            try {
+                runCatchingCancellable {
+                    when (entry.transaction) {
+                        SdkmanTransaction.RefreshMetadata -> {
+                            val catalog = repository.catalog(refreshMetadata = false)
+                            _state.updateReady {
+                                it.copy(
+                                    catalog = catalog,
+                                    catalogCachedAtEpochMillis = null,
+                                    catalogIsCached = false,
+                                    lastOutcome =
+                                        if (scheduled && entry.status == OperationStatus.Succeeded) {
+                                            "Scheduled metadata refresh completed. Loaded ${catalog.size} packages."
+                                        } else {
+                                            val outcomePrefix = entry.outcome?.takeIf(String::isNotBlank)
+                                            if (outcomePrefix != null) {
+                                                "$outcomePrefix Loaded ${catalog.size} packages."
                                             } else {
-                                                CandidateMetadataStatus.Failed(entry.outcome.orEmpty())
-                                            },
-                                    ),
-                                lastOutcome =
-                                    if (scheduled) {
-                                        "Scheduled metadata refresh completed. Loaded ${catalog.size} packages."
-                                    } else {
-                                        "${entry.outcome} Loaded ${catalog.size} packages."
-                                    },
-                            )
+                                                "Loaded ${catalog.size} packages."
+                                            }
+                                        },
+                                )
+                            }
+                        }
+
+                        SdkmanTransaction.SelfUpdate -> {
+                            val version = repository.cliVersion()
+                            _state.updateReady {
+                                it.copy(
+                                    sdkmanStatus = it.sdkmanStatus.copy(cliVersion = version),
+                                )
+                            }
+                        }
+
+                        else -> {
+                            val candidates = repository.installedCandidates()
+                            _state.updateReady {
+                                it.copy(candidates = candidates, catalog = it.catalog.withInstalledCandidates(candidates))
+                            }
+                            refreshSelectedDetailIfNeeded()
                         }
                     }
-
-                    SdkmanTransaction.SelfUpdate -> {
-                        val version = repository.cliVersion()
-                        _state.updateReady {
-                            it.copy(
-                                sdkmanStatus =
-                                    it.sdkmanStatus.copy(
-                                        cliVersion = version,
-                                        selfUpdateStatus =
-                                            when {
-                                                entry.status != OperationStatus.Succeeded -> {
-                                                    SdkmanSelfUpdateStatus.Failed(
-                                                        entry.outcome.orEmpty(),
-                                                    )
-                                                }
-
-                                                entry.outcome == SDKMAN_UPDATED_OUTCOME -> {
-                                                    SdkmanSelfUpdateStatus.Updated
-                                                }
-
-                                                else -> {
-                                                    SdkmanSelfUpdateStatus.UpToDate
-                                                }
-                                            },
-                                    ),
-                            )
+                }.onFailure { failure ->
+                    ZephyrLogger.warn("Post-operation refresh failed for ${entry.transaction.title}.", failure)
+                    val detail = failureDetail(failure)
+                    val warning =
+                        if (entry.transaction == SdkmanTransaction.RefreshMetadata) {
+                            "Candidate metadata refresh failed: $detail"
+                        } else {
+                            "Operation completed; refresh failed: $detail"
                         }
-                    }
-
-                    else -> {
-                        val candidates = repository.installedCandidates()
-                        _state.updateReady {
-                            it.copy(candidates = candidates, catalog = it.catalog.withInstalledCandidates(candidates))
-                        }
-                        refreshSelectedDetailIfNeeded()
-                    }
+                    _state.updateReady { it.copy(errorMessage = operations.state.value.ledgerFailure ?: warning) }
                 }
-            }.onFailure { failure ->
-                ZephyrLogger.warn("Post-operation refresh failed for ${entry.transaction.title}.", failure)
-                val warning =
-                    if (entry.transaction == SdkmanTransaction.RefreshMetadata) {
-                        "Candidate metadata refresh failed: ${failure.message}"
-                    } else {
-                        "Operation completed; refresh failed: ${failure.message}"
-                    }
-                _state.updateReady { it.copy(errorMessage = operations.state.value.ledgerFailure ?: warning) }
-            }
-            _state.updateReady { it.copy(isRefreshing = false, isCatalogLoading = false) }
-        }
-    }
-
-    private fun consumeScheduledMetadataRefresh(operationId: Long): Boolean {
-        var matched = false
-        scheduledMetadataRefreshTracker.update { tracker ->
-            matched = false
-            when {
-                operationId in tracker.acceptedOperationIds -> {
-                    matched = true
-                    tracker.copy(acceptedOperationIds = tracker.acceptedOperationIds - operationId)
-                }
-
-                tracker.pendingSubmissions > 0 -> {
-                    matched = true
-                    tracker.copy(
-                        pendingSubmissions = tracker.pendingSubmissions - 1,
-                        consumedDuringSubmitIds = tracker.consumedDuringSubmitIds + operationId,
-                    )
-                }
-
-                else -> {
-                    tracker
-                }
+            } finally {
+                _state.updateReady { it.copy(isRefreshing = it.liveOperationIds.isNotEmpty(), isCatalogLoading = false) }
             }
         }
-        return matched
     }
 
     fun uninstall(
@@ -1237,84 +1396,47 @@ class ZephyrViewModel(
             val current = _state.value as? ZephyrUiState.Ready ?: return@launchQueuedOperation
             if (current.catalog.isNotEmpty() && !current.catalogIsCached) return@launchQueuedOperation
             _state.updateReady { it.copy(isCatalogLoading = true) }
-            if (!checkOnline()) {
-                if (current.catalogIsCached && current.catalog.isNotEmpty()) {
+            try {
+                if (!checkOnline()) {
+                    if (current.catalogIsCached && current.catalog.isNotEmpty()) {
+                        _state.updateReady {
+                            it.copy(
+                                isCatalogLoading = false,
+                                errorMessage = null,
+                                lastOutcome = "Showing cached candidate metadata while offline.",
+                            )
+                        }
+                    } else {
+                        fail("Catalog loading requires the SDKMAN service, but Zephyr is offline.") {
+                            it.copy(isCatalogLoading = false)
+                        }
+                    }
+                    return@launchQueuedOperation
+                }
+                runCatchingCancellable {
+                    val catalog =
+                        retryRead(RetryableReadOperation.CandidateCatalog) {
+                            repository.catalog(refreshMetadata = true)
+                        }
                     _state.updateReady {
                         it.copy(
+                            catalog = catalog,
+                            catalogCachedAtEpochMillis = null,
+                            catalogIsCached = false,
                             isCatalogLoading = false,
-                            errorMessage = null,
-                            lastOutcome = "Showing cached candidate metadata while offline.",
+                            lastOutcome = "Loaded ${catalog.size} SDKMAN packages.",
                         )
                     }
-                } else {
-                    fail("Catalog loading requires the SDKMAN service, but Zephyr is offline.")
-                }
-                return@launchQueuedOperation
-            }
-            runCatchingCancellable {
-                val catalog =
-                    retryRead(RetryableReadOperation.CandidateCatalog) {
-                        repository.catalog(refreshMetadata = true)
+                }.onFailure { failure ->
+                    ZephyrLogger.warn("Catalog load failed.", failure)
+                    fail("Catalog load failed: ${failureDetail(failure)}") {
+                        it.copy(isCatalogLoading = false)
                     }
-                _state.updateReady {
-                    it.copy(
-                        catalog = catalog,
-                        catalogCachedAtEpochMillis = null,
-                        catalogIsCached = false,
-                        isCatalogLoading = false,
-                        lastOutcome = "Loaded ${catalog.size} SDKMAN packages.",
-                    )
                 }
-            }.onFailure {
-                ZephyrLogger.warn("Catalog load failed.", it)
-                fail("Catalog load failed: ${it.message}")
+            } catch (cancelled: CancellationException) {
+                _state.updateReady { it.copy(isCatalogLoading = false) }
+                throw cancelled
             }
-        }
-    }
-
-    private fun cancelDetailRead(): Long {
-        val generation = detailGeneration.updateAndGet { it + 1L }
-        detailReadJob.getAndUpdate { null }?.cancel()
-        return generation
-    }
-
-    private fun installDetailReadJob(
-        generation: Long,
-        job: Job,
-    ) {
-        var installed = false
-        val previous =
-            detailReadJob.getAndUpdate { current ->
-                installed = detailGeneration.value == generation
-                if (installed) job else current
-            }
-        if (installed) {
-            previous?.cancel()
-        } else {
-            job.cancel()
-        }
-    }
-
-    private fun cancelTransactionPreview(): Long {
-        val generation = transactionPreviewGeneration.updateAndGet { it + 1L }
-        transactionPreviewJob.getAndUpdate { null }?.cancel()
-        return generation
-    }
-
-    private fun installTransactionPreviewJob(
-        generation: Long,
-        job: Job,
-    ) {
-        var installed = false
-        val previous =
-            transactionPreviewJob.getAndUpdate { current ->
-                installed = transactionPreviewGeneration.value == generation
-                if (installed) job else current
-            }
-        if (installed) {
-            previous?.cancel()
-        } else {
-            job.cancel()
         }
     }
 
@@ -1322,13 +1444,13 @@ class ZephyrViewModel(
         candidate: String,
         mutationRefresh: Boolean = false,
     ) {
-        val generation = cancelDetailRead()
+        val generation = detailReadSlot.nextGeneration()
         val job =
             launchQueuedOperation {
                 var shouldLoad = false
                 _state.update { state ->
                     shouldLoad = false
-                    if (state is ZephyrUiState.Ready && state.displaysCandidate(candidate) && generation == detailGeneration.value) {
+                    if (state is ZephyrUiState.Ready && state.displaysCandidate(candidate) && detailReadSlot.isCurrent(generation)) {
                         shouldLoad = true
                         state.copy(detailLoadingCandidate = candidate, errorMessage = null)
                     } else {
@@ -1336,45 +1458,67 @@ class ZephyrViewModel(
                     }
                 }
                 if (!shouldLoad) return@launchQueuedOperation
-                if (!checkOnline()) {
-                    if (generation == detailGeneration.value) {
-                        fail("Version loading requires the SDKMAN service, but Zephyr is offline.")
-                    }
-                    return@launchQueuedOperation
-                }
-                runCatchingCancellable {
-                    val merged =
-                        retryRead(RetryableReadOperation.CandidateDetail) {
-                            repository.mergedCandidate(candidate)
+                try {
+                    if (!checkOnline()) {
+                        if (detailReadSlot.isCurrent(generation)) {
+                            fail("Version loading requires the SDKMAN service, but Zephyr is offline.") {
+                                it.copy(
+                                    detailLoadingCandidate =
+                                        if (it.detailLoadingCandidate == candidate) null else it.detailLoadingCandidate,
+                                )
+                            }
                         }
-                    _state.updateReady {
-                        if (it.displaysCandidate(candidate) && generation == detailGeneration.value) {
-                            it.copy(
-                                selectedCandidate = merged?.takeIf { detail -> detail.name == candidate },
-                                detailLoadingCandidate = null,
-                                candidates = it.candidates.replaceCandidate(merged),
-                                storageInventory = null,
-                            )
-                        } else {
-                            it
-                        }
+                        return@launchQueuedOperation
                     }
-                }.onFailure {
-                    if (generation == detailGeneration.value &&
-                        (_state.value as? ZephyrUiState.Ready)?.displaysCandidate(candidate) == true
-                    ) {
-                        ZephyrLogger.warn("Version load failed for $candidate.", it)
-                        fail(
-                            if (mutationRefresh) {
-                                "Operation completed; detail refresh failed: ${it.message}"
+                    runCatchingCancellable {
+                        val merged =
+                            retryRead(RetryableReadOperation.CandidateDetail) {
+                                repository.mergedCandidate(candidate)
+                            }
+                        _state.updateReady {
+                            if (it.displaysCandidate(candidate) && detailReadSlot.isCurrent(generation)) {
+                                it.copy(
+                                    selectedCandidate = merged?.takeIf { detail -> detail.name == candidate },
+                                    detailLoadingCandidate = null,
+                                    candidates = it.candidates.replaceCandidate(merged),
+                                    storageInventory = null,
+                                    storageInventoryGeneration = it.storageInventoryGeneration + 1L,
+                                )
                             } else {
-                                "Version load failed: ${it.message}"
-                            },
-                        )
+                                it
+                            }
+                        }
+                    }.onFailure { failure ->
+                        if (detailReadSlot.isCurrent(generation) &&
+                            (_state.value as? ZephyrUiState.Ready)?.displaysCandidate(candidate) == true
+                        ) {
+                            ZephyrLogger.warn("Version load failed for $candidate.", failure)
+                            val detail = failureDetail(failure)
+                            fail(
+                                if (mutationRefresh) {
+                                    "Operation completed; detail refresh failed: $detail"
+                                } else {
+                                    "Version load failed: $detail"
+                                },
+                            ) {
+                                it.copy(
+                                    detailLoadingCandidate =
+                                        if (it.detailLoadingCandidate == candidate) null else it.detailLoadingCandidate,
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    _state.updateReady { ready ->
+                        if (detailReadSlot.isCurrent(generation) && ready.detailLoadingCandidate == candidate) {
+                            ready.copy(detailLoadingCandidate = null)
+                        } else {
+                            ready
+                        }
                     }
                 }
             }
-        installDetailReadJob(generation, job)
+        detailReadSlot.install(generation, job)
     }
 
     private fun refreshSelectedDetailIfNeeded() {
@@ -1384,9 +1528,17 @@ class ZephyrViewModel(
     }
 
     private fun beginRefresh(): Boolean {
-        if (_state.value !is ZephyrUiState.Ready) return false
-        _state.updateReady { it.copy(isRefreshing = true, errorMessage = null, lastOutcome = null) }
-        return true
+        var admitted = false
+        _state.updateReady { ready ->
+            admitted = false
+            if (ready.hasActiveOperation()) {
+                ready
+            } else {
+                admitted = true
+                ready.copy(isRefreshing = true, errorMessage = null, lastOutcome = null)
+            }
+        }
+        return admitted
     }
 
     private fun launchOperation(block: suspend () -> Unit) {
@@ -1411,19 +1563,17 @@ class ZephyrViewModel(
     private fun fail(
         message: String,
         auditGeneration: Long? = null,
+        clearBusy: (ZephyrUiState.Ready) -> ZephyrUiState.Ready = { it },
     ) {
         var published = false
-        _state.updateReady {
-            published = auditGeneration == null || it.localOnlyAuditGeneration == auditGeneration
+        _state.updateReady { ready ->
+            published = auditGeneration == null || ready.localOnlyAuditGeneration == auditGeneration
             if (!published) {
-                it
+                ready
             } else {
-                it.copy(
-                    isRefreshing = false,
-                    isCatalogLoading = false,
-                    localOnlyScanInProgress = false,
-                    storageScanInProgress = false,
-                    detailLoadingCandidate = null,
+                val cleared = clearBusy(ready)
+                cleared.copy(
+                    isRefreshing = cleared.isRefreshing || cleared.liveOperationIds.isNotEmpty(),
                     errorMessage = message,
                 )
             }
@@ -1473,7 +1623,7 @@ class ZephyrViewModel(
     private fun persistActivityEventsAsync() {
         if (!activityLedgerReadable.value) return
         val job =
-            scope.launch {
+            scope.launch(start = CoroutineStart.LAZY) {
                 activityStoreMutex.withLock {
                     if (!activityLedgerReadable.value) return@withLock
                     val ready = _state.value as? ZephyrUiState.Ready ?: return@withLock
@@ -1481,10 +1631,9 @@ class ZephyrViewModel(
                         .onFailure { ZephyrLogger.warn("Unable to persist the activity ledger.", it) }
                 }
             }
-        if (!job.isCompleted) {
-            pendingActivityPersistJobs.update { it + job }
-            job.invokeOnCompletion { pendingActivityPersistJobs.update { it - job } }
-        }
+        pendingActivityPersistJobs.update { it + job }
+        job.invokeOnCompletion { pendingActivityPersistJobs.update { it - job } }
+        job.start()
     }
 
     private suspend fun loadAndReconcileOperations(): List<OperationJournalEntry> = operations.initialize().entries
@@ -1564,6 +1713,14 @@ class ZephyrViewModel(
         }
 }
 
+private enum class SubmissionMode(
+    val requireIdle: Boolean,
+    val trackScheduledMetadataRefresh: Boolean,
+) {
+    Immediate(requireIdle = false, trackScheduledMetadataRefresh = false),
+    ScheduledMetadataRefresh(requireIdle = true, trackScheduledMetadataRefresh = true),
+}
+
 internal sealed interface LocalOnlyAuditMode {
     data object Full : LocalOnlyAuditMode
 
@@ -1577,17 +1734,120 @@ private data class LocalOnlyAuditPlan(
     val initialProgress: LocalOnlyScanProgress?,
 )
 
-private data class ScheduledMetadataRefreshTracker(
-    val pendingSubmissions: Int = 0,
-    val acceptedOperationIds: Set<Long> = emptySet(),
-    val consumedDuringSubmitIds: Set<Long> = emptySet(),
-)
+internal class ScheduledMetadataRefreshTracker {
+    private data class State(
+        val pendingSubmissions: Int = 0,
+        val acceptedOperationIds: Set<Long> = emptySet(),
+        val consumedDuringSubmitIds: Set<Long> = emptySet(),
+    )
+
+    private val state = MutableStateFlow(State())
+
+    fun recordSubmission() {
+        state.update { it.copy(pendingSubmissions = it.pendingSubmissions + 1) }
+    }
+
+    fun recordAccepted(operationId: Long) {
+        state.update { tracker ->
+            if (operationId in tracker.consumedDuringSubmitIds) {
+                tracker.copy(consumedDuringSubmitIds = tracker.consumedDuringSubmitIds - operationId)
+            } else {
+                tracker.copy(
+                    pendingSubmissions = (tracker.pendingSubmissions - 1).coerceAtLeast(0),
+                    acceptedOperationIds = tracker.acceptedOperationIds + operationId,
+                )
+            }
+        }
+    }
+
+    fun recordRejected() {
+        state.update { it.copy(pendingSubmissions = (it.pendingSubmissions - 1).coerceAtLeast(0)) }
+    }
+
+    fun consume(operationId: Long): Boolean {
+        var matched = false
+        state.update { tracker ->
+            matched = false
+            when {
+                operationId in tracker.acceptedOperationIds -> {
+                    matched = true
+                    tracker.copy(acceptedOperationIds = tracker.acceptedOperationIds - operationId)
+                }
+
+                tracker.pendingSubmissions > 0 -> {
+                    matched = true
+                    tracker.copy(
+                        pendingSubmissions = tracker.pendingSubmissions - 1,
+                        consumedDuringSubmitIds = tracker.consumedDuringSubmitIds + operationId,
+                    )
+                }
+
+                else -> {
+                    tracker
+                }
+            }
+        }
+        return matched
+    }
+}
 
 private data class LocalOnlyAuditBaseline(
     val generation: Long,
     val installedSnapshot: List<Candidate>,
     val displayBaseline: List<Candidate>,
 )
+
+private fun ZephyrUiState.Ready.withOperationReceiptStatus(entry: OperationJournalEntry): ZephyrUiState.Ready =
+    when (entry.transaction) {
+        SdkmanTransaction.RefreshMetadata -> {
+            copy(
+                sdkmanStatus =
+                    sdkmanStatus.copy(
+                        metadataStatus =
+                            if (entry.status == OperationStatus.Succeeded) {
+                                CandidateMetadataStatus.Refreshed
+                            } else {
+                                CandidateMetadataStatus.Failed(entry.outcome.orEmpty())
+                            },
+                    ),
+            )
+        }
+
+        SdkmanTransaction.SelfUpdate -> {
+            copy(
+                sdkmanStatus =
+                    sdkmanStatus.copy(
+                        selfUpdateStatus =
+                            when {
+                                entry.status != OperationStatus.Succeeded -> {
+                                    SdkmanSelfUpdateStatus.Failed(entry.outcome.orEmpty())
+                                }
+
+                                entry.outcome == SDKMAN_UPDATED_OUTCOME -> {
+                                    SdkmanSelfUpdateStatus.Updated
+                                }
+
+                                else -> {
+                                    SdkmanSelfUpdateStatus.UpToDate
+                                }
+                            },
+                    ),
+            )
+        }
+
+        is SdkmanTransaction.Install,
+        is SdkmanTransaction.BatchInstall,
+        is SdkmanTransaction.SnapshotRestore,
+        is SdkmanTransaction.ToolchainActivation,
+        is SdkmanTransaction.UpdateActivation,
+        is SdkmanTransaction.Uninstall,
+        is SdkmanTransaction.BatchUninstall,
+        is SdkmanTransaction.SetDefault,
+        is SdkmanTransaction.CleanLocalOnly,
+        -> {
+            this
+        }
+    }
 
 private fun ZephyrUiState.Ready.withBatchProgress(entry: OperationJournalEntry): ZephyrUiState.Ready {
     val stepsByIndex = entry.steps.associateBy(OperationStep::index)
@@ -1635,11 +1895,22 @@ private fun ZephyrUiState.Ready.withBatchProgress(entry: OperationJournalEntry):
             )
         }
 
-        else -> {
+        is SdkmanTransaction.Install,
+        is SdkmanTransaction.Uninstall,
+        is SdkmanTransaction.SetDefault,
+        is SdkmanTransaction.CleanLocalOnly,
+        SdkmanTransaction.RefreshMetadata,
+        SdkmanTransaction.SelfUpdate,
+        -> {
             this
         }
     }
 }
+
+private fun failureDetail(
+    failure: Throwable,
+    fallback: String = "unexpected error",
+): String = failure.message?.takeIf(String::isNotBlank) ?: fallback
 
 private fun ZephyrUiState.Ready.isEligibleLocalOnlyCleanup(transaction: SdkmanTransaction.CleanLocalOnly): Boolean {
     val eligible = trustedCleanupVersions(transaction.candidate)

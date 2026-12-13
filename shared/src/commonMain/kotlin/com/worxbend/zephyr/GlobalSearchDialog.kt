@@ -36,6 +36,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
@@ -43,6 +44,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -66,9 +68,9 @@ internal fun GlobalSearchDialog(
     onSwitchMode: ((SearchOverlayMode) -> Unit)? = null,
 ) {
     var query by remember { mutableStateOf("") }
+    val allItems = remember(state.candidates, state.catalog) { buildGlobalSearchIndex(state.candidates, state.catalog) }
     val index =
-        remember(state.candidates, state.catalog, mode) {
-            val allItems = buildGlobalSearchIndex(state.candidates, state.catalog)
+        remember(allItems, mode) {
             if (mode == SearchOverlayMode.CommandPalette) commandPaletteItems(allItems) else allItems
         }
     val results = remember(index, query) { searchGlobalIndex(index, query) }
@@ -112,7 +114,7 @@ internal fun GlobalSearchDialog(
                         if (event.type != KeyEventType.KeyDown) {
                             false
                         } else {
-                            val primaryModifier = event.isCtrlPressed || event.isMetaPressed
+                            val primaryModifier = !event.isAltPressed && (event.isCtrlPressed || event.isMetaPressed)
                             when {
                                 primaryModifier && event.isShiftPressed && event.key == Key.P -> {
                                     onSwitchMode?.invoke(SearchOverlayMode.CommandPalette)
@@ -169,7 +171,7 @@ internal fun GlobalSearchDialog(
                 ) {
                     Text(
                         if (mode == SearchOverlayMode.CommandPalette) "Command palette" else "Search Zephyr",
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,

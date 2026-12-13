@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.settings
 
+import com.worxbend.zephyr.InMemoryPreferences
 import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.DesiredStateSourceKind
 import com.worxbend.zephyr.domain.DesiredToolchainState
@@ -10,22 +11,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
 class AppSettingsStoreTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun loadsAndPersistsSettingsUpdates() =
-        runBlocking {
+        runTest {
             val initial =
                 AppSettings(
                     themePreference = ThemePreference.Dark,
@@ -68,22 +68,27 @@ class AppSettingsStoreTest {
                 )
             val saved = CompletableDeferred<AppSettings>()
             val repository = FakeAppSettingsRepository(initial) { saved.complete(it) }
-            val store = AppSettingsStore(repository, Dispatchers.Unconfined)
+            val store = AppSettingsStore(repository, StandardTestDispatcher(testScheduler))
+            try {
+                runCurrent()
+                assertEquals(initial, store.state.value)
 
-            assertEquals(initial, withTimeout(1_000) { store.state.first { it == initial } })
+                val updated = initial.copy(themePreference = ThemePreference.Light)
+                store.update { it.copy(themePreference = ThemePreference.Light) }
+                runCurrent()
 
-            val updated = initial.copy(themePreference = ThemePreference.Light)
-            store.update { it.copy(themePreference = ThemePreference.Light) }
-
-            assertEquals(updated, withTimeout(1_000) { saved.await() })
-            assertEquals(updated, store.state.value)
-            store.close()
+                assertEquals(updated, saved.await())
+                assertEquals(updated, store.state.value)
+            } finally {
+                store.close()
+                runCurrent()
+            }
         }
 
     @Test
     fun jvmRepositoryPersistsFavoriteSets() =
         runBlocking {
-            val preferences = MemorySettingsPreferences().node("fixture")
+            val preferences = InMemoryPreferences().node("fixture")
             try {
                 val repository = JvmAppSettingsRepository(preferences)
                 val expected =
@@ -317,6 +322,53 @@ class AppSettingsStoreTest {
             failSave = false
             store.retry()
             assertEquals(SettingsCloseResult.Saved(1), store.flushAndClose())
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun flushAndCloseTimeoutRetryRaceAtomicallyReopensAndDrainsSubsequentClose() =
+        runTest {
+            val firstSaveGate = CompletableDeferred<Unit>()
+            var failFirstSave = true
+            val saved = mutableListOf<AppSettings>()
+            val repository =
+                SuspendingAppSettingsRepository(
+                    onSave = { settings ->
+                        if (failFirstSave) {
+                            firstSaveGate.await()
+                            failFirstSave = false
+                            error("transient storage error")
+                        }
+                        saved += settings
+                    },
+                )
+            val store = AppSettingsStore(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+
+            val firstClose = async { store.flushAndClose(timeoutMillis = 50) }
+            runCurrent()
+            advanceTimeBy(50)
+            runCurrent()
+            assertIs<SettingsCloseResult.TimedOut>(firstClose.await())
+
+            // A second close before the blocked write finishes still observes the cancelled acknowledgement.
+            assertIs<SettingsCloseResult.TimedOut>(store.flushAndClose(timeoutMillis = 50))
+
+            // Completing the failed save processes the stale Request.Close and atomically reopens admission & clears closing.
+            firstSaveGate.complete(Unit)
+            runCurrent()
+            assertEquals(SettingsSaveStatus.Failed(1, 0, SettingsFailureReason.Save), store.saveStatus.value)
+
+            // Retry + fresh flushAndClose immediately after reopen must use a fresh acknowledgement and succeed.
+            store.retry()
+            val retryClose = async { store.flushAndClose(timeoutMillis = 500) }
+            runCurrent()
+            assertEquals(SettingsCloseResult.Saved(1), retryClose.await())
+            assertEquals(1, saved.size)
+            assertEquals(ThemePreference.Dark, saved.single().themePreference)
         }
 }
 

@@ -30,14 +30,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.domain.CandidateCatalogItem
-import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.JDK_VENDOR_KNOWLEDGE_VERSION
 import com.worxbend.zephyr.domain.JavaVersion
-import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.jdkVendorKnowledge
 import com.worxbend.zephyr.domain.toJavaVersion
 import com.worxbend.zephyr.features.catalog.CatalogActions
@@ -442,8 +444,12 @@ internal fun BrowseScreen(
                                             it.copy(savedJdkFilters = it.savedJdkFilters - saved)
                                         }
                                     },
+                                    modifier =
+                                        Modifier.semantics {
+                                            contentDescription = "Delete saved filter ${saved.name}"
+                                        },
                                 ) {
-                                    Text("×")
+                                    Text("×", modifier = Modifier.clearAndSetSemantics {})
                                 }
                             }
                         }
@@ -522,17 +528,11 @@ internal fun BrowseScreen(
                         items(groupVersions, key = { it.identifier }) { java ->
                             VersionRow(
                                 candidateName = "java",
-                                version =
-                                    CandidateVersion(
-                                        java.identifier,
-                                        java.isInstalled,
-                                        java.isDefault,
-                                        java.remoteAvailability,
-                                    ),
+                                version = java.toCandidateVersion(),
                                 updateTargets = updateTargets,
                                 actions = catalogActions,
                                 sdkmanHome = state.sdkmanStatus.home,
-                                isProtected = ProtectedVersion("java", java.identifier) in state.protectedVersions,
+                                isProtected = state.protectedVersions.containsTarget("java", java.identifier),
                                 onClean = onClean,
                                 onUninstall = onUninstall,
                                 cleanupEligible = java.identifier in cleanupVersions,

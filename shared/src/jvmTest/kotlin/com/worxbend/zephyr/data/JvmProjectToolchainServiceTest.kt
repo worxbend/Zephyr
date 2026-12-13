@@ -4,6 +4,7 @@ import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -56,5 +57,19 @@ class JvmProjectToolchainServiceTest {
             } finally {
                 root.toFile().deleteRecursively()
             }
+        }
+
+    @Test
+    fun convertsInvalidPathExceptionToIllegalArgumentException() =
+        runBlocking {
+            val service =
+                JvmProjectToolchainService(
+                    parsePath = { raw -> throw InvalidPathException(raw, "Illegal character") },
+                )
+            val failure =
+                assertFailsWith<IllegalArgumentException> {
+                    service.readWorkspace(ProjectWorkspaceReference("invalid:path/.sdkmanrc", "Broken"))
+                }
+            assertEquals("Project workspace path is not a valid filesystem path.", failure.message)
         }
 }

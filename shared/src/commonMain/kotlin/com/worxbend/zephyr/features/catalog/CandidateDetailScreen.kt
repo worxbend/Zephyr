@@ -21,21 +21,31 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.TerminalLaunchResult
+import com.worxbend.zephyr.data.TerminalLauncher
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.JavaVersion
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.RemoteEvidenceState
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.domain.toJavaVersion
 import com.worxbend.zephyr.features.catalog.CatalogActions
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersions
+import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun CandidateDetailScreen(
@@ -85,28 +95,45 @@ internal fun CandidateDetailScreen(
                 }
             }
         }
-        if (candidate == null || (state.detailLoadingCandidate == candidateName && state.selectedCandidate?.name != candidateName)) {
-            ZephyrProgressIndicator()
-        } else if (jdk) {
-            JdkDetailVersions(
-                candidate,
-                state.protectedVersions,
-                state.sdkmanStatus.home,
-                actions,
-                onClean,
-                onUninstall,
-                cleanupVersions,
-            )
-        } else {
-            VersionList(
-                candidate,
-                state.protectedVersions,
-                state.sdkmanStatus.home,
-                actions,
-                onClean,
-                onUninstall,
-                cleanupVersions,
-            )
+        val isLoadingCandidate =
+            state.detailLoadingCandidate == candidateName && state.selectedCandidate?.name != candidateName
+        when {
+            isLoadingCandidate -> {
+                ZephyrProgressIndicator()
+            }
+
+            candidate == null -> {
+                EmptyState(
+                    title = "Versions unavailable",
+                    text = "Refresh SDKMAN metadata to load versions for \"$candidateName\".",
+                    action = "Refresh metadata",
+                    onAction = { actions.review(SdkmanTransaction.RefreshMetadata) },
+                )
+            }
+
+            jdk -> {
+                JdkDetailVersions(
+                    candidate,
+                    state.protectedVersions,
+                    state.sdkmanStatus.home,
+                    actions,
+                    onClean,
+                    onUninstall,
+                    cleanupVersions,
+                )
+            }
+
+            else -> {
+                VersionList(
+                    candidate,
+                    state.protectedVersions,
+                    state.sdkmanStatus.home,
+                    actions,
+                    onClean,
+                    onUninstall,
+                    cleanupVersions,
+                )
+            }
         }
     }
 }
@@ -169,17 +196,11 @@ private fun JdkDetailVersions(
             items(group, key = { it.identifier }) { java ->
                 VersionRow(
                     candidateName = candidate.name,
-                    version =
-                        CandidateVersion(
-                            java.identifier,
-                            java.isInstalled,
-                            java.isDefault,
-                            java.remoteAvailability,
-                        ),
+                    version = java.toCandidateVersion(),
                     updateTargets = updateTargets,
                     actions = actions,
                     sdkmanHome = sdkmanHome,
-                    isProtected = ProtectedVersion(candidate.name, java.identifier) in protectedVersions,
+                    isProtected = protectedVersions.containsTarget(candidate.name, java.identifier),
                     cleanupEligible = java.identifier in cleanupVersions,
                     onClean = onClean,
                     onUninstall = onUninstall,
@@ -238,7 +259,7 @@ private fun VersionList(
                 updateTargets = updateTargets,
                 actions = actions,
                 sdkmanHome = sdkmanHome,
-                isProtected = ProtectedVersion(candidate.name, version.version) in protectedVersions,
+                isProtected = protectedVersions.containsTarget(candidate.name, version.version),
                 onClean = onClean,
                 onUninstall = onUninstall,
                 cleanupEligible = version.version in cleanupVersions,
@@ -261,6 +282,8 @@ internal fun VersionRow(
 ) {
     var updateMenuOpen by remember { mutableStateOf(false) }
     var terminalResult by remember(candidateName, version.version) { mutableStateOf<TerminalLaunchResult?>(null) }
+    var terminalLaunching by remember(candidateName, version.version) { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
     val clipboard = LocalAppServices.current.clipboardService
     val terminalLauncher = LocalAppServices.current.terminalLauncher
     val policy =
@@ -268,12 +291,22 @@ internal fun VersionRow(
             versionActionPolicy(version, updateTargets, sdkmanHome, isProtected, cleanupEligible)
         }
     val openTerminal = {
-        terminalResult =
+        if (!terminalLaunching) {
             if (sdkmanHome.isNullOrBlank()) {
-                TerminalLaunchResult(launched = false, message = "SDKMAN home is unavailable.")
+                terminalResult = TerminalLaunchResult(launched = false, message = "SDKMAN home is unavailable.")
             } else {
-                terminalLauncher.launch(sdkmanHome, candidateName, version.version)
+                terminalLaunching = true
+                val targetCandidate = candidateName
+                val targetVersion = version.version
+                coroutineScope.launch {
+                    try {
+                        terminalResult = terminalLauncher.launchSafely(sdkmanHome, targetCandidate, targetVersion)
+                    } finally {
+                        terminalLaunching = false
+                    }
+                }
             }
+        }
     }
     ContextActionArea(
         actions =
@@ -300,7 +333,7 @@ internal fun VersionRow(
                     add(
                         ContextAction(
                             label = "Open activated terminal",
-                            enabled = policy.terminalEnabled,
+                            enabled = policy.terminalEnabled && !terminalLaunching,
                             onClick = openTerminal,
                         ),
                     )
@@ -360,7 +393,7 @@ internal fun VersionRow(
                 if (policy.canOpenTerminal) {
                     TextButton(
                         onClick = openTerminal,
-                        enabled = policy.terminalEnabled,
+                        enabled = policy.terminalEnabled && !terminalLaunching,
                         modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight),
                     ) {
                         Text("Terminal")
@@ -457,3 +490,31 @@ private fun versionActionPolicy(
         canUninstall = version.isInstalled && !version.isDefault && !version.isConfirmedLocalOnly && !isProtected,
         canClean = cleanupEligible,
     )
+
+internal fun JavaVersion.toCandidateVersion(): CandidateVersion =
+    CandidateVersion(
+        version = identifier,
+        isInstalled = isInstalled,
+        isDefault = isDefault,
+        remoteAvailability = remoteAvailability,
+    )
+
+internal suspend fun TerminalLauncher.launchSafely(
+    sdkmanHome: String,
+    candidate: String,
+    version: String,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default,
+): TerminalLaunchResult =
+    try {
+        withContext(dispatcher) {
+            launch(sdkmanHome, candidate, version)
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        ZephyrLogger.warn("Unable to launch activated terminal for $candidate $version.", failure)
+        TerminalLaunchResult(
+            launched = false,
+            message = failure.message?.takeIf(String::isNotBlank) ?: "Unable to launch activated terminal.",
+        )
+    }

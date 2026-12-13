@@ -75,7 +75,9 @@ class JvmSdkmanRepository internal constructor(
 
     private val environment = AtomicReference<ResolvedSdkmanEnvironment?>(null)
     private val environmentLock = Any()
-    private val catalogCache = AtomicReference<List<CandidateCatalogItem>?>(null)
+    private val catalogCacheLock = Any()
+    private var catalogMutationGeneration = 0L
+    private var catalogCache: CatalogCacheEntry? = null
     private val protectedVersionsMutex = Mutex()
 
     override suspend fun detect(): SdkmanStatus =
@@ -125,12 +127,18 @@ class JvmSdkmanRepository internal constructor(
         }
         if (!result.success) {
             ZephyrLogger.warn("Unable to read SDKMAN CLI version (exit=${result.exitCode}).")
+            return null
         }
-        return result.stdout
-            .lineSequence()
-            .firstOrNull { it.contains("SDKMAN", ignoreCase = true) }
+        val rawVersion =
+            result.stdout
+                .lineSequence()
+                .firstOrNull { it.contains("SDKMAN", ignoreCase = true) }
+                ?.trim()
+                ?: result.stdout.trim().takeIf { it.isNotBlank() }
+        return rawVersion
+            ?.let(::redactErrorOutput)
             ?.trim()
-            ?: result.stdout.trim().takeIf { it.isNotBlank() }
+            ?.takeIf(String::isNotBlank)
     }
 
     override suspend fun installedCandidates(): List<Candidate> =
@@ -138,9 +146,14 @@ class JvmSdkmanRepository internal constructor(
             val sdkmanHome = resolvedEnvironment().home
             val candidatesPath = sdkmanHome / "candidates"
             if (!inspector(sdkmanHome).safeRoot()) return@withContext emptyList()
-            fileSystem
-                .listOrNull(candidatesPath)
-                .orEmpty()
+            val candidatePaths =
+                try {
+                    fileSystem.list(candidatesPath)
+                } catch (exception: IOException) {
+                    ZephyrLogger.warn("Unable to read SDKMAN candidates directory.", exception)
+                    throw IllegalStateException("Unable to read SDKMAN candidates directory.", exception)
+                }
+            candidatePaths
                 .mapNotNull { candidatePath ->
                     val metadata = fileSystem.metadataOrNull(candidatePath) ?: return@mapNotNull null
                     candidatePath.name.takeIf {
@@ -175,15 +188,20 @@ class JvmSdkmanRepository internal constructor(
         }
 
     override suspend fun catalog(refreshMetadata: Boolean): List<CandidateCatalogItem> {
-        if (!refreshMetadata) catalogCache.get()?.let { return it }
+        val initialEnv = ensureEnvironment()
+        if (!refreshMetadata) {
+            cachedCatalogItems(initialEnv.home)?.let { return it }
+        }
         if (refreshMetadata) {
             val updateOutcome = refreshCandidateMetadata()
             if (!updateOutcome.success) {
                 ZephyrLogger.warn("Continuing catalog load after metadata refresh failure (status=${updateOutcome.status}).")
             }
         }
+        val activeEnv = ensureEnvironment()
+        val loadGeneration = currentCatalogGeneration()
         val installed = installedCandidates().map { it.name }.toSet()
-        val result = ensureEnvironment().runner.run(SdkmanCommand.ListCandidates, 20.seconds)
+        val result = activeEnv.runner.run(SdkmanCommand.ListCandidates, 20.seconds)
         if (result.timedOut) {
             ZephyrLogger.warn("SDKMAN sdk list timed out (exit=${result.exitCode}).")
             throw IllegalStateException("sdk list timed out.")
@@ -193,14 +211,19 @@ class JvmSdkmanRepository internal constructor(
             val detail = redactErrorOutput(result.output).trim().ifBlank { "exit ${result.exitCode}" }
             throw IllegalStateException("sdk list failed: $detail")
         }
+        if (result.outputIncomplete || COMMAND_OUTPUT_TRUNCATED_MARKER in result.stderr) {
+            ZephyrLogger.warn("SDKMAN sdk list returned incomplete output (stdoutLength=${result.stdout.length}).")
+            throw IllegalStateException("sdk list returned incomplete output.")
+        }
         val parsed = SdkmanListParser.parseCatalog(result.stdout, installed)
         if (parsed.isEmpty()) {
             ZephyrLogger.warn("SDKMAN sdk list returned no parseable packages (stdoutLength=${result.stdout.length}).")
-            val preview = redactErrorOutput(result.stdout.take(300))
+            val preview = redactErrorOutput(result.stdout).take(300)
             throw IllegalStateException("sdk list returned no parseable packages. Output started with: $preview")
         }
-        catalogCache.set(parsed)
-        withContext(ioDispatcher) { candidateCacheStore.save(parsed) }
+        if (publishCatalogCache(activeEnv.home, loadGeneration, parsed)) {
+            withContext(ioDispatcher) { candidateCacheStore.save(parsed) }
+        }
         return parsed
     }
 
@@ -215,9 +238,9 @@ class JvmSdkmanRepository internal constructor(
 
     override suspend fun mergedCandidate(candidate: String): Candidate? {
         validateCandidate(candidate)
+        val sdkmanHome = ensureEnvironment().home
         val (localVersions, default) =
             withContext(ioDispatcher) {
-                val sdkmanHome = resolvedEnvironment().home
                 check(inspector(sdkmanHome).safeCandidate(candidate)) { "Unsafe SDKMAN candidate directory." }
                 installedVersionsFor(sdkmanHome, candidate) to defaultVersionFor(sdkmanHome, candidate)
             }
@@ -257,7 +280,7 @@ class JvmSdkmanRepository internal constructor(
             ).distinctBy { it.version }.sortedWith(versionComparator())
 
         val kind = candidateKindFor(candidate)
-        val metadata = catalogCache.get()?.firstOrNull { it.name == candidate }
+        val metadata = cachedCatalogItems(sdkmanHome)?.firstOrNull { it.name == candidate }
         val localOnly =
             merged
                 .filter { report.isTrusted && it.isInstalled && it.isConfirmedLocalOnly }
@@ -299,37 +322,71 @@ class JvmSdkmanRepository internal constructor(
         withContext(ioDispatcher) {
             val sdkmanHome = resolvedEnvironment().home
             val candidatesPath = sdkmanHome / "candidates"
+            val unsafeScriptParents =
+                REQUIRED_SDKMAN_SCRIPT_DIRS
+                    .filter { dir ->
+                        val metadata = safeMetadataOrNull(sdkmanHome / dir)
+                        metadata == null || !metadata.isDirectory || metadata.symlinkTarget != null
+                    }.toSet()
             val missingScripts =
                 REQUIRED_SDKMAN_SCRIPTS.filter { relative ->
-                    fileSystem.metadataOrNull(sdkmanHome / relative)?.let { metadata ->
-                        !metadata.isDirectory && metadata.symlinkTarget == null
-                    } != true
+                    val parentDir = relative.substringBefore('/')
+                    if (parentDir in unsafeScriptParents) return@filter true
+                    val metadata = safeMetadataOrNull(sdkmanHome / relative)
+                    metadata == null || !metadata.isRegularFile || metadata.symlinkTarget != null
                 }
             val safeCandidatesRoot = inspector(sdkmanHome).safeRoot()
-            val candidateEntries = if (safeCandidatesRoot) fileSystem.listOrNull(candidatesPath).orEmpty() else emptyList()
+            var candidatesDirectoryReadable = safeCandidatesRoot
+            val candidateEntries =
+                if (safeCandidatesRoot) {
+                    try {
+                        fileSystem.list(candidatesPath)
+                    } catch (exception: IOException) {
+                        ZephyrLogger.warn("Unable to list SDKMAN candidates directory during integrity check.", exception)
+                        candidatesDirectoryReadable = false
+                        emptyList()
+                    }
+                } else {
+                    emptyList()
+                }
             val invalidCandidates =
                 candidateEntries.filter { path ->
-                    val metadata = fileSystem.metadataOrNull(path)
+                    val metadata = safeMetadataOrNull(path)
                     !isValidCandidate(path.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null
                 }
             val validCandidates = candidateEntries - invalidCandidates.toSet()
-            val invalidVersions =
-                validCandidates.flatMap { candidatePath ->
-                    fileSystem
-                        .listOrNull(candidatePath)
-                        .orEmpty()
-                        .filter { it.name != "current" }
-                        .filter { versionPath ->
-                            val metadata = fileSystem.metadataOrNull(versionPath)
-                            !isValidVersion(versionPath.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null
-                        }.map { "${candidatePath.name}/${it.name}" }
-                }
+            val unreadableCandidates = mutableListOf<String>()
+            val invalidVersions = mutableListOf<String>()
+            validCandidates.forEach { candidatePath ->
+                val versionEntries =
+                    try {
+                        fileSystem.list(candidatePath)
+                    } catch (exception: IOException) {
+                        ZephyrLogger.warn(
+                            "Unable to list SDKMAN candidate directory ${candidatePath.name} during integrity check.",
+                            exception,
+                        )
+                        unreadableCandidates += candidatePath.name
+                        return@forEach
+                    }
+                versionEntries
+                    .filter { it.name != "current" }
+                    .filter { versionPath ->
+                        val metadata = safeMetadataOrNull(versionPath)
+                        !isValidVersion(versionPath.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null
+                    }.mapTo(invalidVersions) { "${candidatePath.name}/${it.name}" }
+            }
             val invalidDefaultLinks =
                 validCandidates.mapNotNull { candidatePath ->
                     val current = candidatePath / "current"
-                    fileSystem.metadataOrNull(current)?.let {
-                        candidatePath.name.takeIf { currentLinkTargetVersion(sdkmanHome, candidatePath, current) == null }
-                    }
+                    val hasCurrent =
+                        try {
+                            fileSystem.metadataOrNull(current) != null
+                        } catch (_: IOException) {
+                            return@mapNotNull candidatePath.name
+                        }
+                    if (!hasCurrent) return@mapNotNull null
+                    candidatePath.name.takeIf { currentLinkTargetVersion(sdkmanHome, candidatePath, current) == null }
                 }
 
             listOf(
@@ -348,13 +405,13 @@ class JvmSdkmanRepository internal constructor(
                     id = IntegrityCheckId.CandidatesDirectory,
                     title = "Candidates directory",
                     status =
-                        if (safeCandidatesRoot) {
+                        if (candidatesDirectoryReadable) {
                             IntegrityStatus.Passed
                         } else {
                             IntegrityStatus.Failed
                         },
                     detail =
-                        if (safeCandidatesRoot) {
+                        if (candidatesDirectoryReadable) {
                             "The SDKMAN candidates directory is available."
                         } else {
                             "The SDKMAN candidates directory is missing or unreadable."
@@ -367,12 +424,23 @@ class JvmSdkmanRepository internal constructor(
                     successDetail =
                         "${validCandidates.size} candidate director${if (validCandidates.size == 1) "y" else "ies"} passed validation.",
                 ),
-                integrityEntryCheck(
-                    id = IntegrityCheckId.VersionEntries,
-                    title = "Version entries",
-                    invalid = invalidVersions,
-                    successDetail = "Installed version directories use valid identifiers and do not escape through symlinks.",
-                ),
+                if (unreadableCandidates.isNotEmpty()) {
+                    IntegrityCheck(
+                        id = IntegrityCheckId.VersionEntries,
+                        title = "Version entries",
+                        status = IntegrityStatus.Failed,
+                        detail =
+                            "Unreadable candidate director${if (unreadableCandidates.size == 1) "y" else "ies"}: " +
+                                "${unreadableCandidates.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}.",
+                    )
+                } else {
+                    integrityEntryCheck(
+                        id = IntegrityCheckId.VersionEntries,
+                        title = "Version entries",
+                        invalid = invalidVersions,
+                        successDetail = "Installed version directories use valid identifiers and do not escape through symlinks.",
+                    )
+                },
                 IntegrityCheck(
                     id = IntegrityCheckId.DefaultLinks,
                     title = "Default links",
@@ -630,8 +698,12 @@ class JvmSdkmanRepository internal constructor(
     }
 
     override suspend fun refreshCandidateMetadata(): CommandOutcome {
-        catalogCache.set(null)
-        return ensureEnvironment().runner.run(SdkmanCommand.UpdateCandidateMetadata, 30.seconds).toOutcome("Candidate metadata refreshed.")
+        invalidateCatalogCache()
+        return try {
+            ensureEnvironment().runner.run(SdkmanCommand.UpdateCandidateMetadata, 30.seconds).toOutcome("Candidate metadata refreshed.")
+        } finally {
+            invalidateCatalogCache()
+        }
     }
 
     override suspend fun selfUpdate(): SdkmanSelfUpdateStatus {
@@ -664,21 +736,25 @@ class JvmSdkmanRepository internal constructor(
         version: String,
     ): CommandOutcome {
         invalidCommandInput(candidate, version)?.let { return it }
-        catalogCache.set(null)
-        val env = ensureEnvironment()
-        val target = versionPath(env.home, candidate, version)
-        when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
-            PathPostcondition.Satisfied -> return alreadySatisfied("$version is already installed.")
-            PathPostcondition.Indeterminate -> return indeterminate("The existing $version installation could not be verified safely.")
-            PathPostcondition.Unsatisfied -> Unit
+        invalidateCatalogCache()
+        return try {
+            val env = ensureEnvironment()
+            val target = versionPath(env.home, candidate, version)
+            when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
+                PathPostcondition.Satisfied -> return alreadySatisfied("$version is already installed.")
+                PathPostcondition.Indeterminate -> return indeterminate("The existing $version installation could not be verified safely.")
+                PathPostcondition.Unsatisfied -> Unit
+            }
+            val result = env.runner.run(SdkmanCommand.Install(candidate, version), 10.minutes)
+            val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target) }
+            result.verifiedOutcome(
+                postcondition = postcondition,
+                successMessage = "Installed $version.",
+                missingMessage = "SDKMAN finished, but $version is not installed.",
+            )
+        } finally {
+            invalidateCatalogCache()
         }
-        val result = env.runner.run(SdkmanCommand.Install(candidate, version), 10.minutes)
-        val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target) }
-        return result.verifiedOutcome(
-            postcondition = postcondition,
-            successMessage = "Installed $version.",
-            missingMessage = "SDKMAN finished, but $version is not installed.",
-        )
     }
 
     override suspend fun uninstall(
@@ -693,20 +769,24 @@ class JvmSdkmanRepository internal constructor(
         if (ProtectedVersion(candidate, version) in protectedVersions()) {
             return CommandOutcome(false, "Unpin $version before uninstalling it.")
         }
-        catalogCache.set(null)
-        val target = versionPath(env.home, candidate, version)
-        when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
-            PathPostcondition.Unsatisfied -> return alreadySatisfied("$version is already absent.")
-            PathPostcondition.Indeterminate -> return indeterminate("The $version installation could not be verified safely.")
-            PathPostcondition.Satisfied -> Unit
+        invalidateCatalogCache()
+        return try {
+            val target = versionPath(env.home, candidate, version)
+            when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
+                PathPostcondition.Unsatisfied -> return alreadySatisfied("$version is already absent.")
+                PathPostcondition.Indeterminate -> return indeterminate("The $version installation could not be verified safely.")
+                PathPostcondition.Satisfied -> Unit
+            }
+            val result = env.runner.run(SdkmanCommand.Uninstall(candidate, version), 2.minutes)
+            val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }
+            result.verifiedOutcome(
+                postcondition = postcondition,
+                successMessage = "Uninstalled $version.",
+                missingMessage = "SDKMAN finished, but $version is still installed.",
+            )
+        } finally {
+            invalidateCatalogCache()
         }
-        val result = env.runner.run(SdkmanCommand.Uninstall(candidate, version), 2.minutes)
-        val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }
-        return result.verifiedOutcome(
-            postcondition = postcondition,
-            successMessage = "Uninstalled $version.",
-            missingMessage = "SDKMAN finished, but $version is still installed.",
-        )
     }
 
     override suspend fun setDefault(
@@ -772,32 +852,36 @@ class JvmSdkmanRepository internal constructor(
         if (eligible.any { it !in localOnlyVersions }) {
             return CommandOutcome(false, "Only versions confirmed as local-only can be cleaned.")
         }
+        invalidateCatalogCache()
         val outcomes = mutableListOf<CommandOutcome>()
-        eligible.forEach { version ->
-            val target = versionPath(env.home, candidate, version)
-            when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
-                PathPostcondition.Unsatisfied -> {
-                    outcomes += alreadySatisfied("$version is already absent.")
-                    return@forEach
-                }
+        try {
+            eligible.forEach { version ->
+                val target = versionPath(env.home, candidate, version)
+                when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
+                    PathPostcondition.Unsatisfied -> {
+                        outcomes += alreadySatisfied("$version is already absent.")
+                        return@forEach
+                    }
 
-                PathPostcondition.Indeterminate -> {
-                    outcomes += indeterminate("The $version installation could not be verified safely.")
-                    return@forEach
-                }
+                    PathPostcondition.Indeterminate -> {
+                        outcomes += indeterminate("The $version installation could not be verified safely.")
+                        return@forEach
+                    }
 
-                PathPostcondition.Satisfied -> {}
+                    PathPostcondition.Satisfied -> {}
+                }
+                val result = env.runner.run(SdkmanCommand.Uninstall(candidate, version), 2.minutes)
+                val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }
+                outcomes +=
+                    result.verifiedOutcome(
+                        postcondition = postcondition,
+                        successMessage = "Cleaned $version.",
+                        missingMessage = "$version is still installed after cleanup.",
+                    )
             }
-            val result = env.runner.run(SdkmanCommand.Uninstall(candidate, version), 2.minutes)
-            val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }
-            outcomes +=
-                result.verifiedOutcome(
-                    postcondition = postcondition,
-                    successMessage = "Cleaned $version.",
-                    missingMessage = "$version is still installed after cleanup.",
-                )
+        } finally {
+            invalidateCatalogCache()
         }
-        catalogCache.set(null)
         val unsuccessful = outcomes.filterNot { it.success }
         return when {
             unsuccessful.isNotEmpty() -> {
@@ -895,7 +979,7 @@ class JvmSdkmanRepository internal constructor(
         }
         return SdkmanListParser.parseVersionsReport(
             output = result.stdout,
-            outputTruncated = COMMAND_OUTPUT_TRUNCATED_MARKER in result.stderr,
+            outputTruncated = result.outputIncomplete || COMMAND_OUTPUT_TRUNCATED_MARKER in result.stderr,
         )
     }
 
@@ -936,9 +1020,15 @@ class JvmSdkmanRepository internal constructor(
         validateCandidate(candidate)
         if (!inspector(sdkmanHome).safeCandidate(candidate)) return emptyList()
         val candidatePath = sdkmanHome / "candidates" / candidate
-        return fileSystem
-            .listOrNull(candidatePath)
-            .orEmpty()
+        if (fileSystem.metadataOrNull(candidatePath) == null) return emptyList()
+        val versionPaths =
+            try {
+                fileSystem.list(candidatePath)
+            } catch (exception: IOException) {
+                ZephyrLogger.warn("Unable to read installed versions for $candidate.", exception)
+                throw IllegalStateException("Unable to read installed versions for $candidate.", exception)
+            }
+        return versionPaths
             .mapNotNull { versionPath ->
                 val metadata = fileSystem.metadataOrNull(versionPath) ?: return@mapNotNull null
                 versionPath.name.takeIf {
@@ -1069,8 +1159,50 @@ class JvmSdkmanRepository internal constructor(
 
     private fun refreshEnvironment(): ResolvedSdkmanEnvironment =
         synchronized(environmentLock) {
+            val previousHome = environment.get()?.home
             val home = locateHome()
-            ResolvedSdkmanEnvironment(home, commandRunnerFactory(home)).also(environment::set)
+            val resolved = ResolvedSdkmanEnvironment(home, commandRunnerFactory(home))
+            environment.set(resolved)
+            if (previousHome != null && previousHome != home) {
+                invalidateCatalogCache()
+            }
+            resolved
+        }
+
+    private fun currentCatalogGeneration(): Long = synchronized(catalogCacheLock) { catalogMutationGeneration }
+
+    private fun cachedCatalogItems(home: Path): List<CandidateCatalogItem>? =
+        synchronized(catalogCacheLock) {
+            catalogCache
+                ?.takeIf { it.home == home && it.generation == catalogMutationGeneration }
+                ?.items
+        }
+
+    private fun publishCatalogCache(
+        home: Path,
+        expectedGeneration: Long,
+        items: List<CandidateCatalogItem>,
+    ): Boolean =
+        synchronized(catalogCacheLock) {
+            if (catalogMutationGeneration != expectedGeneration || environment.get()?.home != home) {
+                return false
+            }
+            catalogCache = CatalogCacheEntry(home = home, generation = expectedGeneration, items = items)
+            true
+        }
+
+    private fun invalidateCatalogCache() {
+        synchronized(catalogCacheLock) {
+            catalogMutationGeneration += 1L
+            catalogCache = null
+        }
+    }
+
+    private fun safeMetadataOrNull(path: Path): okio.FileMetadata? =
+        try {
+            fileSystem.metadataOrNull(path)
+        } catch (_: IOException) {
+            null
         }
 
     private fun resolvedEnvironment(): ResolvedSdkmanEnvironment {
@@ -1190,6 +1322,12 @@ class JvmSdkmanRepository internal constructor(
     private data class ResolvedSdkmanEnvironment(
         val home: Path,
         val runner: SdkmanCommandRunner,
+    )
+
+    private data class CatalogCacheEntry(
+        val home: Path,
+        val generation: Long,
+        val items: List<CandidateCatalogItem>,
     )
 
     private data class SiblingSizeEstimate(
@@ -1366,6 +1504,7 @@ private const val STORAGE_SCAN_CANCELLATION_CHECK_INTERVAL = 256
 private const val COMMAND_OUTPUT_TRUNCATED_MARKER = "Command output was truncated."
 private const val MAX_INTEGRITY_DETAIL_ITEMS = 5
 private val SDKMAN_READ_TIMEOUT = 8.seconds
+private val REQUIRED_SDKMAN_SCRIPT_DIRS = listOf("bin", "src")
 private val REQUIRED_SDKMAN_SCRIPTS =
     listOf(
         "bin/sdkman-init.sh",
@@ -1378,7 +1517,17 @@ private val REQUIRED_SDKMAN_SCRIPTS =
         "src/sdkman-selfupdate.sh",
     )
 
-private fun defaultSdkmanHome(): Path {
-    val configured = System.getenv("SDKMAN_DIR")?.takeIf { it.isNotBlank() }
-    return (configured ?: "${System.getProperty("user.home")}/.sdkman").toPath()
+internal fun resolveDefaultSdkmanHome(
+    sdkmanDir: String? = System.getenv("SDKMAN_DIR"),
+    userHome: String? = System.getProperty("user.home"),
+): Path {
+    val configured = sdkmanDir?.takeIf(String::isNotBlank)
+    if (configured != null) return configured.toPath()
+    val resolvedUserHome =
+        requireNotNull(userHome?.takeIf(String::isNotBlank)) {
+            "Unable to determine SDKMAN home directory because user.home is unavailable."
+        }
+    return "$resolvedUserHome/.sdkman".toPath()
 }
+
+private fun defaultSdkmanHome(): Path = resolveDefaultSdkmanHome()

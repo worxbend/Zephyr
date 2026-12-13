@@ -1,6 +1,6 @@
 package com.worxbend.zephyr.application.operation
 
-import com.worxbend.zephyr.data.SdkmanRepository
+import com.worxbend.zephyr.data.SdkmanCommandExecutor
 import com.worxbend.zephyr.domain.CommandOutcome
 import com.worxbend.zephyr.domain.CommandOutcomeStatus
 import com.worxbend.zephyr.domain.OperationStepStatus
@@ -15,7 +15,7 @@ internal const val SDKMAN_UPDATED_OUTCOME = "SDKMAN was updated."
 
 /** Executes one durable plan step; never retries a mutation or performs presentation refreshes. */
 internal class OperationExecution(
-    private val repository: SdkmanRepository,
+    private val executor: SdkmanCommandExecutor,
 ) {
     suspend fun execute(
         transaction: SdkmanTransaction,
@@ -24,24 +24,24 @@ internal class OperationExecution(
         try {
             when (command.action) {
                 SdkmanCommandAction.Install -> {
-                    repository.install(requireNotNull(command.candidate), requireNotNull(command.version))
+                    executor.install(requireNotNull(command.candidate), requireNotNull(command.version))
                 }
 
                 SdkmanCommandAction.Uninstall -> {
                     if (transaction is SdkmanTransaction.CleanLocalOnly) {
                         // Singleton calls retain each receipt while keeping repository evidence/default/protection checks.
-                        repository.cleanLocalOnly(requireNotNull(command.candidate), listOf(requireNotNull(command.version)))
+                        executor.cleanLocalOnly(requireNotNull(command.candidate), listOf(requireNotNull(command.version)))
                     } else {
-                        repository.uninstall(requireNotNull(command.candidate), requireNotNull(command.version))
+                        executor.uninstall(requireNotNull(command.candidate), requireNotNull(command.version))
                     }
                 }
 
                 SdkmanCommandAction.SetDefault -> {
-                    repository.setDefault(requireNotNull(command.candidate), requireNotNull(command.version))
+                    executor.setDefault(requireNotNull(command.candidate), requireNotNull(command.version))
                 }
 
                 SdkmanCommandAction.UpdateMetadata -> {
-                    repository.refreshCandidateMetadata()
+                    executor.refreshCandidateMetadata()
                 }
 
                 SdkmanCommandAction.SelfUpdate -> {
@@ -57,7 +57,7 @@ internal class OperationExecution(
         }
 
     private suspend fun executeSelfUpdate(): CommandOutcome =
-        when (val result = repository.selfUpdate()) {
+        when (val result = executor.selfUpdate()) {
             SdkmanSelfUpdateStatus.NotChecked -> {
                 CommandOutcome(
                     success = false,

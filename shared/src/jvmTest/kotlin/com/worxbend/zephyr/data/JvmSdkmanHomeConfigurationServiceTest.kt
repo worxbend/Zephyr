@@ -1,9 +1,9 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.InMemoryPreferences
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.prefs.Preferences
 import kotlin.io.path.createDirectories
 import kotlin.io.path.createFile
 import kotlin.io.path.deleteRecursively
@@ -19,7 +19,7 @@ class JvmSdkmanHomeConfigurationServiceTest {
     fun validatesRequiredSdkmanStructureBeforePersisting() =
         runBlocking {
             val directory = Files.createTempDirectory("zephyr-sdkman-home")
-            val preferences = Preferences.userRoot().node("/com/worxbend/zephyr/tests/home-${System.nanoTime()}")
+            val preferences = InMemoryPreferences()
             try {
                 val invalid = JvmSdkmanHomeConfigurationService(preferences) { directory }
                 assertFalse(invalid.chooseAndSave()!!.success)
@@ -35,8 +35,6 @@ class JvmSdkmanHomeConfigurationServiceTest {
                 invalid.clear()
                 assertEquals(null, invalid.configuredPath())
             } finally {
-                preferences.removeNode()
-                Preferences.userRoot().flush()
                 directory.deleteRecursively()
             }
         }
@@ -71,6 +69,15 @@ class JvmSdkmanHomeConfigurationServiceTest {
             symlinkedCandidatesHome.resolve("bin/sdkman-init.sh").createFile()
             Files.createSymbolicLink(symlinkedCandidatesHome.resolve("candidates"), outsideCandidates)
             assertNotNull(validateSdkmanHome(symlinkedCandidatesHome), "Expected symlinked candidates directory to be rejected")
+
+            // Case 4: symlinked src directory
+            val outsideSrc = outside.resolve("src").createDirectories()
+            val symlinkedSrcHome = root.resolve("symlink-src").createDirectories()
+            symlinkedSrcHome.resolve("bin").createDirectories()
+            symlinkedSrcHome.resolve("bin/sdkman-init.sh").createFile()
+            symlinkedSrcHome.resolve("candidates").createDirectories()
+            Files.createSymbolicLink(symlinkedSrcHome.resolve("src"), outsideSrc)
+            assertNotNull(validateSdkmanHome(symlinkedSrcHome), "Expected symlinked src directory to be rejected")
         } finally {
             root.deleteRecursively()
         }
@@ -79,7 +86,7 @@ class JvmSdkmanHomeConfigurationServiceTest {
     @Test
     fun ignoresInvalidPersistedAndEnvironmentSdkmanPaths() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             preferences.values["custom-sdkman-home"] = "invalid\u0000path"
             val service = JvmSdkmanHomeConfigurationService(preferences) { null }
             assertEquals(null, service.configuredPath())

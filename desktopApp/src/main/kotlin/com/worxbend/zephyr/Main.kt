@@ -25,6 +25,7 @@ import com.worxbend.zephyr.data.createProxyConfigurationService
 import com.worxbend.zephyr.data.createSdkmanHomeConfigurationService
 import com.worxbend.zephyr.data.createSdkmanRepository
 import com.worxbend.zephyr.data.createTerminalLauncher
+import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.runtime.AppPolicyCoordinator
 import com.worxbend.zephyr.runtime.AppRuntime
 import com.worxbend.zephyr.settings.AppSettingsStore
@@ -43,79 +44,93 @@ private data class CloseAttempt(
 
 fun main() {
     val runtime = createRuntime()
-    application {
-        var closeAttempt by remember { mutableStateOf<CloseAttempt?>(null) }
-        var closeInProgress by remember { mutableStateOf(false) }
-        var closeFailure by remember { mutableStateOf<String?>(null) }
+    try {
+        application {
+            var closeAttempt by remember { mutableStateOf<CloseAttempt?>(null) }
+            var closeInProgress by remember { mutableStateOf(false) }
+            var closeFailure by remember { mutableStateOf<String?>(null) }
 
-        fun requestClose(retry: Boolean = false) {
-            if (closeInProgress) return
-            closeInProgress = true
-            closeFailure = null
-            closeAttempt = CloseAttempt(token = (closeAttempt?.token ?: 0) + 1, retry = retry)
-        }
-
-        Window(
-            onCloseRequest = { requestClose(retry = closeAttempt != null) },
-            state = remember { WindowState(width = 1280.dp, height = 820.dp) },
-            title = "Zephyr",
-        ) {
-            LaunchedEffect(window) { window.minimumSize = Dimension(800, 600) }
-            val currentSettings by runtime.settings.state.collectAsState()
-            var systemDarkTheme by remember { mutableStateOf(false) }
-            var systemReducedMotion by remember { mutableStateOf(false) }
-            LaunchedEffect(Unit) {
-                systemDarkTheme = isSystemDarkMode()
-                systemReducedMotion = isSystemReducedMotion()
+            fun requestClose(retry: Boolean = false) {
+                if (closeInProgress) return
+                closeInProgress = true
+                closeFailure = null
+                closeAttempt = CloseAttempt(token = (closeAttempt?.token ?: 0) + 1, retry = retry)
             }
-            val darkTheme =
-                when (currentSettings.themePreference) {
-                    ThemePreference.System -> systemDarkTheme
-                    ThemePreference.Light -> false
-                    ThemePreference.Dark -> true
+
+            Window(
+                onCloseRequest = { requestClose(retry = closeAttempt != null) },
+                state = remember { WindowState(width = 1280.dp, height = 820.dp) },
+                title = "Zephyr",
+            ) {
+                LaunchedEffect(window) { window.minimumSize = Dimension(800, 600) }
+                val currentSettings by runtime.settings.state.collectAsState()
+                var systemDarkTheme by remember { mutableStateOf(false) }
+                var systemReducedMotion by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    systemDarkTheme = isSystemDarkMode()
+                    systemReducedMotion = isSystemReducedMotion()
                 }
-            val activeAttempt = closeAttempt
-            if (activeAttempt != null) {
-                LaunchedEffect(activeAttempt) {
-                    try {
-                        when (runtime.requestClose(retry = activeAttempt.retry)) {
-                            is SettingsCloseResult.Saved -> {
-                                exitApplication()
-                            }
+                val darkTheme =
+                    when (currentSettings.themePreference) {
+                        ThemePreference.System -> systemDarkTheme
+                        ThemePreference.Light -> false
+                        ThemePreference.Dark -> true
+                    }
+                val activeAttempt = closeAttempt
+                if (activeAttempt != null) {
+                    LaunchedEffect(activeAttempt) {
+                        try {
+                            when (runtime.requestClose(retry = activeAttempt.retry)) {
+                                is SettingsCloseResult.Saved -> {
+                                    exitApplication()
+                                }
 
-                            is SettingsCloseResult.Failed -> {
-                                closeFailure = "Settings have not been durably saved."
-                            }
+                                is SettingsCloseResult.Failed -> {
+                                    closeFailure = "Settings have not been durably saved."
+                                }
 
-                            is SettingsCloseResult.TimedOut -> {
-                                closeFailure = "Settings shutdown timed out; saving may still be in progress."
+                                is SettingsCloseResult.TimedOut -> {
+                                    closeFailure = "Settings shutdown timed out; saving may still be in progress."
+                                }
                             }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            ZephyrLogger.error("Graceful application shutdown failed.", failure)
+                            closeFailure =
+                                failure.message?.takeIf(String::isNotBlank)
+                                    ?: "Task shutdown or receipt persistence was not acknowledged."
+                        } finally {
+                            closeInProgress = false
                         }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        closeFailure = "Task shutdown or receipt persistence was not acknowledged."
-                    } finally {
-                        closeInProgress = false
+                    }
+                    AppShutdownScreen(
+                        failure = closeFailure,
+                        onRetry = { requestClose(retry = true) },
+                        onExitWithoutAcknowledgement = {
+                            runtime.closeBestEffort()
+                            exitApplication()
+                        },
+                        darkTheme = darkTheme,
+                        density = currentSettings.uiDensity,
+                        textScale = currentSettings.textScale,
+                        reducedMotion = currentSettings.motionPreference.reducesMotion(systemReducedMotion),
+                    )
+                } else {
+                    CompositionLocalProvider(LocalAppServices provides runtime.services) {
+                        App(
+                            viewModel = runtime.viewModel,
+                            settingsStore = runtime.settings,
+                            systemDarkMode = systemDarkTheme,
+                            systemReducedMotion = systemReducedMotion,
+                        )
                     }
                 }
-                AppShutdownScreen(
-                    failure = closeFailure,
-                    onRetry = { requestClose(retry = true) },
-                    onExitWithoutAcknowledgement = {
-                        runtime.closeBestEffort()
-                        exitApplication()
-                    },
-                    darkTheme = darkTheme,
-                    density = currentSettings.uiDensity,
-                    textScale = currentSettings.textScale,
-                    reducedMotion = currentSettings.motionPreference.reducesMotion(systemReducedMotion),
-                )
-            } else {
-                CompositionLocalProvider(LocalAppServices provides runtime.services) {
-                    App(runtime.viewModel, runtime.settings)
-                }
             }
+        }
+    } finally {
+        if (!runtime.isClosed) {
+            runtime.closeBestEffort()
         }
     }
 }
@@ -123,9 +138,15 @@ fun main() {
 /** The only production assembly point; common code receives ports, never adapter factories. */
 private fun createRuntime(): AppRuntime {
     val settings = AppSettingsStore(createAppSettingsRepository())
+    val proxyConfigurationService = createProxyConfigurationService()
+    val sdkmanHomeConfigurationService = createSdkmanHomeConfigurationService()
     val viewModel =
         ZephyrViewModel(
-            repository = createSdkmanRepository(),
+            repository =
+                createSdkmanRepository(
+                    proxyConfigurationService = proxyConfigurationService,
+                    sdkmanHomeConfigurationService = sdkmanHomeConfigurationService,
+                ),
             journalExporter = createOperationJournalExporter(),
             diagnosticsExporter = createDiagnosticsExporter(),
             operationStore = createOperationStore(),
@@ -138,8 +159,8 @@ private fun createRuntime(): AppRuntime {
             terminalLauncher = createTerminalLauncher(),
             projectToolchainService = createProjectToolchainService(),
             environmentSnapshotService = createEnvironmentSnapshotService(),
-            proxyConfigurationService = createProxyConfigurationService(),
-            sdkmanHomeConfigurationService = createSdkmanHomeConfigurationService(),
+            proxyConfigurationService = proxyConfigurationService,
+            sdkmanHomeConfigurationService = sdkmanHomeConfigurationService,
             portablePreferencesService = createPortablePreferencesService(),
         )
     val policies = AppPolicyCoordinator(viewModel.state, settings, createDesktopNotificationService(), viewModel::refreshMetadataIfIdle)

@@ -13,8 +13,6 @@ object SdkmanListParser {
     private val installLine = Regex("""sdk\s+install\s+([a-zA-Z0-9._-]+)""")
     private val url = Regex("""https?://\S+""")
     private val parens = Regex("""\(([^)]+)\)""")
-    private val candidateHeader = Regex("""^(.+?)\s{2,}(https?://\S+)\s*$""")
-    private val versionToken = Regex("""^[A-Za-z0-9][A-Za-z0-9._+-]*(-[A-Za-z0-9._+-]+)?$""")
 
     fun parseCatalog(
         output: String,
@@ -28,14 +26,14 @@ object SdkmanListParser {
             if (!isValidSdkmanCandidateName(name)) continue
             val block = candidateBlock(lines, index)
             val header = block.firstOrNull()?.trim()
-            val headerMatch = header?.let { candidateHeader.find(it) }
-            val title = headerMatch?.groupValues?.get(1)?.trim() ?: header
+            val headerMatch = header?.let(::parseCandidateHeader)
+            val title = headerMatch?.title ?: header
             val description =
                 block
                     .drop(1)
                     .filterNot { it.trim().startsWith("$") }
                     .joinToString(" ") { it.trim() }
-                    .replace(Regex("""\s+"""), " ")
+                    .replace(whitespace, " ")
                     .ifBlank { null }
 
             val kind = candidateKindFor(name)
@@ -47,7 +45,7 @@ object SdkmanListParser {
                         .map { it.groupValues[1] }
                         .firstOrNull { value -> value.any(Char::isDigit) && !value.startsWith("http") }
                 }
-            val website = headerMatch?.groupValues?.get(2)?.trimEnd('.') ?: header?.let { url.find(it)?.value?.trimEnd('.') }
+            val website = headerMatch?.websiteUrl?.trimEnd('.') ?: header?.let { url.find(it)?.value?.trimEnd('.') }
             val display =
                 if (kind == CandidateKind.Jdk) {
                     "JDK"
@@ -109,21 +107,25 @@ object SdkmanListParser {
         val rejectedRows = mutableListOf<String>()
         var hasVersionSection = false
         var hasPipeHeader = false
-        var pipeIdentifierColumnIndex: Int? = null
+        var pipeHeaderLayout: PipeHeaderLayout? = null
         var hasLooseLegend = false
         var structuralBoundaries = 0
+        var hasTrailingStructuralBoundary = false
         output.lines().forEach { raw ->
             val line = raw.trim()
             if (line.startsWith("Available ", ignoreCase = true) && line.contains(" Versions", ignoreCase = true)) {
                 hasVersionSection = true
             }
-            if (line.startsWith("=") && line.length >= MIN_STRUCTURAL_SEPARATOR_LENGTH) {
+            if (isStructuralBoundary(line)) {
                 structuralBoundaries += 1
+                if (versions.isNotEmpty()) {
+                    hasTrailingStructuralBoundary = true
+                }
             }
-            val headerIdentifierIndex = pipeHeaderIdentifierIndex(line)
-            if (headerIdentifierIndex != null) {
+            val parsedHeader = parsePipeHeader(line)
+            if (parsedHeader != null) {
                 hasPipeHeader = true
-                pipeIdentifierColumnIndex = headerIdentifierIndex
+                pipeHeaderLayout = parsedHeader
                 return@forEach
             }
             if (isLooseLegendLine(line)) {
@@ -134,9 +136,10 @@ object SdkmanListParser {
                 return@forEach
             }
             if (line.contains('|')) {
-                val parsed = parsePipeRow(line, pipeIdentifierColumnIndex)
+                val parsed = parsePipeRow(line, pipeHeaderLayout)
                 if (parsed != null) {
                     versions[parsed.version] = parsed
+                    hasTrailingStructuralBoundary = false
                 } else if (hasPipeHeader || looksLikeRejectedVersionRow(line, emptyList())) {
                     rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
                 }
@@ -145,8 +148,11 @@ object SdkmanListParser {
                 if (loose.hasUnrecognizedTokens || looksLikeRejectedVersionRow(line, loose.versions)) {
                     rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
                 }
-                loose.versions.forEach { version ->
-                    versions[version.version] = version
+                if (loose.versions.isNotEmpty()) {
+                    loose.versions.forEach { version ->
+                        versions[version.version] = version
+                    }
+                    hasTrailingStructuralBoundary = false
                 }
             }
         }
@@ -155,7 +161,9 @@ object SdkmanListParser {
                 if (outputTruncated) add("SDKMAN output was truncated.")
                 if (!hasVersionSection) add("Version section header was not recognized.")
                 if (!hasPipeHeader && !hasLooseLegend) add("Version table structure was not recognized.")
-                if (structuralBoundaries < MIN_STRUCTURAL_BOUNDARIES) add("Version table boundary was incomplete.")
+                if (structuralBoundaries < MIN_STRUCTURAL_BOUNDARIES || (versions.isNotEmpty() && !hasTrailingStructuralBoundary)) {
+                    add("Version table boundary was incomplete.")
+                }
                 if (versions.isEmpty()) add("No version rows were recognized.")
                 if (rejectedRows.isNotEmpty()) add("${rejectedRows.size} version-like row(s) were not recognized.")
             }
@@ -169,25 +177,36 @@ object SdkmanListParser {
 
     private fun parsePipeRow(
         line: String,
-        identifierColumnIndex: Int?,
+        layout: PipeHeaderLayout?,
     ): CandidateVersion? {
         if (!line.contains('|')) return null
         val cells = line.split('|').map { it.trim() }
         if (cells.size < 2) return null
-        val resolvedIndex = identifierColumnIndex ?: cells.lastIndex
+        if (layout != null && cells.size != layout.columnCount) return null
+        val resolvedIndex = layout?.identifierIndex ?: cells.lastIndex
         val identifier = cells.getOrNull(resolvedIndex) ?: return null
         if (!isValidPipeIdentifier(identifier)) return null
-        val markerText =
-            cells
-                .filterIndexed { index, _ -> index != resolvedIndex }
-                .joinToString(" ")
-                .lowercase()
+        val normalizedUse =
+            layout
+                ?.useIndex
+                ?.let(cells::getOrNull)
+                ?.let(::normalizeMarkerCell)
+                .orEmpty()
+        val normalizedStatus =
+            layout
+                ?.statusIndex
+                ?.let(cells::getOrNull)
+                ?.let(::normalizeMarkerCell)
+                .orEmpty()
+        val isLocalOnly = normalizedStatus == "local only"
+        val isInstalled = isLocalOnly || normalizedStatus == "installed" || normalizedStatus == "local"
+        val isDefault = normalizedUse == ">>>" || normalizedUse == "current"
         return CandidateVersion(
             version = identifier,
-            isInstalled = "installed" in markerText || "local only" in markerText || "local" in markerText,
-            isDefault = ">>>" in markerText || "current" in markerText,
+            isInstalled = isInstalled,
+            isDefault = isDefault,
             remoteAvailability =
-                if ("local only" in markerText) {
+                if (isLocalOnly) {
                     RemoteAvailability.LocalOnly
                 } else {
                     RemoteAvailability.Available
@@ -268,18 +287,66 @@ object SdkmanListParser {
             lowered.startsWith("> -")
     }
 
-    private fun pipeHeaderIdentifierIndex(line: String): Int? {
+    private fun parsePipeHeader(line: String): PipeHeaderLayout? {
         if (!line.contains('|')) return null
         val cells = line.split('|').map { it.trim().lowercase() }
         if ("version" !in cells) return null
-        return cells.indexOf("identifier").takeIf { it >= 0 }
+        val identifierIndex = cells.indexOf("identifier").takeIf { it >= 0 } ?: return null
+        return PipeHeaderLayout(
+            columnCount = cells.size,
+            identifierIndex = identifierIndex,
+            useIndex = cells.indexOf("use").takeIf { it >= 0 },
+            statusIndex = cells.indexOf("status").takeIf { it >= 0 },
+        )
+    }
+
+    private fun isStructuralBoundary(line: String): Boolean = line.length >= MIN_STRUCTURAL_SEPARATOR_LENGTH && line.all { it == '=' }
+
+    private fun normalizeMarkerCell(value: String): String =
+        value
+            .trim()
+            .replace(whitespace, " ")
+            .lowercase()
+
+    private fun parseCandidateHeader(header: String): ParsedCandidateHeader? {
+        val trimmed = header.trim()
+        if (trimmed.isEmpty()) return null
+        var urlStart = trimmed.length
+        while (urlStart > 0 && !trimmed[urlStart - 1].isWhitespace()) {
+            urlStart -= 1
+        }
+        val candidateUrl = trimmed.substring(urlStart)
+        val hasValidScheme =
+            (candidateUrl.startsWith("https://") && candidateUrl.length > "https://".length) ||
+                (candidateUrl.startsWith("http://") && candidateUrl.length > "http://".length)
+        if (!hasValidScheme) return null
+        var titleEnd = urlStart
+        while (titleEnd > 0 && trimmed[titleEnd - 1].isWhitespace()) {
+            titleEnd -= 1
+        }
+        if (urlStart - titleEnd < 2 || titleEnd == 0) return null
+        return ParsedCandidateHeader(
+            title = trimmed.substring(0, titleEnd),
+            websiteUrl = candidateUrl,
+        )
     }
 
     private fun isValidPipeIdentifier(value: String): Boolean =
-        value.matches(versionToken) &&
-            isValidSdkmanVersion(value) &&
+        isValidSdkmanVersion(value) &&
             value.any(Char::isDigit) &&
             value.lowercase() !in nonVersionTokens
+
+    private data class PipeHeaderLayout(
+        val columnCount: Int,
+        val identifierIndex: Int,
+        val useIndex: Int?,
+        val statusIndex: Int?,
+    )
+
+    private data class ParsedCandidateHeader(
+        val title: String,
+        val websiteUrl: String,
+    )
 
     private data class LooseRowParseResult(
         val versions: List<CandidateVersion>,
@@ -307,8 +374,7 @@ object SdkmanListParser {
     private fun isLooseVersionToken(token: String): Boolean {
         val normalized = token.trim()
         val lowered = normalized.lowercase()
-        return normalized.matches(versionToken) &&
-            isValidSdkmanVersion(normalized) &&
+        return isValidSdkmanVersion(normalized) &&
             normalized.any(Char::isDigit) &&
             lowered !in nonVersionTokens &&
             normalized.firstOrNull()?.isDigit() == true &&

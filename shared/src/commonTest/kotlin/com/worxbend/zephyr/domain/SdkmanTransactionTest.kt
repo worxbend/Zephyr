@@ -76,4 +76,20 @@ class SdkmanTransactionTest {
             )
         }
     }
+
+    @Test
+    fun installThenDefaultPlansRejectConflictingDefaultsForSameCandidate() {
+        val conflicting =
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "17-tem"),
+            )
+
+        assertFailsWith<IllegalArgumentException> {
+            SdkmanTransaction.SnapshotRestore(conflicting)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SdkmanTransaction.ToolchainActivation("Backend", conflicting)
+        }
+    }
 }

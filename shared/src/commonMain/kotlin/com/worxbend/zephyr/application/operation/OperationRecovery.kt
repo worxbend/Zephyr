@@ -1,7 +1,7 @@
 package com.worxbend.zephyr.application.operation
 
 import com.worxbend.zephyr.data.CommandSatisfaction
-import com.worxbend.zephyr.data.SdkmanRepository
+import com.worxbend.zephyr.data.SdkmanPostconditionVerifier
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus
 import com.worxbend.zephyr.domain.OperationStep
@@ -13,7 +13,7 @@ import kotlinx.coroutines.CancellationException
 
 /** Evidence reconciliation only. The coordinator supplies exclusive lifecycle ownership. */
 internal class OperationRecovery(
-    private val repository: SdkmanRepository,
+    private val verifier: SdkmanPostconditionVerifier,
     private val clock: () -> Long,
 ) {
     suspend fun reconcileAfterRestart(entry: OperationJournalEntry): OperationJournalEntry = reconcile(entry, ReconciliationMode.Restart)
@@ -24,96 +24,117 @@ internal class OperationRecovery(
         entry: OperationJournalEntry,
         mode: ReconciliationMode,
     ): OperationJournalEntry {
-        val steps = entry.steps.map { step -> reconcileStep(step, mode) }
+        val steps = entry.steps.map { step -> reconcileStep(step, entry.startedAtEpochMillis, mode) }
         return summarizeReconciliation(entry, steps, mode)
     }
 
     private suspend fun reconcileStep(
         step: OperationStep,
+        startedAtEpochMillis: Long,
         mode: ReconciliationMode,
     ): OperationStep {
-        val preserveUnchecked =
-            step.status == OperationStepStatus.Succeeded ||
-                (
-                    mode == ReconciliationMode.Restart &&
-                        (step.status == OperationStepStatus.Failed || step.status == OperationStepStatus.Skipped)
-                ) ||
-                (step.status == OperationStepStatus.Failed && !step.command.action.isPostconditionVerifiable())
-        if (preserveUnchecked) return step
+        if (shouldPreserveUnchecked(step, mode)) return step
 
         return when (safeCommandSatisfaction(step.command)) {
             CommandSatisfaction.Satisfied -> {
                 step.copy(
                     status = OperationStepStatus.Succeeded,
                     outcome = "Verified from current SDKMAN state.",
-                    completedAtEpochMillis = step.completedAtEpochMillis ?: clock(),
+                    completedAtEpochMillis = step.completedAtEpochMillis ?: clampedNow(startedAtEpochMillis),
                 )
             }
 
             CommandSatisfaction.Unsatisfied -> {
-                when (step.status) {
-                    OperationStepStatus.Failed,
-                    OperationStepStatus.Skipped,
-                    -> {
-                        step
-                    }
-
-                    OperationStepStatus.Pending -> {
-                        step.copy(
-                            status = OperationStepStatus.Pending,
-                            outcome = "Current SDKMAN state does not satisfy this step.",
-                            completedAtEpochMillis = null,
-                        )
-                    }
-
-                    OperationStepStatus.Running,
-                    OperationStepStatus.Interrupted,
-                    OperationStepStatus.Indeterminate,
-                    OperationStepStatus.Succeeded,
-                    -> {
-                        step.copy(
-                            status = OperationStepStatus.Interrupted,
-                            outcome = "Current SDKMAN state does not satisfy this step.",
-                            completedAtEpochMillis = null,
-                        )
-                    }
-                }
+                reconcileUnsatisfiedStep(step)
             }
 
             CommandSatisfaction.Indeterminate -> {
-                when (step.status) {
-                    OperationStepStatus.Failed,
-                    OperationStepStatus.Skipped,
-                    -> {
-                        step
-                    }
-
-                    OperationStepStatus.Indeterminate -> {
-                        step.copy(
-                            status = OperationStepStatus.Indeterminate,
-                            outcome = step.outcome ?: "Current SDKMAN state could not verify this step.",
-                        )
-                    }
-
-                    OperationStepStatus.Pending,
-                    OperationStepStatus.Running,
-                    OperationStepStatus.Interrupted,
-                    OperationStepStatus.Succeeded,
-                    -> {
-                        step.copy(
-                            status = OperationStepStatus.Indeterminate,
-                            outcome = "Current SDKMAN state could not verify this step.",
-                            completedAtEpochMillis = null,
-                        )
-                    }
-                }
+                reconcileIndeterminateStep(step)
             }
         }
     }
 
+    private fun shouldPreserveUnchecked(
+        step: OperationStep,
+        mode: ReconciliationMode,
+    ): Boolean =
+        when (step.status) {
+            OperationStepStatus.Succeeded -> {
+                true
+            }
+
+            OperationStepStatus.Failed -> {
+                mode == ReconciliationMode.Restart || !step.command.action.isPostconditionVerifiable()
+            }
+
+            OperationStepStatus.Skipped -> {
+                mode == ReconciliationMode.Restart
+            }
+
+            OperationStepStatus.Pending,
+            OperationStepStatus.Interrupted,
+            -> {
+                !step.command.action.isPostconditionVerifiable()
+            }
+
+            OperationStepStatus.Running,
+            OperationStepStatus.Indeterminate,
+            -> {
+                false
+            }
+        }
+
+    private fun reconcileUnsatisfiedStep(step: OperationStep): OperationStep =
+        when (step.status) {
+            OperationStepStatus.Pending -> {
+                step.copy(
+                    status = OperationStepStatus.Pending,
+                    outcome = UNSATISFIED_STEP_OUTCOME,
+                    completedAtEpochMillis = null,
+                )
+            }
+
+            OperationStepStatus.Running,
+            OperationStepStatus.Interrupted,
+            OperationStepStatus.Indeterminate,
+            -> {
+                step.copy(
+                    status = OperationStepStatus.Interrupted,
+                    outcome = UNSATISFIED_STEP_OUTCOME,
+                    completedAtEpochMillis = null,
+                )
+            }
+
+            else -> {
+                step
+            }
+        }
+
+    private fun reconcileIndeterminateStep(step: OperationStep): OperationStep =
+        when (step.status) {
+            OperationStepStatus.Running -> {
+                step.copy(
+                    status = OperationStepStatus.Indeterminate,
+                    outcome = INDETERMINATE_STEP_OUTCOME,
+                    completedAtEpochMillis = null,
+                )
+            }
+
+            OperationStepStatus.Indeterminate -> {
+                step.copy(
+                    status = OperationStepStatus.Indeterminate,
+                    outcome = step.outcome ?: INDETERMINATE_STEP_OUTCOME,
+                )
+            }
+
+            else -> {
+                step
+            }
+        }
+
     private suspend fun safeCommandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction =
         try {
-            repository.commandSatisfaction(command)
+            verifier.commandSatisfaction(command)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -126,113 +147,103 @@ internal class OperationRecovery(
         steps: List<OperationStep>,
         mode: ReconciliationMode,
     ): OperationJournalEntry {
-        val status =
-            when {
-                steps.all { it.status == OperationStepStatus.Succeeded } -> {
-                    OperationStatus.Succeeded
-                }
-
-                steps.any {
-                    it.status == OperationStepStatus.Interrupted || it.status == OperationStepStatus.Pending
-                } -> {
-                    OperationStatus.Interrupted
-                }
-
-                steps.any { it.status == OperationStepStatus.Indeterminate } -> {
-                    OperationStatus.Indeterminate
-                }
-
-                steps.any { it.status == OperationStepStatus.Failed || it.status == OperationStepStatus.Skipped } -> {
-                    OperationStatus.Failed
-                }
-
-                else -> {
-                    OperationStatus.Interrupted
-                }
-            }
+        val status = deriveReconciledStatus(steps)
         val completedAt =
-            if (entry.status == OperationStatus.Running || status == OperationStatus.Succeeded) {
-                entry.completedAtEpochMillis ?: clock()
+            if (entry.status == OperationStatus.Running || status == ReconciledStatus.Succeeded) {
+                entry.completedAtEpochMillis ?: clampedNow(entry.startedAtEpochMillis)
             } else {
                 entry.completedAtEpochMillis
             }
-        val outcome = reconciliationOutcome(entry, steps, status, mode)
         return entry.copy(
             completedAtEpochMillis = completedAt,
-            status = status,
-            outcome = outcome,
+            status = status.operationStatus,
+            outcome = reconciliationOutcome(entry, steps, status, mode),
             steps = steps,
         )
     }
 
+    private fun deriveReconciledStatus(steps: List<OperationStep>): ReconciledStatus =
+        when {
+            steps.all { it.status == OperationStepStatus.Succeeded } -> ReconciledStatus.Succeeded
+
+            steps.any {
+                it.status == OperationStepStatus.Interrupted || it.status == OperationStepStatus.Pending
+            } -> ReconciledStatus.Interrupted
+
+            steps.any { it.status == OperationStepStatus.Indeterminate } -> ReconciledStatus.Indeterminate
+
+            steps.any { it.status == OperationStepStatus.Failed || it.status == OperationStepStatus.Skipped } -> ReconciledStatus.Failed
+
+            else -> ReconciledStatus.Interrupted
+        }
+
     private fun reconciliationOutcome(
         entry: OperationJournalEntry,
         steps: List<OperationStep>,
-        status: OperationStatus,
+        status: ReconciledStatus,
         mode: ReconciliationMode,
     ): String =
         when (status) {
-            OperationStatus.Succeeded -> {
-                when {
-                    entry.status == OperationStatus.Succeeded && entry.outcome != null -> {
-                        entry.outcome
-                    }
+            ReconciledStatus.Succeeded -> succeededOutcome(entry, mode)
+            ReconciledStatus.Interrupted -> INTERRUPTED_ENTRY_OUTCOME
+            ReconciledStatus.Indeterminate -> indeterminateOutcome(entry, steps, mode)
+            ReconciledStatus.Failed -> failedOutcome(entry, steps)
+        }
 
-                    mode == ReconciliationMode.Restart -> {
-                        "Every task step was verified after restart."
-                    }
+    private fun succeededOutcome(
+        entry: OperationJournalEntry,
+        mode: ReconciliationMode,
+    ): String =
+        when {
+            entry.status == OperationStatus.Succeeded && entry.outcome != null -> entry.outcome
+            mode == ReconciliationMode.Restart -> "Every task step was verified after restart."
+            else -> "Every task step was verified from current SDKMAN state."
+        }
 
-                    else -> {
-                        "Every task step was verified from current SDKMAN state."
-                    }
-                }
+    private fun indeterminateOutcome(
+        entry: OperationJournalEntry,
+        steps: List<OperationStep>,
+        mode: ReconciliationMode,
+    ): String =
+        when {
+            entry.status == OperationStatus.Indeterminate && steps == entry.steps && entry.outcome != null -> entry.outcome
+            mode == ReconciliationMode.Restart -> "Task outcome could not be verified after restart."
+            else -> "Task outcome could not be verified from current SDKMAN state."
+        }
+
+    private fun failedOutcome(
+        entry: OperationJournalEntry,
+        steps: List<OperationStep>,
+    ): String =
+        when {
+            entry.status == OperationStatus.Failed && steps == entry.steps && entry.outcome != null -> {
+                entry.outcome
             }
 
-            OperationStatus.Interrupted -> {
-                "Task execution was interrupted. Review the remaining steps before resuming."
+            steps.size == 1 -> {
+                steps.single().outcome ?: "Task execution failed."
             }
 
-            OperationStatus.Indeterminate -> {
-                when {
-                    entry.status == OperationStatus.Indeterminate && steps == entry.steps && entry.outcome != null -> {
-                        entry.outcome
-                    }
-
-                    mode == ReconciliationMode.Restart -> {
-                        "Task outcome could not be verified after restart."
-                    }
-
-                    else -> {
-                        "Task outcome could not be verified from current SDKMAN state."
-                    }
-                }
-            }
-
-            OperationStatus.Failed -> {
-                when {
-                    entry.status == OperationStatus.Failed && steps == entry.steps && entry.outcome != null -> {
-                        entry.outcome
-                    }
-
-                    steps.size == 1 -> {
-                        steps.single().outcome ?: "Task execution failed."
-                    }
-
-                    else -> {
-                        val succeeded = steps.count { it.status == OperationStepStatus.Succeeded }
-                        "$succeeded of ${steps.size} task steps verified. Review the remaining steps before resuming."
-                    }
-                }
-            }
-
-            OperationStatus.Running -> {
-                "Task execution was interrupted. Review the remaining steps before resuming."
+            else -> {
+                val succeeded = steps.count { it.status == OperationStepStatus.Succeeded }
+                "$succeeded of ${steps.size} task steps verified. Review the remaining steps before resuming."
             }
         }
+
+    private fun clampedNow(startedAtEpochMillis: Long): Long = maxOf(clock(), startedAtEpochMillis)
 
     private enum class ReconciliationMode {
         Restart,
         Review,
+    }
+
+    private enum class ReconciledStatus(
+        val operationStatus: OperationStatus,
+    ) {
+        Succeeded(OperationStatus.Succeeded),
+        Interrupted(OperationStatus.Interrupted),
+        Indeterminate(OperationStatus.Indeterminate),
+        Failed(OperationStatus.Failed),
     }
 }
 
@@ -247,3 +258,7 @@ private fun SdkmanCommandAction.isPostconditionVerifiable(): Boolean =
         SdkmanCommandAction.SelfUpdate,
         -> false
     }
+
+private const val UNSATISFIED_STEP_OUTCOME = "Current SDKMAN state does not satisfy this step."
+private const val INDETERMINATE_STEP_OUTCOME = "Current SDKMAN state could not verify this step."
+private const val INTERRUPTED_ENTRY_OUTCOME = "Task execution was interrupted. Review the remaining steps before resuming."

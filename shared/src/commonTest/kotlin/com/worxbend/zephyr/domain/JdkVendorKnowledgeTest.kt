@@ -13,7 +13,13 @@ class JdkVendorKnowledgeTest {
             JDK_VENDOR_KNOWLEDGE.distinctBy(JdkVendorKnowledge::sdkmanCode).size,
         )
         assertTrue(JDK_VENDOR_KNOWLEDGE.all { it.sourceUrl.startsWith("https://") })
+        assertTrue(JDK_VENDOR_KNOWLEDGE.all { it.releaseNotesUrl != null && it.releaseNotesUrl.startsWith("https://") })
         assertTrue(JDK_VENDOR_KNOWLEDGE.all { it.summary.isNotBlank() && it.supportCharacteristics.isNotBlank() })
+        JDK_VENDOR_KNOWLEDGE.forEach { expected ->
+            assertEquals(expected, jdkVendorKnowledge(expected.sdkmanCode))
+        }
+        assertEquals(null, jdkVendorKnowledge("unknown"))
+        assertEquals(null, jdkVendorKnowledge(null))
     }
 
     @Test

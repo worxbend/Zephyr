@@ -2,6 +2,7 @@ package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,13 +40,20 @@ internal fun ProjectToolchainExportScreen(
     DisposableEffect(presenter) { onDispose(presenter::close) }
     val workflow by presenter.state.collectAsState()
     val defaults =
-        state.candidates.mapNotNull { candidate ->
-            candidate.defaultVersion?.let { version ->
-                Triple(candidate.name, candidate.displayName, InstallTarget(candidate.name, version))
+        remember(state.candidates) {
+            state.candidates.mapNotNull { candidate ->
+                candidate.defaultVersion?.let { version ->
+                    ExportableDefault(
+                        candidate = candidate.name,
+                        displayName = candidate.displayName,
+                        target = InstallTarget(candidate.name, version),
+                    )
+                }
             }
         }
-    val defaultIds = defaults.map { it.first }
-    var selected by remember(defaultIds) { mutableStateOf(defaultIds.toSet()) }
+    val defaultIds = remember(defaults) { defaults.mapTo(linkedSetOf(), ExportableDefault::candidate) }
+    var excluded by remember { mutableStateOf(emptySet<String>()) }
+    val selected = remember(defaultIds, excluded) { defaultIds - excluded }
     val exporting = workflow.busy
     val message = workflow.message
     val error = workflow.error
@@ -54,20 +62,18 @@ internal fun ProjectToolchainExportScreen(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
     ) {
-        Row(
+        ZephyrRecordLayout(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
+            content = {
                 PageTitle(
                     "Project Toolchain Export",
                     "Choose persisted defaults and generate a deterministic .sdkmanrc for a project.",
                 )
-            }
+            },
+        ) {
             ZephyrToolbarButton(
                 label = if (exporting) "Exporting…" else "Export selected (${selected.size})",
-                onClick = { presenter.export(defaults.filter { it.first in selected }.map { it.third }) },
+                onClick = { presenter.export(defaults.filter { it.candidate in selected }.map(ExportableDefault::target)) },
                 enabled = !exporting && selected.isNotEmpty(),
             )
         }
@@ -83,15 +89,16 @@ internal fun ProjectToolchainExportScreen(
             }
             return@Column
         }
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             ZephyrToolbarButton(
                 label = if (selected.size == defaults.size) "Clear selection" else "Select all",
                 onClick = {
-                    selected = if (selected.size == defaults.size) emptySet() else defaultIds.toSet()
+                    excluded = if (selected.size == defaults.size) defaultIds else emptySet()
                 },
             )
             Text(
@@ -104,27 +111,38 @@ internal fun ProjectToolchainExportScreen(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(metrics.spacing),
         ) {
-            items(defaults, key = { it.first }) { (candidate, displayName, target) ->
+            items(defaults, key = ExportableDefault::candidate) { item ->
                 ZephyrPanel(Modifier.fillMaxWidth()) {
-                    Row(
+                    ZephyrRecordLayout(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        content = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = item.candidate in selected,
+                                    onCheckedChange = { checked ->
+                                        excluded =
+                                            if (checked) {
+                                                excluded - item.candidate
+                                            } else {
+                                                excluded + item.candidate
+                                            }
+                                    },
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(item.displayName, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "${item.target.candidate}=${item.target.version}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        },
                     ) {
-                        Checkbox(
-                            checked = candidate in selected,
-                            onCheckedChange = { checked ->
-                                selected = if (checked) selected + candidate else selected - candidate
-                            },
-                        )
-                        Column(Modifier.weight(1f)) {
-                            Text(displayName, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "${target.candidate}=${target.version}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                         Badge("Persisted default", BadgeTone.Primary)
                     }
                 }
@@ -132,3 +150,9 @@ internal fun ProjectToolchainExportScreen(
         }
     }
 }
+
+private data class ExportableDefault(
+    val candidate: String,
+    val displayName: String,
+    val target: InstallTarget,
+)

@@ -88,23 +88,26 @@ data class StorageInventory(
     val scannedAtEpochMillis: Long,
     val availableBytes: Long? = null,
 ) {
-    val total: StorageTotal
-        get() = versions.storageTotal()
+    init {
+        require(scannedAtEpochMillis >= 0) { "Storage scan timestamp cannot be negative." }
+        require(availableBytes == null || availableBytes >= 0) { "Available storage bytes cannot be negative." }
+    }
 
-    val candidates: List<CandidateStorage>
-        get() =
-            versions
-                .groupBy(VersionStorage::candidate)
-                .map { (candidate, versions) ->
-                    CandidateStorage(
-                        candidate = candidate,
-                        displayName = versions.first().candidateDisplayName,
-                        versions = versions.sortedWith(storageSizeComparator),
-                    )
-                }.sortedWith(
-                    compareByDescending<CandidateStorage> { it.total.knownBytes }
-                        .thenBy { it.displayName.lowercase() },
+    val total: StorageTotal = versions.storageTotal()
+
+    val candidates: List<CandidateStorage> =
+        versions
+            .groupBy(VersionStorage::candidate)
+            .map { (candidate, candidateVersions) ->
+                CandidateStorage(
+                    candidate = candidate,
+                    displayName = candidateVersions.first().candidateDisplayName,
+                    versions = candidateVersions.sortedWith(storageSizeComparator),
                 )
+            }.sortedWith(
+                compareByDescending<CandidateStorage> { it.total.knownBytes }
+                    .thenBy { it.displayName.lowercase() },
+            )
 
     companion object {
         val Empty = StorageInventory(emptyList(), scannedAtEpochMillis = 0L)

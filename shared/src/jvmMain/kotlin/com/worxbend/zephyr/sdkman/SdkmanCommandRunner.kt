@@ -58,6 +58,7 @@ data class SdkmanCommandResult(
     val stdout: String,
     val stderr: String,
     val timedOut: Boolean = false,
+    val outputIncomplete: Boolean = false,
 ) {
     val success: Boolean get() = exitCode == 0
     val output: String get() = listOf(stdout, stderr).filter { it.isNotBlank() }.joinToString("\n")

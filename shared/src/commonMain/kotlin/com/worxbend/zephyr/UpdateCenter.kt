@@ -3,6 +3,8 @@ package com.worxbend.zephyr
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
+import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.settings.UpdateNotificationPolicy
 
 internal enum class StableTargetState(
@@ -91,8 +93,9 @@ internal fun stableCandidateTargets(
     val catalogByName = catalog.associateBy(CandidateCatalogItem::name)
     return candidates
         .mapNotNull { candidate ->
+            if (!isValidSdkmanCandidateName(candidate.name)) return@mapNotNull null
             val target =
-                catalogByName[candidate.name]?.stableVersion?.takeIf(String::isNotBlank)
+                catalogByName[candidate.name]?.stableVersion?.takeIf(::isValidSdkmanVersion)
                     ?: return@mapNotNull null
             val installed =
                 candidate.installedVersions

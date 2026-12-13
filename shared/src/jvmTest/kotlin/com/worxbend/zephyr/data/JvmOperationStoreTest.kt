@@ -216,6 +216,16 @@ class JvmOperationStoreTest {
                 kotlin.test.assertFailsWith<UnreadableOperationLedgerException> { JvmOperationStore(path).save(emptyList()) }
                 assertEquals("external fixture", Files.readString(external))
                 assertTrue(Files.isSymbolicLink(path))
+                val externalDir = Files.createDirectory(directory.resolve("external-dir"))
+                val aliasDir = directory.resolve("alias-dir")
+                Files.createSymbolicLink(aliasDir, externalDir)
+                kotlin.test.assertFailsWith<UnreadableOperationLedgerException> {
+                    JvmOperationStore(aliasDir.resolve("tasks.ledger")).load()
+                }
+                kotlin.test.assertFailsWith<UnreadableOperationLedgerException> {
+                    JvmOperationStore(aliasDir.resolve("tasks.ledger")).save(emptyList())
+                }
+                Files.list(externalDir).use { assertTrue(it.toList().isEmpty()) }
             } finally {
                 directory.toFile().deleteRecursively()
             }

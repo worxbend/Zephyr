@@ -1,24 +1,22 @@
 package com.worxbend.zephyr
 
+import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runInterruptible
+import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-actual suspend fun isSystemDarkMode(): Boolean =
-    withContext(Dispatchers.IO) {
-        detectSystemDarkMode()
-    }
+actual suspend fun isSystemDarkMode(): Boolean = detectSystemDarkMode()
 
 actual suspend fun isSystemReducedMotion(): Boolean =
-    withContext(Dispatchers.IO) {
-        readGsettings("org.gnome.desktop.interface", "enable-animations")
-            ?.trim()
-            ?.equals("false", ignoreCase = true)
-            ?: false
-    }
+    readGsettings("org.gnome.desktop.interface", "enable-animations")
+        ?.trim()
+        ?.equals("false", ignoreCase = true)
+        ?: false
 
-private fun detectSystemDarkMode(): Boolean {
+private suspend fun detectSystemDarkMode(): Boolean {
     val gtkTheme = System.getenv("GTK_THEME")
     if (!gtkTheme.isNullOrBlank() && gtkTheme.contains(":dark", ignoreCase = true)) return true
     return readGsettings("org.gnome.desktop.interface", "color-scheme")
@@ -26,26 +24,55 @@ private fun detectSystemDarkMode(): Boolean {
         ?: false
 }
 
-private fun readGsettings(
+internal suspend fun readGsettings(
     schema: String,
     key: String,
+    executable: File = File("/usr/bin/gsettings"),
+    timeoutMillis: Long = GSETTINGS_TIMEOUT_MILLIS,
 ): String? {
-    val gsettings = File("/usr/bin/gsettings")
-    if (!gsettings.canExecute()) return null
+    if (!executable.canExecute()) return null
 
-    return try {
-        val process =
-            ProcessBuilder(gsettings.absolutePath, "get", schema, key)
-                .redirectErrorStream(true)
-                .start()
-        if (!process.waitFor(GSETTINGS_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) {
-            process.destroyForcibly()
+    return runInterruptible(Dispatchers.IO) {
+        var process: Process? = null
+        var completedNormally = false
+        try {
+            process =
+                ProcessBuilder(executable.absolutePath, "get", schema, key)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start()
+            if (!process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                null
+            } else if (process.exitValue() != 0) {
+                null
+            } else {
+                val output = process.inputStream.bufferedReader().use { it.readText() }
+                completedNormally = true
+                output
+            }
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw interrupted
+        } catch (failure: Exception) {
+            ZephyrLogger.warn("Failed to read desktop setting $schema.$key (${failure::class.simpleName}).")
             null
-        } else {
-            process.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            process?.let { active ->
+                if (!completedNormally || active.isAlive) {
+                    active.destroyForcibly()
+                }
+                closeQuietly(active.outputStream)
+                closeQuietly(active.inputStream)
+                closeQuietly(active.errorStream)
+            }
         }
-    } catch (_: Exception) {
-        null
+    }
+}
+
+private fun closeQuietly(closeable: Closeable) {
+    try {
+        closeable.close()
+    } catch (_: IOException) {
+        // Best-effort process stream cleanup.
     }
 }
 

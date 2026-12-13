@@ -64,7 +64,7 @@ internal object SwingDocumentDialogs : DocumentDialogs {
     }
 }
 
-private fun <T> onDocumentEdt(block: () -> T): T {
+internal fun <T> onDocumentEdt(block: () -> T): T {
     if (SwingUtilities.isEventDispatchThread()) return block()
     val result = AtomicReference<T>()
     SwingUtilities.invokeAndWait { result.set(block()) }

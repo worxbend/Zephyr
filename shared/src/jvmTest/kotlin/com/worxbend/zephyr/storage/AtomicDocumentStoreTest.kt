@@ -80,6 +80,68 @@ class AtomicDocumentStoreTest {
     }
 
     @Test
+    fun readRejectsSymlinkParentDirectoryAndNestedMissingSubdirUnderSymlink() {
+        val directory = operationTestDirectory("zephyr-read-symlink-parent-")
+        try {
+            val external = Files.createDirectory(directory.resolve("external"))
+            Files.writeString(external.resolve("journal"), "external content")
+            val alias = directory.resolve("alias")
+            Files.createSymbolicLink(alias, external)
+
+            assertFailsWith<IllegalStateException> { AtomicDocumentStore(alias.resolve("journal")).read() }
+            assertFailsWith<IllegalStateException> { AtomicDocumentStore(alias.resolve("missing")).read() }
+            assertFailsWith<IllegalStateException> { AtomicDocumentStore(alias.resolve("nested/state/journal")).read() }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun replaceRejectsNestedMissingSubdirUnderSymlinkWithoutMutatingTarget() {
+        val directory = operationTestDirectory("zephyr-nested-symlink-parent-")
+        try {
+            val external = Files.createDirectory(directory.resolve("external"))
+            val alias = directory.resolve("alias")
+            Files.createSymbolicLink(alias, external)
+
+            assertFailsWith<IllegalStateException> {
+                AtomicDocumentStore(alias.resolve("nested/state/journal")).replace("new")
+            }
+            Files.list(external).use { assertTrue(it.toList().isEmpty()) }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun readAndReplaceToleratePreExistingAncestorSymlink() {
+        val directory = operationTestDirectory("zephyr-ancestor-symlink-")
+        try {
+            val realHome = Files.createDirectories(directory.resolve("var-home/alice"))
+            val linkedHome = directory.resolve("home")
+            Files.createSymbolicLink(linkedHome, directory.resolve("var-home"))
+
+            val destination = linkedHome.resolve("alice/.local/state/zephyr/journal")
+            val store = AtomicDocumentStore(destination)
+            assertEquals(null, store.read())
+
+            store.replace("persisted")
+            assertEquals("persisted", store.read())
+            assertEquals("persisted", Files.readString(realHome.resolve(".local/state/zephyr/journal")))
+            assertEquals(
+                setOf(
+                    PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE,
+                    PosixFilePermission.OWNER_EXECUTE,
+                ),
+                Files.getPosixFilePermissions(realHome.resolve(".local/state/zephyr")),
+            )
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun oversizedReplacementFailsBeforeCreatingMissingParentDirectories() {
         val directory = operationTestDirectory("zephyr-oversize-nodir-")
         try {

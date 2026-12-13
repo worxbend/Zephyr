@@ -125,4 +125,28 @@ class JvmTerminalLauncherTest {
             root.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun launchRedactsPathsFromFailureMessagesAndDoesNotSwallowErrors() {
+        val failingLauncher =
+            JvmTerminalLauncher(
+                terminalCandidates = listOf(File("/bin/true")),
+                bash = File("/bin/true"),
+                processStarter = { throw java.io.IOException("Failed in /home/alice/secret-project") },
+            )
+        val result = failingLauncher.launch("/tmp/sdkman", "java", "21.0.5-tem")
+        assertFalse(result.launched)
+        assertFalse(result.message.contains("/home/alice"), result.message)
+        assertTrue(result.message.contains("<redacted-path>"), result.message)
+
+        val errorLauncher =
+            JvmTerminalLauncher(
+                terminalCandidates = listOf(File("/bin/true")),
+                bash = File("/bin/true"),
+                processStarter = { throw AssertionError("fatal terminal error") },
+            )
+        kotlin.test.assertFailsWith<AssertionError> {
+            errorLauncher.launch("/tmp/sdkman", "java", "21.0.5-tem")
+        }
+    }
 }

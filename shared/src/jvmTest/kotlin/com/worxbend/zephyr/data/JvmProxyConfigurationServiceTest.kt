@@ -1,8 +1,8 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.InMemoryPreferences
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import java.util.prefs.AbstractPreferences
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -12,7 +12,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun passwordUsesSecretStoreAndOnlyEncodedProxyReachesChildEnvironment() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             assertTrue(service.save(ProxyConfiguration(true, "proxy.example.com", 8443, "build user"), "p@ss word").success)
@@ -30,7 +30,7 @@ class JvmProxyConfigurationServiceTest {
                 original.copy(port = 8080),
                 original.copy(username = "other"),
             )) {
-                val service = JvmProxyConfigurationService(MemoryProxyPreferences(), RecordingProxySecrets())
+                val service = JvmProxyConfigurationService(InMemoryPreferences(), RecordingProxySecrets())
                 assertTrue(service.save(original, "synthetic-old-credential").success)
                 assertTrue(service.save(changed, null).success)
                 assertFalse(service.load().hasStoredPassword)
@@ -41,7 +41,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun unavailableSecretServiceRefusesPasswordWithoutSavingCoordinates() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val service = JvmProxyConfigurationService(preferences, RecordingProxySecrets(canWrite = false))
             assertFalse(service.save(ProxyConfiguration(true, "proxy.example.com", 8080, "alex"), "synthetic").success)
             assertEquals("", service.load().host)
@@ -50,7 +50,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun sameNormalizedIdentityKeepsPasswordAndEnableToggleIsNotIdentity() =
         runBlocking {
-            val service = JvmProxyConfigurationService(MemoryProxyPreferences(), RecordingProxySecrets())
+            val service = JvmProxyConfigurationService(InMemoryPreferences(), RecordingProxySecrets())
             val original = ProxyConfiguration(true, "PROXY.example.com", 8080, "fixture-user")
             assertTrue(service.save(original, "synthetic").success)
             assertTrue(service.save(original.copy(host = "proxy.example.com", enabled = false), null).success)
@@ -63,7 +63,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun legacyUnboundSecretsAreNotReadOrAttachedToLegacyCoordinates() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             preferences.putBoolean("proxy-enabled", true)
             preferences.put("proxy-host", "legacy.example.com")
             preferences.put("proxy-username", "legacy-user")
@@ -78,7 +78,7 @@ class JvmProxyConfigurationServiceTest {
     fun failedLookupIsVisibleAndPreventsCommandEnvironmentCreation() =
         runBlocking {
             val secrets = RecordingProxySecrets()
-            val service = JvmProxyConfigurationService(MemoryProxyPreferences(), secrets)
+            val service = JvmProxyConfigurationService(InMemoryPreferences(), secrets)
             assertTrue(service.save(ProxyConfiguration(true, "proxy.example.com", 8080, "fixture-user"), "synthetic").success)
             for (lookup in listOf(ProxySecretLookup.Unavailable, ProxySecretLookup.Failed)) {
                 secrets.lookupOverride = lookup
@@ -93,7 +93,7 @@ class JvmProxyConfigurationServiceTest {
     fun successfulClearExitWithoutMissingReadbackIsNotSuccess() =
         runBlocking {
             val secrets = RecordingProxySecrets()
-            val service = JvmProxyConfigurationService(MemoryProxyPreferences(), secrets)
+            val service = JvmProxyConfigurationService(InMemoryPreferences(), secrets)
             assertTrue(service.save(ProxyConfiguration(true, "proxy.example.com", 8080, "fixture-user"), "synthetic").success)
             secrets.clearDoesNothing = true
             assertFalse(service.clearPassword().success)
@@ -106,7 +106,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun settingsFailureRestoresPreviousCredentialAndDeletesStagedReplacement() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             val original = ProxyConfiguration(true, "old.example.com", 8080, "fixture-user")
@@ -124,7 +124,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun committedIdentityChangeWithCleanupFailureIsHonestAndRetryableAfterReload() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             assertTrue(service.save(ProxyConfiguration(true, "old.example.com", 8080, "fixture-user"), "synthetic-old").success)
@@ -145,7 +145,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun failedSettingsRollbackAndFailedStagingCleanupRequireRecovery() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             assertTrue(service.save(ProxyConfiguration(true, "old.example.com", 8080, "fixture-user"), "synthetic-old").success)
@@ -160,7 +160,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun ambiguousSecretWriteFailureRestoresPreviousActiveCredential() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             val configuration = ProxyConfiguration(true, "proxy.example.com", 8080, "fixture-user")
@@ -176,7 +176,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun stagingCleanupFailureSurvivesReloadWithoutBecomingActive() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             val configuration = ProxyConfiguration(true, "proxy.example.com", 8080, "fixture-user")
@@ -197,7 +197,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun cancellationDuringStagingRetainsPreviousCoordinatesAndCleansNewSecret() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             val configuration = ProxyConfiguration(true, "old.example.com", 8080, "fixture-user")
@@ -219,7 +219,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun passwordCannotBeStoredWithoutDestinationEvenWhenProxyDisabled() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             assertFalse(service.save(ProxyConfiguration(), "synthetic").success)
@@ -230,7 +230,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun silentSettingsWriteLossIsNotReportedAsSaved() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             val original = ProxyConfiguration(true, "old.example.com", 8080, "fixture-user")
@@ -245,7 +245,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun oversizedAndCorruptSnapshotsDoNotChangeSecrets() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             assertFalse(service.save(ProxyConfiguration(true, "x".repeat(9000), 8080, "fixture-user"), "synthetic").success)
@@ -262,7 +262,7 @@ class JvmProxyConfigurationServiceTest {
     @Test
     fun rejectsHostDelimitersHyphenEdgesAndDelControlCharactersOnSave() =
         runBlocking {
-            val preferences = MemoryProxyPreferences()
+            val preferences = InMemoryPreferences()
             val secrets = RecordingProxySecrets()
             val service = JvmProxyConfigurationService(preferences, secrets)
             val invalidConfigs =
@@ -284,6 +284,31 @@ class JvmProxyConfigurationServiceTest {
             }
             assertTrue(preferences.values.isEmpty())
             assertTrue(secrets.values.isEmpty())
+        }
+
+    @Test
+    fun rejectsPasswordControlCharactersUpfrontWithoutMutatingPreferencesOrSecrets() =
+        runBlocking {
+            val preferences = InMemoryPreferences()
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(preferences, secrets)
+            val invalidPasswords =
+                listOf(
+                    "secret\u0000tail",
+                    "secret\r\ntail",
+                    "secret\ntail",
+                    "secret\u007Ftail",
+                    "secret\u0085tail",
+                )
+            invalidPasswords.forEach { password ->
+                val result = service.save(ProxyConfiguration(true, "proxy.example.com", 8080, "alex"), password)
+                assertFalse(result.success, "Expected control-character password to be rejected")
+                assertFalse(result.message.contains("secret"), "Validation error must be secret-free")
+                assertFalse(result.message.contains("tail"), "Validation error must be secret-free")
+            }
+            assertTrue(preferences.values.isEmpty())
+            assertTrue(secrets.values.isEmpty())
+            assertEquals(0, secrets.reads)
         }
 
     private class RecordingProxySecrets(
@@ -318,46 +343,6 @@ class JvmProxyConfigurationServiceTest {
         override suspend fun clear(binding: ProxyCredentialBinding): ProxySecretMutation {
             if (!clearDoesNothing) values.remove(binding)
             return ProxySecretMutation.Succeeded
-        }
-    }
-}
-
-internal class MemoryProxyPreferences : AbstractPreferences(null, "") {
-    val values = mutableMapOf<String, String>()
-    var failFlush = false
-    var failOnFlush = 0
-    var flushCalls = 0
-    var ignoreNextPut = false
-
-    override fun putSpi(
-        key: String,
-        value: String,
-    ) {
-        if (ignoreNextPut) ignoreNextPut = false else values[key] = value
-    }
-
-    override fun getSpi(key: String): String? = values[key]
-
-    override fun removeSpi(key: String) {
-        values.remove(key)
-    }
-
-    override fun removeNodeSpi() {
-        values.clear()
-    }
-
-    override fun keysSpi(): Array<String> = values.keys.toTypedArray()
-
-    override fun childrenNamesSpi(): Array<String> = emptyArray()
-
-    override fun childSpi(name: String): AbstractPreferences = error("No child preferences")
-
-    override fun syncSpi() = Unit
-
-    override fun flushSpi() {
-        flushCalls++
-        if (failFlush || flushCalls == failOnFlush) {
-            throw java.util.prefs.BackingStoreException("synthetic failure")
         }
     }
 }

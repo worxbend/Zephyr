@@ -8,7 +8,14 @@ import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okio.Path
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import kotlin.time.Duration
+import java.nio.file.Path as NioPath
 
 class ApacheCommonsSdkmanCommandRunner(
     private val sdkmanHome: Path,
@@ -44,6 +51,14 @@ class ApacheCommonsSdkmanCommandRunner(
         environment: Map<String, String>,
     ): SdkmanCommandResult =
         withContext(Dispatchers.IO) {
+            validateSdkmanBeforeSourcing()?.let { violation ->
+                ZephyrLogger.warn("Refusing to source unsafe SDKMAN installation before launching Bash.")
+                return@withContext SdkmanCommandResult(
+                    exitCode = -1,
+                    stdout = "",
+                    stderr = violation,
+                )
+            }
             val result =
                 SdkmanProcessSession()
                     .execute(
@@ -58,6 +73,53 @@ class ApacheCommonsSdkmanCommandRunner(
                 ZephyrLogger.warn("SDKMAN command exited with ${result.exitCode}.")
             }
             result
+        }
+
+    private fun validateSdkmanBeforeSourcing(): String? {
+        val homePath =
+            try {
+                NioPath.of(sdkmanHome.toString())
+            } catch (_: InvalidPathException) {
+                return "Invalid SDKMAN home directory."
+            }
+        val binPath = homePath.resolve("bin")
+        val binAttributes =
+            readNoFollowAttributes(binPath)
+                ?: return "Missing or unreadable SDKMAN bin directory."
+        if (binAttributes.isSymbolicLink || !binAttributes.isDirectory) {
+            return "Unsafe SDKMAN bin directory."
+        }
+        val initPath = binPath.resolve("sdkman-init.sh")
+        val initAttributes =
+            readNoFollowAttributes(initPath)
+                ?: return "Missing or unreadable SDKMAN init script."
+        if (initAttributes.isSymbolicLink || !initAttributes.isRegularFile) {
+            return "Unsafe SDKMAN init script."
+        }
+        val srcPath = homePath.resolve("src")
+        val srcAttributes =
+            try {
+                Files.readAttributes(srcPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: NoSuchFileException) {
+                null
+            } catch (_: IOException) {
+                return "Unreadable SDKMAN src directory."
+            } catch (_: SecurityException) {
+                return "Unreadable SDKMAN src directory."
+            }
+        if (srcAttributes != null && (srcAttributes.isSymbolicLink || !srcAttributes.isDirectory)) {
+            return "Unsafe SDKMAN src directory."
+        }
+        return null
+    }
+
+    private fun readNoFollowAttributes(path: NioPath): BasicFileAttributes? =
+        try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
         }
 
     internal fun sanitizedEnvironment(baseEnvironment: Map<String, String> = System.getenv()): Map<String, String> {

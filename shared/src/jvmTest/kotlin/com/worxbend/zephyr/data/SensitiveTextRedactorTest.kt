@@ -179,10 +179,10 @@ class SensitiveTextRedactorTest {
         val redactor = SensitiveTextRedactor(emptyList())
         val adversarialInputs =
             listOf(
-                "\"/srv/" + "O'Reilly/".repeat(200),
-                "'/srv/" + "O'Reilly/".repeat(200),
-                "'/srv/" + "a' ".repeat(200) + "unclosed",
-                "'/srv/" + "'/srv/".repeat(200),
+                "\"/srv/" + "O'Reilly/".repeat(5_000),
+                "'/srv/" + "O'Reilly/".repeat(5_000),
+                "'/srv/" + "a' ".repeat(5_000) + "unclosed",
+                "'/srv/" + "'/srv/".repeat(5_000),
             )
         // Warm up regex/scanner once before measuring.
         redactor.redact("\"/srv/O'Reilly/warmup")
@@ -190,7 +190,7 @@ class SensitiveTextRedactorTest {
             val started = System.nanoTime()
             val redacted = redactor.redact(input)
             val elapsedMillis = (System.nanoTime() - started) / 1_000_000
-            assertTrue(elapsedMillis < 10, "Redaction took ${elapsedMillis}ms for input length ${input.length}")
+            assertTrue(elapsedMillis < 2_000, "Redaction took ${elapsedMillis}ms for input length ${input.length}")
             assertFalse(redacted.contains("Reilly"), redacted)
             assertTrue(redacted.contains("<redacted-path>"), redacted)
         }

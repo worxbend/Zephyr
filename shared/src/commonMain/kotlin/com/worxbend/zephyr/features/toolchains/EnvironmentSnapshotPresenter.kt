@@ -5,6 +5,7 @@ import com.worxbend.zephyr.data.EnvironmentSnapshotService
 import com.worxbend.zephyr.data.captureEnvironmentSnapshot
 import com.worxbend.zephyr.data.currentEpochMillis
 import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -54,7 +55,7 @@ class EnvironmentSnapshotPresenter(
     }
 
     fun message(value: String) {
-        mutableState.update { it.copy(message = value) }
+        mutableState.update { it.copy(message = value, error = null) }
     }
 
     fun importRestore() =
@@ -101,6 +102,7 @@ class EnvironmentSnapshotPresenter(
             } catch (
                 failure: Exception,
             ) {
+                ZephyrLogger.warn("Environment snapshot operation failed.", failure)
                 mutableState.update { it.copy(error = failure.message ?: "Environment snapshot operation failed.") }
             } finally {
                 mutableState.update { it.copy(choosing = false, exporting = false) }

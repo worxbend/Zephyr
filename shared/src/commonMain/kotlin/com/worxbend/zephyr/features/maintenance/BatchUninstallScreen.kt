@@ -64,29 +64,34 @@ internal fun BatchUninstallScreen(
             }
             return@Column
         }
-        Row(
+        ZephyrRecordLayout(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            content = {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ZephyrToolbarButton(
+                        label =
+                            if (effectiveSelected.size == eligible.size && eligible.isNotEmpty()) {
+                                "Clear selection"
+                            } else {
+                                "Select all eligible"
+                            },
+                        onClick = {
+                            selected = if (effectiveSelected.size == eligible.size) emptySet() else eligibleIdSet
+                        },
+                        enabled = eligible.isNotEmpty(),
+                    )
+                    Text(
+                        "${effectiveSelected.size} selected • ${items.size - eligible.size} excluded",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
         ) {
-            ZephyrToolbarButton(
-                label =
-                    if (effectiveSelected.size == eligible.size && eligible.isNotEmpty()) {
-                        "Clear selection"
-                    } else {
-                        "Select all eligible"
-                    },
-                onClick = {
-                    selected = if (effectiveSelected.size == eligible.size) emptySet() else eligibleIdSet
-                },
-                enabled = eligible.isNotEmpty(),
-            )
-            Text(
-                "${effectiveSelected.size} selected • ${items.size - eligible.size} excluded",
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             ZephyrDestructiveButton(
                 label = "Review uninstall (${effectiveSelected.size})",
                 onClick = {
@@ -109,16 +114,19 @@ internal fun BatchUninstallScreen(
                 ) {
                     PanelHeading("Batch progress", "Sequential uninstall results")
                     state.batchUninstallProgress.forEach { item ->
-                        Row(
+                        ZephyrRecordLayout(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            content = {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    itemVerticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Badge(item.status.label, batchStatusTone(item.status))
+                                    Text("${item.target.candidate} ${item.target.version}")
+                                }
+                            },
                         ) {
-                            Badge(item.status.label, batchStatusTone(item.status))
-                            Text(
-                                "${item.target.candidate} ${item.target.version}",
-                                modifier = Modifier.weight(1f),
-                            )
                             item.outcome?.let {
                                 Text(
                                     it,
@@ -158,7 +166,10 @@ internal fun BatchUninstallScreen(
                             CandidateIcon(item.kind)
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(item.target.version, fontWeight = FontWeight.SemiBold)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                                ) {
                                     Badge("SDKMAN key: ${item.target.candidate}")
                                     item.blockedReason?.let { Badge(it, BadgeTone.Warning) }
                                 }

@@ -179,4 +179,23 @@ class FeaturePresentersTest {
             assertFalse(presenter.state.value.loading)
             presenter.close()
         }
+
+    @Test
+    fun snapshotPresenterMessageClearsExistingError() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val failingSnapshots =
+                object : com.worxbend.zephyr.data.EnvironmentSnapshotService by ports.snapshots {
+                    override suspend fun chooseAndRead() = error("Snapshot unreadable")
+                }
+            val presenter = EnvironmentSnapshotPresenter(failingSnapshots, backgroundScope)
+            presenter.importRestore()
+            runCurrent()
+            assertEquals("Snapshot unreadable", presenter.state.value.error)
+
+            presenter.message("Snapshot ready")
+            assertEquals("Snapshot ready", presenter.state.value.message)
+            assertEquals(null, presenter.state.value.error)
+            presenter.close()
+        }
 }

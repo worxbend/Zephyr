@@ -90,6 +90,28 @@ class StorageInventoryTest {
         assertFailsWith<IllegalArgumentException> { StorageTotal(knownBytes = 0, unknownEntries = -1) }
     }
 
+    @Test
+    fun rejectsNegativeInventoryTimestampOrAvailableBytesAndPreservesDataClassSemantics() {
+        assertFailsWith<IllegalArgumentException> {
+            StorageInventory(versions = emptyList(), scannedAtEpochMillis = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            StorageInventory(versions = emptyList(), scannedAtEpochMillis = 0, availableBytes = -1)
+        }
+
+        val first =
+            StorageInventory(
+                versions = listOf(entry("java", "21-tem", StorageMeasurement.Exact(2_048))),
+                scannedAtEpochMillis = 100,
+                availableBytes = 8_192,
+            )
+        val second = first.copy()
+        assertEquals(first, second)
+        assertEquals(first.hashCode(), second.hashCode())
+        assertEquals(first.total, second.total)
+        assertEquals(first.candidates, second.candidates)
+    }
+
     private fun entry(
         candidate: String,
         version: String,

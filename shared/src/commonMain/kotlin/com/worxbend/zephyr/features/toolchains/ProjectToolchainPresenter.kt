@@ -3,6 +3,7 @@ package com.worxbend.zephyr.features.toolchains
 import com.worxbend.zephyr.data.ProjectToolchainService
 import com.worxbend.zephyr.data.SdkmanRcDocument
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -62,6 +63,7 @@ class ProjectToolchainPresenter(
             } catch (
                 failure: Exception,
             ) {
+                ZephyrLogger.warn("Project toolchain operation failed.", failure)
                 mutableState.update { it.copy(error = failure.message ?: "Project toolchain operation failed.") }
             } finally {
                 mutableState.update { it.copy(busy = false) }

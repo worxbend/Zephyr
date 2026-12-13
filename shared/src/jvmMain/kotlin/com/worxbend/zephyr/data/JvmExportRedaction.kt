@@ -248,10 +248,17 @@ internal fun createNewUtf8ExportFile(
 }
 
 internal fun defaultSensitiveExportPaths(
-    userHome: String? = runCatching { System.getProperty("user.home") }.getOrNull(),
-    environmentSdkmanHome: String? = runCatching { System.getenv("SDKMAN_DIR") }.getOrNull(),
-    configuredSdkmanHome: String? = runCatching { JvmSdkmanHomeConfigurationService().resolveHome().toString() }.getOrNull(),
+    userHome: String? = readSensitivePathOrNull { System.getProperty("user.home") },
+    environmentSdkmanHome: String? = readSensitivePathOrNull { System.getenv("SDKMAN_DIR") },
+    configuredSdkmanHome: String? = readSensitivePathOrNull { JvmSdkmanHomeConfigurationService().resolveHome().toString() },
 ): List<String> =
     listOfNotNull(userHome, environmentSdkmanHome, configuredSdkmanHome)
         .filter(String::isNotBlank)
         .distinct()
+
+private inline fun readSensitivePathOrNull(provider: () -> String?): String? =
+    try {
+        provider()
+    } catch (_: Exception) {
+        null
+    }

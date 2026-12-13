@@ -287,4 +287,130 @@ class SdkmanListParserTest {
         assertTrue(localOnly.isInstalled)
         assertEquals(RemoteAvailability.LocalOnly, localOnly.remoteAvailability)
     }
+
+    @Test
+    fun requiresStructuralBoundaryAfterLastParsedVersionRowForTrustedConfidence() {
+        val midTableTruncatedPipe =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor        | Use | Version      | Dist    | Status     | Identifier
+            --------------------------------------------------------------------------------
+             Temurin       |     | 25.0.3       | tem     |            | 25.0.3-tem
+             Temurin       |     | 21.0.5       | tem     | installed  | 21.0.5-tem
+            """.trimIndent()
+
+        val pipeReport = SdkmanListParser.parseVersionsReport(midTableTruncatedPipe)
+        assertEquals(VersionParseConfidence.Degraded, pipeReport.confidence)
+        assertTrue(pipeReport.issues.any { "boundary was incomplete" in it })
+
+        val midTableTruncatedLoose =
+            """
+            ================================================================================
+            Available Scala Versions
+            ================================================================================
+             + - local version
+             * - installed
+             > - currently in use
+             3.8.3               3.3.1
+            """.trimIndent()
+
+        val looseReport = SdkmanListParser.parseVersionsReport(midTableTruncatedLoose)
+        assertEquals(VersionParseConfidence.Degraded, looseReport.confidence)
+        assertTrue(looseReport.issues.any { "boundary was incomplete" in it })
+    }
+
+    @Test
+    fun rejectsPipeRowColumnCountMismatchAndPreventsNonStatusColumnForgery() {
+        val forgedColumns =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor        | Use | Version          | Dist        | Status        | Identifier
+            --------------------------------------------------------------------------------
+             local only    |     | 21.0.5-installed | >>> current |               | 21.0.5-tem
+             Temurin       |     | 21.0.4           | tem         | uninstalled   | 21.0.4-tem
+             Temurin       |     | 21.0.3           | tem         | not installed | 21.0.3-tem
+             Temurin       | >>> | 17.0.1           | tem         | local only    | 17.0.1-tem
+            ================================================================================
+            """.trimIndent()
+
+        val forgedReport = SdkmanListParser.parseVersionsReport(forgedColumns)
+        assertEquals(VersionParseConfidence.Trusted, forgedReport.confidence)
+
+        val forged = forgedReport.versions.first { it.version == "21.0.5-tem" }
+        assertFalse(forged.isInstalled, "Vendor/Version/Dist must not forge installed status")
+        assertFalse(forged.isDefault, "Vendor/Version/Dist must not forge default status")
+        assertEquals(RemoteAvailability.Available, forged.remoteAvailability)
+
+        val uninstalled = forgedReport.versions.first { it.version == "21.0.4-tem" }
+        assertFalse(uninstalled.isInstalled, "'uninstalled' must not match installed")
+        assertEquals(RemoteAvailability.Available, uninstalled.remoteAvailability)
+
+        val notInstalled = forgedReport.versions.first { it.version == "21.0.3-tem" }
+        assertFalse(notInstalled.isInstalled, "'not installed' must not match installed")
+        assertEquals(RemoteAvailability.Available, notInstalled.remoteAvailability)
+
+        val genuineLocalOnly = forgedReport.versions.first { it.version == "17.0.1-tem" }
+        assertTrue(genuineLocalOnly.isInstalled)
+        assertTrue(genuineLocalOnly.isDefault)
+        assertEquals(RemoteAvailability.LocalOnly, genuineLocalOnly.remoteAvailability)
+
+        val shiftedColumns =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor        | Use | Version      | Dist    | Status     | Identifier
+            --------------------------------------------------------------------------------
+             Temurin       |     | 25.0.3       | tem     |            | 25.0.3-tem
+             Bad | Vendor  | >>> | 21.0.5       | tem     | installed  | 21.0.5-tem
+             Short         |     | 17.0.9-tem
+            ================================================================================
+            """.trimIndent()
+
+        val shiftedReport = SdkmanListParser.parseVersionsReport(shiftedColumns)
+        assertEquals(VersionParseConfidence.Degraded, shiftedReport.confidence)
+        assertEquals(listOf("25.0.3-tem"), shiftedReport.versions.map { it.version })
+        assertEquals(2, shiftedReport.rejectedRows.size)
+    }
+
+    @Test
+    fun parsesAdversarialCatalogHeadersAndVersionTokensInLinearTime() {
+        val adversarialHeader = "a  ".repeat(20_000) + "not-a-url"
+        val catalogOutput =
+            """
+            --------------------------------------------------------------------------------
+            $adversarialHeader
+            Description text   with   extra    spaces.
+            ${'$'} sdk install ant
+            """.trimIndent()
+        val adversarialVersion = "a" + "-".repeat(20_000) + "!"
+        val versionsOutput =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor        | Use | Version      | Dist    | Status     | Identifier
+            --------------------------------------------------------------------------------
+             Temurin       |     | 25.0.3       | tem     |            | $adversarialVersion
+             Temurin       |     | 25.0.3       | tem     |            | 25.0.3-tem
+            ================================================================================
+            """.trimIndent()
+
+        val startedNanos = System.nanoTime()
+        val catalog = SdkmanListParser.parseCatalog(catalogOutput, emptySet())
+        val versionReport = SdkmanListParser.parseVersionsReport(versionsOutput)
+        val looseReport = SdkmanListParser.parseVersionsReport("$adversarialVersion 3.3.1")
+        val elapsedMillis = (System.nanoTime() - startedNanos) / 1_000_000L
+
+        assertEquals(listOf("ant"), catalog.map { it.name })
+        assertEquals("Description text with extra spaces.", catalog.single().description)
+        assertEquals(listOf("25.0.3-tem"), versionReport.versions.map { it.version })
+        assertEquals(VersionParseConfidence.Degraded, versionReport.confidence)
+        assertEquals(listOf("3.3.1"), looseReport.versions.map { it.version })
+        assertTrue(elapsedMillis < 2_000L, "Linear-time parsing took unexpectedly long: $elapsedMillis ms")
+    }
 }

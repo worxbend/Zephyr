@@ -64,29 +64,72 @@ data class ZephyrActionDescriptor(
     val allowedParameters: Set<String> = emptySet(),
 )
 
+private val ZEPHYR_ACTION_DESCRIPTORS: Map<ZephyrAction, ZephyrActionDescriptor> =
+    ZephyrAction.entries.associateWith { action ->
+        when (action) {
+            ZephyrAction.RefreshInstalled -> {
+                ZephyrActionDescriptor(
+                    ZephyrActionIds.REFRESH_INSTALLED,
+                    "Refresh installed state",
+                    "Reload local SDKMAN candidates.",
+                    false,
+                )
+            }
+
+            ZephyrAction.ScanLocalOnly -> {
+                ZephyrActionDescriptor(
+                    ZephyrActionIds.SCAN_LOCAL_ONLY,
+                    "Scan local-only versions",
+                    "Compare local versions with SDKMAN metadata.",
+                    false,
+                )
+            }
+
+            ZephyrAction.RefreshConnectivity -> {
+                ZephyrActionDescriptor(
+                    ZephyrActionIds.REFRESH_CONNECTIVITY,
+                    "Check connectivity",
+                    "Refresh SDKMAN service reachability.",
+                    false,
+                )
+            }
+
+            ZephyrAction.RunDiagnostics -> {
+                ZephyrActionDescriptor(
+                    ZephyrActionIds.RUN_DIAGNOSTICS,
+                    "Run connection diagnostics",
+                    "Run a read-only route-aware SDKMAN connection diagnostic.",
+                    false,
+                )
+            }
+
+            ZephyrAction.RefreshMetadata -> {
+                ZephyrActionDescriptor(
+                    ZephyrActionIds.REFRESH_METADATA,
+                    "Refresh metadata",
+                    "Open review for an SDKMAN metadata update.",
+                    true,
+                )
+            }
+
+            ZephyrAction.CheckSdkmanUpdates -> {
+                ZephyrActionDescriptor(
+                    ZephyrActionIds.CHECK_SDKMAN_UPDATES,
+                    "Check SDKMAN updates",
+                    "Open review for SDKMAN self-update.",
+                    true,
+                )
+            }
+        }
+    }
+
 val ZEPHYR_ACTIONS: List<ZephyrActionDescriptor> =
-    listOf(
-        ZephyrActionDescriptor(ZephyrActionIds.REFRESH_INSTALLED, "Refresh installed state", "Reload local SDKMAN candidates.", false),
-        ZephyrActionDescriptor(
-            ZephyrActionIds.SCAN_LOCAL_ONLY,
-            "Scan local-only versions",
-            "Compare local versions with SDKMAN metadata.",
-            false,
-        ),
-        ZephyrActionDescriptor(ZephyrActionIds.REFRESH_CONNECTIVITY, "Check connectivity", "Refresh SDKMAN service reachability.", false),
-        ZephyrActionDescriptor(
-            ZephyrActionIds.RUN_DIAGNOSTICS,
-            "Run connection diagnostics",
-            "Run a read-only route-aware SDKMAN connection diagnostic.",
-            false,
-        ),
-        ZephyrActionDescriptor(ZephyrActionIds.REFRESH_METADATA, "Refresh metadata", "Open review for an SDKMAN metadata update.", true),
-        ZephyrActionDescriptor(ZephyrActionIds.CHECK_SDKMAN_UPDATES, "Check SDKMAN updates", "Open review for SDKMAN self-update.", true),
-    )
+    ZephyrAction.entries.map(ZEPHYR_ACTION_DESCRIPTORS::getValue)
 
 fun ZephyrActionRequest.validationError(): String? {
     if (contractVersion != ZEPHYR_ACTION_CONTRACT_VERSION) return "Unsupported action contract version."
-    val descriptor = ZEPHYR_ACTIONS.firstOrNull { it.id == id } ?: return "Unknown action ID."
+    val action = ZephyrAction.fromId(id) ?: return "Unknown action ID."
+    val descriptor = ZEPHYR_ACTION_DESCRIPTORS.getValue(action)
     if (!parameters.keys.all { it in descriptor.allowedParameters }) return "Action contains unsupported parameters."
     if (parameters.values.any { value -> value.length > 512 || value.containsControlCharacters() }) {
         return "Action parameter contains invalid content."

@@ -75,16 +75,7 @@ sealed interface SdkmanTransaction {
         override val commands: List<PlannedSdkmanCommand>,
     ) : SdkmanTransaction {
         init {
-            require(commands.isNotEmpty()) { "A snapshot restore requires at least one step." }
-            require(
-                commands.all {
-                    it.action == SdkmanCommandAction.Install || it.action == SdkmanCommandAction.SetDefault
-                },
-            ) { "Snapshot restore supports only install and default steps." }
-            require(commands.distinct().size == commands.size) { "Snapshot restore steps must be unique." }
-            require(hasInstallBeforeDefaultOrder(commands)) {
-                "Snapshot restore must run every install before changing defaults."
-            }
+            requireValidInstallThenDefaultPlan(commands, "Snapshot restore")
         }
 
         override val title = "Restore ${commands.size} snapshot step(s)?"
@@ -100,16 +91,7 @@ sealed interface SdkmanTransaction {
     ) : SdkmanTransaction {
         init {
             require(profileName.isNotBlank()) { "A toolchain activation requires a profile name." }
-            require(commands.isNotEmpty()) { "A toolchain activation requires at least one step." }
-            require(
-                commands.all {
-                    it.action == SdkmanCommandAction.Install || it.action == SdkmanCommandAction.SetDefault
-                },
-            ) { "Toolchain activation supports only install and default steps." }
-            require(commands.distinct().size == commands.size) { "Toolchain activation steps must be unique." }
-            require(hasInstallBeforeDefaultOrder(commands)) {
-                "Toolchain activation must run every install before changing defaults."
-            }
+            requireValidInstallThenDefaultPlan(commands, "Toolchain activation")
         }
 
         override val title = "Activate “${profileName.trim()}”?"
@@ -143,7 +125,6 @@ sealed interface SdkmanTransaction {
         override val commands =
             targets
                 .filter(UpdateActivationTarget::requiresInstall)
-                .distinctBy { it.candidate to it.version }
                 .map { PlannedSdkmanCommand(SdkmanCommandAction.Install, it.candidate, it.version) } +
                 targets.map {
                     PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, it.candidate, it.version)
@@ -263,13 +244,38 @@ internal fun hasInstallBeforeDefaultOrder(commands: List<PlannedSdkmanCommand>):
     return firstDefault < 0 || commands.drop(firstDefault).all { it.action == SdkmanCommandAction.SetDefault }
 }
 
+internal fun hasUniqueDefaultCandidates(commands: List<PlannedSdkmanCommand>): Boolean {
+    val defaultCommands = commands.filter { it.action == SdkmanCommandAction.SetDefault }
+    return defaultCommands.distinctBy(PlannedSdkmanCommand::candidate).size == defaultCommands.size
+}
+
 internal fun isValidInstallThenDefaultPlan(commands: List<PlannedSdkmanCommand>): Boolean =
     commands.isNotEmpty() &&
         commands.all {
             it.action == SdkmanCommandAction.Install || it.action == SdkmanCommandAction.SetDefault
         } &&
         commands.distinct().size == commands.size &&
-        hasInstallBeforeDefaultOrder(commands)
+        hasInstallBeforeDefaultOrder(commands) &&
+        hasUniqueDefaultCandidates(commands)
+
+internal fun requireValidInstallThenDefaultPlan(
+    commands: List<PlannedSdkmanCommand>,
+    label: String,
+) {
+    require(commands.isNotEmpty()) { "$label requires at least one step." }
+    require(
+        commands.all {
+            it.action == SdkmanCommandAction.Install || it.action == SdkmanCommandAction.SetDefault
+        },
+    ) { "$label supports only install and default steps." }
+    require(commands.distinct().size == commands.size) { "$label steps must be unique." }
+    require(hasInstallBeforeDefaultOrder(commands)) {
+        "$label must run every install before changing defaults."
+    }
+    require(hasUniqueDefaultCandidates(commands)) {
+        "$label default steps must target unique candidates."
+    }
+}
 
 private fun requireValidTarget(
     candidate: String,

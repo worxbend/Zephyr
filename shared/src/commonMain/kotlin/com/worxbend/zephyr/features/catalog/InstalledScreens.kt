@@ -13,12 +13,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.TerminalLaunchResult
 import com.worxbend.zephyr.domain.CandidateKind
-import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.toJavaVersion
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersions
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersionsByCandidate
@@ -26,6 +27,7 @@ import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.CollectionViewMode
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun InstalledJdkScreen(
@@ -38,6 +40,8 @@ internal fun InstalledJdkScreen(
     var query by remember { mutableStateOf("") }
     var grouping by remember { mutableStateOf(JavaVersionGrouping.None) }
     var terminalResult by remember { mutableStateOf<TerminalLaunchResult?>(null) }
+    var launchingVersions by remember { mutableStateOf(emptySet<String>()) }
+    val coroutineScope = rememberCoroutineScope()
     val terminalLauncher = LocalAppServices.current.terminalLauncher
     val installed =
         remember(jdk?.installedVersions) {
@@ -101,18 +105,33 @@ internal fun InstalledJdkScreen(
             groups.forEach { (title, groupVersions) ->
                 if (title.isNotBlank()) item(key = "header:$title") { ZephyrSectionHeading(title) }
                 items(groupVersions, key = { it.identifier }) { version ->
-                    val protected = ProtectedVersion("java", version.identifier) in state.protectedVersions
+                    val protected = state.protectedVersions.containsTarget("java", version.identifier)
+                    val versionIdentifier = version.identifier
                     JdkVersionCard(
                         version = version,
                         default = jdk?.defaultVersion,
                         isProtected = protected,
-                        onToggleProtected = { onProtectionChange("java", version.identifier, !protected) },
-                        onClean = { onClean("java", listOf(version.identifier)) },
-                        cleanupEligible = version.identifier in cleanupVersions,
+                        onToggleProtected = { onProtectionChange("java", versionIdentifier, !protected) },
+                        onClean = { onClean("java", listOf(versionIdentifier)) },
+                        cleanupEligible = versionIdentifier in cleanupVersions,
                         onOpenTerminal =
                             state.sdkmanStatus.home?.takeIf(String::isNotBlank)?.let { sdkmanHome ->
                                 {
-                                    terminalResult = terminalLauncher.launch(sdkmanHome, "java", version.identifier)
+                                    if (versionIdentifier !in launchingVersions) {
+                                        launchingVersions = launchingVersions + versionIdentifier
+                                        coroutineScope.launch {
+                                            try {
+                                                terminalResult =
+                                                    terminalLauncher.launchSafely(
+                                                        sdkmanHome = sdkmanHome,
+                                                        candidate = "java",
+                                                        version = versionIdentifier,
+                                                    )
+                                            } finally {
+                                                launchingVersions = launchingVersions - versionIdentifier
+                                            }
+                                        }
+                                    }
                                 }
                             },
                     )
