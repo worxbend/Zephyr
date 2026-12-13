@@ -64,4 +64,16 @@ class SdkmanTransactionTest {
             )
         }
     }
+
+    @Test
+    fun snapshotRestoreRejectsDefaultBeforeInstall() {
+        assertFailsWith<IllegalArgumentException> {
+            SdkmanTransaction.SnapshotRestore(
+                listOf(
+                    PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"),
+                    PlannedSdkmanCommand(SdkmanCommandAction.Install, "gradle", "9.0"),
+                ),
+            )
+        }
+    }
 }

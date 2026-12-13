@@ -36,6 +36,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -60,6 +63,7 @@ internal fun GlobalSearchDialog(
     mode: SearchOverlayMode = SearchOverlayMode.GlobalSearch,
     onDismiss: () -> Unit,
     onSelect: (GlobalSearchTarget) -> Unit,
+    onSwitchMode: ((SearchOverlayMode) -> Unit)? = null,
 ) {
     var query by remember { mutableStateOf("") }
     val index =
@@ -68,21 +72,24 @@ internal fun GlobalSearchDialog(
             if (mode == SearchOverlayMode.CommandPalette) commandPaletteItems(allItems) else allItems
         }
     val results = remember(index, query) { searchGlobalIndex(index, query) }
-    var selectedIndex by remember(query) { mutableIntStateOf(0) }
+    var selectedIndex by remember(query, mode) { mutableIntStateOf(0) }
+    val clampedSelectedIndex = selectedIndex.coerceIn(0, (results.size - 1).coerceAtLeast(0))
     val focusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val metrics = LocalZephyrMetrics.current
 
-    LaunchedEffect(results, selectedIndex) {
-        selectedIndex = selectedIndex.coerceIn(0, (results.size - 1).coerceAtLeast(0))
+    LaunchedEffect(results, clampedSelectedIndex) {
+        if (selectedIndex != clampedSelectedIndex) {
+            selectedIndex = clampedSelectedIndex
+        }
         if (results.isNotEmpty()) {
             val visible = listState.layoutInfo.visibleItemsInfo
-            val selectedItem = visible.firstOrNull { it.index == selectedIndex }
+            val selectedItem = visible.firstOrNull { it.index == clampedSelectedIndex }
             // Scroll instantly: keyboard navigation stays deterministic and respects reduced motion.
             if (selectedItem == null || selectedItem.offset < listState.layoutInfo.viewportStartOffset ||
                 selectedItem.offset + selectedItem.size > listState.layoutInfo.viewportEndOffset
             ) {
-                listState.scrollToItem(selectedIndex)
+                listState.scrollToItem(clampedSelectedIndex)
             }
         }
     }
@@ -105,25 +112,37 @@ internal fun GlobalSearchDialog(
                         if (event.type != KeyEventType.KeyDown) {
                             false
                         } else {
-                            when (event.key) {
-                                Key.DirectionDown -> {
+                            val primaryModifier = event.isCtrlPressed || event.isMetaPressed
+                            when {
+                                primaryModifier && event.isShiftPressed && event.key == Key.P -> {
+                                    onSwitchMode?.invoke(SearchOverlayMode.CommandPalette)
+                                    onSwitchMode != null
+                                }
+
+                                primaryModifier && !event.isShiftPressed && event.key == Key.K -> {
+                                    onSwitchMode?.invoke(SearchOverlayMode.GlobalSearch)
+                                    onSwitchMode != null
+                                }
+
+                                event.key == Key.DirectionDown -> {
                                     if (results.isNotEmpty()) {
-                                        selectedIndex = (selectedIndex + 1).coerceAtMost(results.lastIndex)
+                                        selectedIndex = (clampedSelectedIndex + 1).coerceAtMost(results.lastIndex)
                                     }
                                     true
                                 }
 
-                                Key.DirectionUp -> {
-                                    selectedIndex = (selectedIndex - 1).coerceAtLeast(0)
+                                event.key == Key.DirectionUp -> {
+                                    selectedIndex = (clampedSelectedIndex - 1).coerceAtLeast(0)
                                     true
                                 }
 
-                                Key.Enter -> {
-                                    results.getOrNull(selectedIndex)?.let { onSelect(it.target) }
+                                event.key == Key.Enter || event.key == Key.NumPadEnter -> {
+                                    val targetIndex = selectedIndex.coerceIn(0, (results.size - 1).coerceAtLeast(0))
+                                    results.getOrNull(targetIndex)?.let { onSelect(it.target) }
                                     true
                                 }
 
-                                Key.Escape -> {
+                                event.key == Key.Escape -> {
                                     onDismiss()
                                     true
                                 }
@@ -211,7 +230,7 @@ internal fun GlobalSearchDialog(
                     itemsIndexed(results, key = { _, item -> item.id }) { indexInList, item ->
                         GlobalSearchResultRow(
                             item = item,
-                            selected = indexInList == selectedIndex,
+                            selected = indexInList == clampedSelectedIndex,
                             onFocus = { selectedIndex = indexInList },
                             onClick = {
                                 selectedIndex = indexInList

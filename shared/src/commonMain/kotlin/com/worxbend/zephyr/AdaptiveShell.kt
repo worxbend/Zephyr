@@ -18,3 +18,5 @@ internal val ShellLayout.hasPersistentNavigation: Boolean
 
 internal val ShellLayout.showsFullToolbar: Boolean
     get() = this == ShellLayout.Wide
+
+internal fun usesCompactHeader(widthDp: Float): Boolean = widthDp < 600f

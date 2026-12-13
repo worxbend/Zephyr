@@ -28,7 +28,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.formatLocalTimestamp
 import com.worxbend.zephyr.domain.BatchItemStatus
@@ -47,6 +50,7 @@ import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import kotlin.math.roundToInt
 
 @Composable
 internal fun OverviewScreen(
@@ -56,12 +60,19 @@ internal fun OverviewScreen(
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
 ) {
     val metrics = LocalZephyrMetrics.current
-    val jdk = state.candidates.firstOrNull { it.kind == CandidateKind.Jdk }
-    val sdks = state.candidates.count { it.kind == CandidateKind.Sdk }
-    val installedVersions = state.candidates.sumOf { candidate -> candidate.installedVersions.count { it.isInstalled } }
-    val localOnly = state.candidates.sumOf { it.localOnlyVersionCount }
+    val candidatesByName = remember(state.candidates) { state.candidates.associateBy { it.name } }
+    val catalogByName = remember(state.catalog) { state.catalog.associateBy { it.name } }
+    val jdk = remember(state.candidates) { state.candidates.firstOrNull { it.kind == CandidateKind.Jdk } }
+    val sdks = remember(state.candidates) { state.candidates.count { it.kind == CandidateKind.Sdk } }
+    val installedVersions =
+        remember(state.candidates) {
+            state.candidates.sumOf { candidate -> candidate.installedVersions.count { it.isInstalled } }
+        }
+    val localOnly = remember(state.candidates) { state.candidates.sumOf { it.localOnlyVersionCount } }
     val desiredState = settings.desiredToolchainState
-    val desiredDrift = desiredState?.let { calculateDesiredStateDrift(it, state.candidates) }
+    val desiredDrift = remember(desiredState, state.candidates) { desiredState?.let { calculateDesiredStateDrift(it, state.candidates) } }
+    val sortedFavoriteCandidates = remember(settings.favoriteCandidates) { settings.favoriteCandidates.sorted() }
+    val sortedFavoriteJdkVendors = remember(settings.favoriteJdkVendors) { settings.favoriteJdkVendors.sorted() }
 
     ZephyrScrollPane(
         modifier = Modifier.fillMaxSize(),
@@ -203,8 +214,8 @@ internal fun OverviewScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             settings.recentCandidates.forEach { candidate ->
-                                val installed = state.candidates.firstOrNull { it.name == candidate }
-                                val remote = state.catalog.firstOrNull { it.name == candidate }
+                                val installed = candidatesByName[candidate]
+                                val remote = catalogByName[candidate]
                                 val label = installed?.displayName ?: remote?.displayName ?: displayNameFor(candidate)
                                 val kind = installed?.kind ?: remote?.kind
                                 ZephyrToolbarButton(
@@ -252,17 +263,17 @@ internal fun OverviewScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            settings.favoriteCandidates.sorted().forEach { candidate ->
+                            sortedFavoriteCandidates.forEach { candidate ->
                                 val label =
-                                    state.catalog.firstOrNull { it.name == candidate }?.displayName
-                                        ?: state.candidates.firstOrNull { it.name == candidate }?.displayName
+                                    catalogByName[candidate]?.displayName
+                                        ?: candidatesByName[candidate]?.displayName
                                         ?: displayNameFor(candidate)
                                 ZephyrToolbarButton(
                                     label = "★ $label",
                                     onClick = { viewModel.navigate(ZephyrRoute.SdkDetail(candidate)) },
                                 )
                             }
-                            settings.favoriteJdkVendors.sorted().forEach { vendor ->
+                            sortedFavoriteJdkVendors.forEach { vendor ->
                                 ZephyrToolbarButton(
                                     label = "★ ${javaProviderName(vendor) ?: vendor}",
                                     onClick = { viewModel.navigate(ZephyrRoute.BrowseJdks) },
@@ -326,12 +337,16 @@ internal fun UpdateCenterScreen(
 ) {
     val metrics = LocalZephyrMetrics.current
     val browserLauncher = LocalAppServices.current.browserLauncher
-    val updates = availableCandidateUpdates(state.candidates, state.catalog)
-    val updateIds = updates.map { "${it.candidate}:${it.targetVersion}" }
+    val updates = remember(state.candidates, state.catalog) { availableCandidateUpdates(state.candidates, state.catalog) }
+    val updateIds = remember(updates) { updates.map { "${it.candidate}:${it.targetVersion}" } }
+    val updateIdSet = remember(updateIds) { updateIds.toSet() }
+    val groupedUpdates = remember(updates) { updates.groupBy { it.kind } }
+    val missingCount = remember(updates) { updates.count { it.state == StableTargetState.Missing } }
+    val activationCount = remember(updates) { updates.count { it.state == StableTargetState.InstalledInactive } }
     var selected by remember { mutableStateOf(emptySet<String>()) }
     var releaseNotesMessage by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(updateIds) {
-        selected = selected.intersect(updateIds.toSet())
+    LaunchedEffect(updateIdSet) {
+        selected = selected.intersect(updateIdSet)
     }
 
     Column(
@@ -402,13 +417,13 @@ internal fun UpdateCenterScreen(
                     ZephyrToolbarButton(
                         label = if (selected.size == updates.size) "Clear selection" else "Select all",
                         onClick = {
-                            selected = if (selected.size == updates.size) emptySet() else updateIds.toSet()
+                            selected = if (selected.size == updates.size) emptySet() else updateIdSet
                         },
                     )
                     Text(
                         "${selected.size} selected • " +
-                            "${updates.count { it.state == StableTargetState.Missing }} install(s) • " +
-                            "${updates.count { it.state == StableTargetState.InstalledInactive }} activation(s)",
+                            "$missingCount install(s) • " +
+                            "$activationCount activation(s)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -475,11 +490,15 @@ internal fun UpdateCenterScreen(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(metrics.spacing),
                 ) {
-                    updates.groupBy { it.kind }.forEach { (kind, group) ->
-                        item {
+                    groupedUpdates.forEach { (kind, group) ->
+                        item(key = "header:${kind.name}", contentType = "update-section-header") {
                             ZephyrSectionHeading(if (kind == CandidateKind.Jdk) "JDK updates" else "SDK updates")
                         }
-                        items(group, key = { "${it.candidate}:${it.targetVersion}" }) { update ->
+                        items(
+                            items = group,
+                            key = { "${it.candidate}:${it.targetVersion}" },
+                            contentType = { "update-row" },
+                        ) { update ->
                             val id = "${update.candidate}:${update.targetVersion}"
                             ZephyrPanel(Modifier.fillMaxWidth()) {
                                 ZephyrRecordLayout(
@@ -789,21 +808,43 @@ internal fun KeyValueRow(
     label: String,
     value: String,
 ) {
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        if (maxWidth < 520.dp * zephyrContentScale()) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(value, style = MaterialTheme.typography.bodyMedium)
+    val contentScale = zephyrContentScale()
+    Layout(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        content = {
+            Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(value, style = MaterialTheme.typography.bodyMedium)
+        },
+    ) { measurables, constraints ->
+        val maxWidth = constraints.maxWidth
+        val breakpointPx = (520.dp * contentScale).roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        if (!constraints.hasBoundedWidth || maxWidth < breakpointPx) {
+            val labelPlaceable = measurables[0].measure(loose)
+            val valuePlaceable = measurables[1].measure(loose)
+            val gapPx = 4.dp.roundToPx()
+            val width =
+                if (constraints.hasBoundedWidth) {
+                    maxWidth
+                } else {
+                    constraints.constrainWidth(maxOf(labelPlaceable.width, valuePlaceable.width))
+                }
+            val height = constraints.constrainHeight(labelPlaceable.height + gapPx + valuePlaceable.height)
+            layout(width, height) {
+                labelPlaceable.placeRelative(0, 0)
+                valuePlaceable.placeRelative(0, labelPlaceable.height + gapPx)
             }
         } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                Text(
-                    label,
-                    modifier = Modifier.weight(0.4f),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(value, modifier = Modifier.weight(0.6f), style = MaterialTheme.typography.bodyMedium)
+            val gapPx = 20.dp.roundToPx()
+            val available = (maxWidth - gapPx).coerceAtLeast(0)
+            val labelWidth = (available * 0.4f).roundToInt()
+            val valueWidth = (available - labelWidth).coerceAtLeast(0)
+            val labelPlaceable = measurables[0].measure(loose.copy(minWidth = labelWidth, maxWidth = labelWidth))
+            val valuePlaceable = measurables[1].measure(loose.copy(minWidth = valueWidth, maxWidth = valueWidth))
+            val height = constraints.constrainHeight(maxOf(labelPlaceable.height, valuePlaceable.height))
+            layout(maxWidth, height) {
+                labelPlaceable.placeRelative(0, 0)
+                valuePlaceable.placeRelative(labelWidth + gapPx, 0)
             }
         }
     }

@@ -13,6 +13,14 @@ enum class CleanupBlockReason {
     NotInstalledLocalOnly,
 }
 
+internal fun Set<ProtectedVersion>.containsTarget(
+    candidate: String,
+    version: String,
+): Boolean =
+    isValidSdkmanCandidateName(candidate) &&
+        isValidSdkmanVersion(version) &&
+        ProtectedVersion(candidate, version) in this
+
 fun cleanupEligibility(
     candidate: Candidate,
     protectedVersions: Set<ProtectedVersion>,
@@ -27,7 +35,7 @@ fun cleanupEligibility(
             when {
                 !evidenceTrusted || candidate.remoteEvidence != RemoteEvidenceState.LiveComplete -> CleanupBlockReason.Unverified
                 version == candidate.defaultVersion || installed?.isDefault == true -> CleanupBlockReason.Default
-                ProtectedVersion(candidate.name, version) in protectedVersions -> CleanupBlockReason.Protected
+                protectedVersions.containsTarget(candidate.name, version) -> CleanupBlockReason.Protected
                 installed?.isInstalled != true || !installed.isConfirmedLocalOnly -> CleanupBlockReason.NotInstalledLocalOnly
                 else -> null
             }

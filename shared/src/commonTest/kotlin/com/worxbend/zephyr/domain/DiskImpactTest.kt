@@ -23,5 +23,75 @@ class DiskImpactTest {
                 explanation = "invalid",
             )
         }
+        assertFailsWith<IllegalArgumentException> {
+            DiskImpactEstimate(
+                kind = DiskImpactKind.None,
+                bytes = 0,
+                availableBytes = -1,
+                confidence = EstimateConfidence.Exact,
+                explanation = "invalid",
+            )
+        }
+    }
+
+    @Test
+    fun enforcesKindBytesAndConfidenceConsistency() {
+        assertEquals(
+            DiskImpactKind.None,
+            DiskImpactEstimate(
+                kind = DiskImpactKind.None,
+                bytes = null,
+                confidence = EstimateConfidence.Exact,
+                explanation = "none",
+            ).kind,
+        )
+        assertFailsWith<IllegalArgumentException> {
+            DiskImpactEstimate(
+                kind = DiskImpactKind.Unknown,
+                bytes = 128,
+                confidence = EstimateConfidence.Unknown,
+                explanation = "unknown with bytes",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DiskImpactEstimate(
+                kind = DiskImpactKind.Unknown,
+                bytes = null,
+                confidence = EstimateConfidence.Exact,
+                explanation = "unknown with exact confidence",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DiskImpactEstimate(
+                kind = DiskImpactKind.None,
+                bytes = 64,
+                confidence = EstimateConfidence.Exact,
+                explanation = "none with bytes",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DiskImpactEstimate(
+                kind = DiskImpactKind.None,
+                bytes = 0,
+                confidence = EstimateConfidence.Unknown,
+                explanation = "none with unknown confidence",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DiskImpactEstimate(
+                kind = DiskImpactKind.Required,
+                bytes = null,
+                confidence = EstimateConfidence.Estimated,
+                explanation = "required without bytes",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DiskImpactEstimate(
+                kind = DiskImpactKind.Reclaimable,
+                bytes = 1_024,
+                confidence = EstimateConfidence.Unknown,
+                explanation = "reclaimable with unknown confidence",
+            )
+        }
     }
 }

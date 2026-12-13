@@ -9,6 +9,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -100,8 +101,12 @@ internal fun ZephyrTheme(
     reducedMotion: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val baseMetrics = if (density == UiDensity.Compact) CompactMetrics else ComfortableMetrics
-    val metrics = baseMetrics.scaledForText(textScale.factor)
+    val metrics =
+        remember(density, textScale) {
+            val baseMetrics = if (density == UiDensity.Compact) CompactMetrics else ComfortableMetrics
+            baseMetrics.scaledForText(textScale.factor)
+        }
+    val typography = remember(textScale) { typographyFor(textScale) }
     CompositionLocalProvider(
         LocalZephyrMetrics provides metrics,
         LocalReducedMotion provides reducedMotion,
@@ -110,7 +115,7 @@ internal fun ZephyrTheme(
     ) {
         MaterialTheme(
             colorScheme = if (darkTheme) ZephyrDarkColors else ZephyrLightColors,
-            typography = typographyFor(textScale),
+            typography = typography,
             shapes = ZephyrShapes,
             content = content,
         )

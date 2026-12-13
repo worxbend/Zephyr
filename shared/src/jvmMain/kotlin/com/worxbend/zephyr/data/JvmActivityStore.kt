@@ -4,8 +4,15 @@ import com.worxbend.zephyr.domain.ActivityAction
 import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
 import com.worxbend.zephyr.storage.AtomicDocumentStore
+import com.worxbend.zephyr.storage.resolveXdgDirectory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import java.util.Base64
@@ -16,6 +23,8 @@ internal class JvmActivityStore(
     private val retentionLimit: Int = DEFAULT_ACTIVITY_RETENTION,
 ) : ActivityStore {
     private val document = AtomicDocumentStore(destination)
+    private val mutex = Mutex()
+    private var blocked: Exception? = null
 
     init {
         require(retentionLimit > 0)
@@ -23,22 +32,47 @@ internal class JvmActivityStore(
 
     override suspend fun load(): List<ActivityEvent> =
         withContext(Dispatchers.IO) {
-            document
-                .read()
-                ?.let(::parseActivityLedger)
-                .orEmpty()
-                .sortedByDescending(ActivityEvent::timestampEpochMillis)
-                .take(retentionLimit)
+            mutex.withLock {
+                checkReadable()
+                    .sortedByDescending(ActivityEvent::timestampEpochMillis)
+                    .take(retentionLimit)
+            }
         }
 
     override suspend fun save(events: List<ActivityEvent>) =
         withContext(Dispatchers.IO) {
-            val retained =
-                events
-                    .sortedByDescending(ActivityEvent::timestampEpochMillis)
-                    .take(retentionLimit)
-            document.replace(renderActivityLedger(retained, sensitivePaths()))
+            mutex.withLock {
+                // Revalidate even if load was not called or the file changed after successful hydration.
+                // A failed read poisons this instance so an empty caller fallback cannot overwrite evidence.
+                checkReadable()
+                val retained =
+                    events
+                        .sortedByDescending(ActivityEvent::timestampEpochMillis)
+                        .take(retentionLimit)
+                document.replace(renderActivityLedger(retained, sensitivePaths()))
+            }
         }
+
+    private fun checkReadable(): List<ActivityEvent> {
+        blocked?.let { throw it }
+        val content =
+            try {
+                document.read()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (failure: Exception) {
+                blocked = failure
+                throw failure
+            }
+        return try {
+            content?.let(::parseActivityLedger).orEmpty()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            blocked = failure
+            throw failure
+        }
+    }
 }
 
 actual fun createActivityStore(): ActivityStore = JvmActivityStore()
@@ -69,33 +103,50 @@ internal fun parseActivityLedger(content: String): List<ActivityEvent> {
     require(lines.firstOrNull() == "$ACTIVITY_LEDGER_MAGIC\t$ACTIVITY_LEDGER_VERSION") {
         "Unsupported activity-center ledger."
     }
-    return lines.drop(1).mapNotNull { line ->
+    return lines.drop(1).map { line ->
         val fields = line.split('\t')
-        if (fields.size != 6) return@mapNotNull null
-        runCatching {
-            ActivityEvent(
-                id = fields[0].toLong().also { require(it >= 0) },
-                timestampEpochMillis = fields[1].toLong().also { require(it >= 0) },
-                severity = ActivitySeverity.valueOf(fields[2]),
-                acknowledged = fields[3].toBooleanStrict(),
-                action = fields[4].takeIf(String::isNotEmpty)?.let(ActivityAction::valueOf),
-                message = decodeActivityField(fields[5]).trim().also { require(it.isNotEmpty()) },
-            )
-        }.getOrNull()
+        require(fields.size == 6) { "Malformed activity-center ledger row." }
+        val id = fields[0].toLongOrNull()
+        require(id != null && id >= 0) { "Malformed activity event id." }
+        val timestamp = fields[1].toLongOrNull()
+        require(timestamp != null && timestamp >= 0) { "Malformed activity event timestamp." }
+        val severity = ActivitySeverity.valueOf(fields[2])
+        val acknowledged = fields[3].toBooleanStrict()
+        val action = fields[4].takeIf(String::isNotEmpty)?.let(ActivityAction::valueOf)
+        val message = decodeActivityField(fields[5]).trim()
+        require(message.isNotEmpty()) { "Activity event message must not be blank." }
+        ActivityEvent(
+            id = id,
+            timestampEpochMillis = timestamp,
+            severity = severity,
+            acknowledged = acknowledged,
+            action = action,
+            message = message,
+        )
     }
 }
 
 private fun encodeActivityField(value: String): String = ACTIVITY_FIELD_ENCODER.encodeToString(value.toByteArray(StandardCharsets.UTF_8))
 
-private fun decodeActivityField(value: String): String = String(ACTIVITY_FIELD_DECODER.decode(value), StandardCharsets.UTF_8)
+private fun decodeActivityField(value: String): String {
+    val bytes = ACTIVITY_FIELD_DECODER.decode(value)
+    return try {
+        StandardCharsets.UTF_8
+            .newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+            .toString()
+    } catch (failure: CharacterCodingException) {
+        throw IllegalArgumentException("Malformed UTF-8 in activity field.", failure)
+    }
+}
 
-private fun defaultActivityStorePath(): Path {
-    val stateHome =
-        System
-            .getenv("XDG_STATE_HOME")
-            ?.takeIf(String::isNotBlank)
-            ?.let(Path::of)
-            ?: Path.of(System.getProperty("user.home"), ".local", "state")
+internal fun defaultActivityStorePath(
+    xdgStateHome: String? = System.getenv("XDG_STATE_HOME"),
+    userHome: String = System.getProperty("user.home"),
+): Path {
+    val stateHome = resolveXdgDirectory(xdgStateHome, Path.of(userHome, ".local", "state"))
     return stateHome.resolve("zephyr").resolve("activity-center-v1.ledger")
 }
 

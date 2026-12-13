@@ -45,7 +45,7 @@ internal fun compareProjectToolchain(
             target = target,
             status =
                 when {
-                    candidate?.defaultVersion == target.version -> ProjectTargetStatus.Current
+                    installed && candidate.defaultVersion == target.version -> ProjectTargetStatus.Current
                     installed -> ProjectTargetStatus.DefaultChange
                     else -> ProjectTargetStatus.Install
                 },

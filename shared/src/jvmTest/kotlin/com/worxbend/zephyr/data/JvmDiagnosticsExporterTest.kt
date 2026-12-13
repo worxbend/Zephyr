@@ -157,4 +157,60 @@ class JvmDiagnosticsExporterTest {
                 directory.toFile().deleteRecursively()
             }
         }
+
+    @Test
+    fun skipsDanglingSymlinkAndRetriesOnToctouCollision() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-support-symlink-race-")
+            try {
+                val fixedClock = 1_721_234_567_000L
+                val snapshot =
+                    DiagnosticsSnapshot(
+                        generatedAtEpochMillis = fixedClock,
+                        sdkmanStatus = SdkmanStatus(true, "/opt/custom-sdkman", "SDKMAN 5.20"),
+                        connectivityStatus =
+                            ConnectivityStatus.from(
+                                ConnectivityDiagnostic(ConnectivityRouteKind.Direct, fixedClock, 10, ConnectivityOutcome.Online),
+                            ),
+                        integrityChecks = emptyList(),
+                        installedCandidates = 1,
+                        installedVersions = 1,
+                        localOnlyVersions = 0,
+                        protectedVersions = 0,
+                        journal = emptyList(),
+                    )
+                val firstExport = JvmDiagnosticsExporter({ directory }, { fixedClock }, { emptyList() }).export(snapshot)
+                val basePath =
+                    java.nio.file.Path
+                        .of(firstExport.path)
+                Files.delete(basePath)
+                val missingTarget = directory.resolve("nonexistent-support.txt")
+                Files.createSymbolicLink(basePath, missingTarget)
+
+                var raceInjected = false
+                val racingExporter =
+                    JvmDiagnosticsExporter(
+                        outputDirectory = { directory },
+                        clock = { fixedClock },
+                        sensitivePaths = { emptyList() },
+                        writeFile = { candidate, content ->
+                            if (!raceInjected) {
+                                raceInjected = true
+                                createNewUtf8ExportFile(candidate, "raced")
+                            }
+                            createNewUtf8ExportFile(candidate, content)
+                        },
+                    )
+                val racedExport = racingExporter.export(snapshot)
+                val racedPath =
+                    java.nio.file.Path
+                        .of(racedExport.path)
+
+                assertFalse(Files.exists(missingTarget), "Dangling symlink target must never be created")
+                assertTrue(racedPath.fileName.toString().endsWith("-3.txt"), "Expected -3.txt after symlink and race, got $racedPath")
+                assertTrue(racedPath.readText().contains("Zephyr Support Bundle"))
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
 }

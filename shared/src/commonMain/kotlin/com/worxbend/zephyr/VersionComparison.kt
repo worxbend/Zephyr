@@ -2,6 +2,7 @@ package com.worxbend.zephyr
 
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.javaProviderCode
 import com.worxbend.zephyr.domain.javaProviderName
 
@@ -34,6 +35,6 @@ internal fun Candidate.comparisonRows(
                 default = version.isDefault || defaultVersion == version.version,
                 available = version.isRemoteAvailable,
                 localOnly = version.isConfirmedLocalOnly,
-                protected = ProtectedVersion(name, version.version) in protectedVersions,
+                protected = protectedVersions.containsTarget(name, version.version),
             )
         }

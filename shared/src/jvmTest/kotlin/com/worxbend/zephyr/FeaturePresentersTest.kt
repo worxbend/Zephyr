@@ -126,6 +126,27 @@ class FeaturePresentersTest {
         }
 
     @Test
+    fun snapshotPresenterSeedsInitialCandidatesSynchronously() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val candidate = memoryLocalOnlyCandidate()
+            val presenter =
+                EnvironmentSnapshotPresenter(
+                    service = ports.snapshots,
+                    parentScope = backgroundScope,
+                    initialCandidates = listOf(candidate),
+                    clock = { 456L },
+                )
+            assertEquals(456L, presenter.state.value.current.capturedAtEpochMillis)
+            assertEquals(
+                listOf("gradle"),
+                presenter.state.value.current.candidates
+                    .map { it.candidate },
+            )
+            presenter.close()
+        }
+
+    @Test
     fun workspaceRefreshCancelsObsoleteReadAndPublishesOnlyNewestReferenceSet() =
         runTest {
             val ports = MemoryRouteServices()

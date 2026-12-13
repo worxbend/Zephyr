@@ -6,8 +6,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -18,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.data.TerminalLaunchResult
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.toJavaVersion
@@ -35,27 +34,39 @@ internal fun InstalledJdkScreen(
     onProtectionChange: (String, String, Boolean) -> Unit,
     onClean: (String, List<String>) -> Unit,
 ) {
-    val jdk = state.candidates.firstOrNull { it.name == "java" }
+    val jdk = remember(state.candidates) { state.candidates.firstOrNull { it.name == "java" } }
     var query by remember { mutableStateOf("") }
     var grouping by remember { mutableStateOf(JavaVersionGrouping.None) }
-    var terminalMessage by remember { mutableStateOf<String?>(null) }
+    var terminalResult by remember { mutableStateOf<TerminalLaunchResult?>(null) }
     val terminalLauncher = LocalAppServices.current.terminalLauncher
     val installed =
-        jdk
-            ?.installedVersions
-            .orEmpty()
-            .asSequence()
-            .filter { it.isInstalled }
-            .map { it.toJavaVersion() }
-            .toList()
-    val filtered = installed.filterByQuery(query)
+        remember(jdk?.installedVersions) {
+            jdk
+                ?.installedVersions
+                .orEmpty()
+                .asSequence()
+                .filter { it.isInstalled }
+                .map { it.toJavaVersion() }
+                .toList()
+        }
+    val filtered = remember(installed, query) { installed.filterByQuery(query) }
+    val groups = remember(filtered, grouping) { filtered.groupBy(grouping) }
+    val cleanupVersions =
+        remember(state.localOnlyScanProgress, state.protectedVersions, jdk) {
+            jdk?.let { trustedCleanupVersions(state, it).toSet() }.orEmpty()
+        }
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle("Installed JDK", "${installed.size} local Java version(s) managed by SDKMAN.")
-        terminalMessage?.let {
+        terminalResult?.let { result ->
             Text(
-                it,
+                result.message,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color =
+                    if (result.launched) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
             )
         }
         FlowRow(
@@ -86,11 +97,10 @@ internal fun InstalledJdkScreen(
             EmptyState("No matching JDKs", "No installed Java versions match \"$query\".", "Clear search") { query = "" }
             return@Column
         }
-        val groups = filtered.groupBy(grouping)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
             groups.forEach { (title, groupVersions) ->
-                if (title.isNotBlank()) item { ZephyrSectionHeading(title) }
-                items(groupVersions) { version ->
+                if (title.isNotBlank()) item(key = "header:$title") { ZephyrSectionHeading(title) }
+                items(groupVersions, key = { it.identifier }) { version ->
                     val protected = ProtectedVersion("java", version.identifier) in state.protectedVersions
                     JdkVersionCard(
                         version = version,
@@ -98,14 +108,11 @@ internal fun InstalledJdkScreen(
                         isProtected = protected,
                         onToggleProtected = { onProtectionChange("java", version.identifier, !protected) },
                         onClean = { onClean("java", listOf(version.identifier)) },
-                        cleanupEligible = jdk != null && version.identifier in trustedCleanupVersions(state, jdk),
+                        cleanupEligible = version.identifier in cleanupVersions,
                         onOpenTerminal =
                             state.sdkmanStatus.home?.takeIf(String::isNotBlank)?.let { sdkmanHome ->
                                 {
-                                    terminalMessage =
-                                        terminalLauncher
-                                            .launch(sdkmanHome, "java", version.identifier)
-                                            .message
+                                    terminalResult = terminalLauncher.launch(sdkmanHome, "java", version.identifier)
                                 }
                             },
                     )
@@ -123,14 +130,20 @@ internal fun InstalledSdksScreen(
     onNavigate: (ZephyrRoute) -> Unit,
     onClean: (String, List<String>) -> Unit,
 ) {
-    val sdks = state.candidates.filter { it.kind == CandidateKind.Sdk }
+    val sdks = remember(state.candidates) { state.candidates.filter { it.kind == CandidateKind.Sdk } }
     var query by remember { mutableStateOf("") }
     val filtered =
-        sdks.filter { candidate ->
-            query.isBlank() ||
-                candidate.displayName.contains(query, ignoreCase = true) ||
-                candidate.name.contains(query, ignoreCase = true) ||
-                candidate.defaultVersion.orEmpty().contains(query, ignoreCase = true)
+        remember(sdks, query) {
+            sdks.filter { candidate ->
+                query.isBlank() ||
+                    candidate.displayName.contains(query, ignoreCase = true) ||
+                    candidate.name.contains(query, ignoreCase = true) ||
+                    candidate.defaultVersion.orEmpty().contains(query, ignoreCase = true)
+            }
+        }
+    val cleanupVersionsByCandidate =
+        remember(state.localOnlyScanProgress, state.protectedVersions, filtered) {
+            trustedCleanupVersionsByCandidate(state, filtered)
         }
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle("Installed SDKs", "${sdks.size} package(s) currently present in your SDKMAN candidates directory.")
@@ -165,7 +178,7 @@ internal fun InstalledSdksScreen(
                 CandidateGrid(
                     candidates = filtered,
                     protectedVersions = state.protectedVersions,
-                    cleanupVersionsByCandidate = trustedCleanupVersionsByCandidate(state, filtered),
+                    cleanupVersionsByCandidate = cleanupVersionsByCandidate,
                     onOpen = { onNavigate(ZephyrRoute.SdkDetail(it.name)) },
                     onClean = onClean,
                 )
@@ -173,7 +186,7 @@ internal fun InstalledSdksScreen(
                 CandidateTable(
                     candidates = filtered,
                     protectedVersions = state.protectedVersions,
-                    cleanupVersionsByCandidate = trustedCleanupVersionsByCandidate(state, filtered),
+                    cleanupVersionsByCandidate = cleanupVersionsByCandidate,
                     onOpen = { onNavigate(ZephyrRoute.SdkDetail(it.name)) },
                     onClean = onClean,
                 )

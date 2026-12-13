@@ -91,6 +91,57 @@ class AppRuntimeTest {
             assertIs<SettingsCloseResult.Saved>(runtime.requestClose())
         }
 
+    @Test
+    fun retryCloseDoesNotRunPreQuiesceAfterRuntimeIsAlreadyClosed() =
+        runTest {
+            var saveCalls = 0
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load() = AppSettings()
+
+                        override suspend fun save(settings: AppSettings) {
+                            saveCalls++
+                        }
+                    },
+                    dispatcher,
+                )
+            val viewModel = ZephyrViewModel(missingRepository(), dispatcher)
+            val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
+            val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies)
+            runCurrent()
+
+            assertIs<SettingsCloseResult.Saved>(runtime.requestClose())
+            val savesAfterClose = saveCalls
+            assertIs<SettingsCloseResult.Saved>(runtime.requestClose(retry = true))
+            assertEquals(savesAfterClose, saveCalls)
+            assertEquals(true, runtime.isClosed)
+        }
+
+    @Test
+    fun closeBestEffortStopsRuntimeWithoutThrowing() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load() = AppSettings()
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    dispatcher,
+                )
+            val viewModel = ZephyrViewModel(missingRepository(), dispatcher)
+            val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
+            val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies)
+            runCurrent()
+
+            runtime.closeBestEffort()
+            runCurrent()
+            assertFalse(runtime.isClosed)
+        }
+
     private fun missingRepository() =
         Proxy.newProxyInstance(
             SdkmanRepository::class.java.classLoader,

@@ -1,7 +1,6 @@
 package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -10,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -24,7 +22,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
@@ -33,6 +37,7 @@ import com.worxbend.zephyr.domain.JavaVersion
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.cleanupEligibility
 import com.worxbend.zephyr.domain.javaProviderName
+import kotlin.math.roundToInt
 
 /** Keep record identity readable before allowing actions to wrap underneath it. */
 @Composable
@@ -41,29 +46,58 @@ internal fun ZephyrRecordLayout(
     content: @Composable () -> Unit,
     actions: @Composable () -> Unit,
 ) {
-    val fontScale = zephyrContentScale()
-    BoxWithConstraints(modifier) {
-        val actionWidth = maxWidth * 0.45f
-        if (maxWidth < 760.dp * fontScale) {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                content()
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) { actions() }
+    val contentScale = zephyrContentScale()
+    Layout(
+        modifier = modifier,
+        content = {
+            Column { content() }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                actions()
+            }
+        },
+    ) { measurables, constraints ->
+        val maxWidth = constraints.maxWidth
+        val breakpointPx = (760.dp * contentScale).roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        if (!constraints.hasBoundedWidth || maxWidth < breakpointPx) {
+            val contentPlaceable =
+                measurables[0].measure(
+                    if (constraints.hasBoundedWidth) loose.copy(minWidth = maxWidth, maxWidth = maxWidth) else loose,
+                )
+            val actionsPlaceable = measurables[1].measure(loose)
+            val gapPx = if (actionsPlaceable.height > 0) 12.dp.roundToPx() else 0
+            val width =
+                if (constraints.hasBoundedWidth) {
+                    maxWidth
+                } else {
+                    constraints.constrainWidth(maxOf(contentPlaceable.width, actionsPlaceable.width))
+                }
+            val height = constraints.constrainHeight(contentPlaceable.height + gapPx + actionsPlaceable.height)
+            layout(width, height) {
+                contentPlaceable.placeRelative(0, 0)
+                if (actionsPlaceable.height > 0) {
+                    actionsPlaceable.placeRelative(0, contentPlaceable.height + gapPx)
+                }
             }
         } else {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) { content() }
-                FlowRow(
-                    modifier = Modifier.widthIn(max = actionWidth),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) { actions() }
+            val horizontalGapPx = 20.dp.roundToPx()
+            val actionMaxWidth = (maxWidth * 0.45f).roundToInt().coerceAtMost((maxWidth - horizontalGapPx).coerceAtLeast(0))
+            val actionsPlaceable = measurables[1].measure(loose.copy(maxWidth = actionMaxWidth))
+            val gapPx = if (actionsPlaceable.width > 0) horizontalGapPx else 0
+            val contentWidth = (maxWidth - actionsPlaceable.width - gapPx).coerceAtLeast(0)
+            val contentPlaceable = measurables[0].measure(loose.copy(minWidth = contentWidth, maxWidth = contentWidth))
+            val height = constraints.constrainHeight(maxOf(contentPlaceable.height, actionsPlaceable.height))
+            layout(maxWidth, height) {
+                contentPlaceable.placeRelative(0, (height - contentPlaceable.height) / 2)
+                if (actionsPlaceable.width > 0) {
+                    actionsPlaceable.placeRelative(
+                        (maxWidth - actionsPlaceable.width).coerceAtLeast(0),
+                        (height - actionsPlaceable.height) / 2,
+                    )
+                }
             }
         }
     }
@@ -234,8 +268,22 @@ internal fun PackageTable(
                         },
                     ) {
                         CopyTextButton(item.name, "Copy key")
-                        TextButton(onClick = { onFavoriteChange(item.name, !favorite) }) {
-                            Text(if (favorite) "★" else "☆")
+                        TextButton(
+                            onClick = { onFavoriteChange(item.name, !favorite) },
+                            modifier =
+                                Modifier.semantics {
+                                    contentDescription =
+                                        if (favorite) {
+                                            "Remove ${item.displayName} from favorites"
+                                        } else {
+                                            "Add ${item.displayName} to favorites"
+                                        }
+                                },
+                        ) {
+                            Text(
+                                if (favorite) "★" else "☆",
+                                modifier = Modifier.clearAndSetSemantics {},
+                            )
                         }
                     }
                 }

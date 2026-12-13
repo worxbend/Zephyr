@@ -1,9 +1,11 @@
 package com.worxbend.zephyr
 
+import com.worxbend.zephyr.actions.ZEPHYR_ACTIONS
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -44,7 +46,16 @@ class GlobalSearchTest {
         assertTrue(index.any { it.kind == GlobalSearchKind.Candidate && it.title == "Gradle" })
         assertTrue(index.any { it.kind == GlobalSearchKind.Version && it.title == "21.0.5-tem" })
         assertTrue(index.any { it.kind == GlobalSearchKind.Setting && it.title == "Theme preference" })
-        assertTrue(index.any { it.kind == GlobalSearchKind.Action && it.title == "Refresh local state" })
+        assertTrue(index.any { it.kind == GlobalSearchKind.Action && it.title == "Refresh installed state" })
+        ZEPHYR_ACTIONS.forEach { descriptor ->
+            assertTrue(
+                index.any {
+                    it.kind == GlobalSearchKind.Action &&
+                        it.title == descriptor.title &&
+                        it.subtitle == descriptor.description
+                },
+            )
+        }
     }
 
     @Test
@@ -80,7 +91,25 @@ class GlobalSearchTest {
         assertTrue(commands.none { it.kind == GlobalSearchKind.Candidate || it.kind == GlobalSearchKind.Version })
         assertEquals(
             "Ctrl/⌘ Shift R",
-            commands.single { it.title == "Refresh local state" }.shortcut,
+            commands.single { it.title == "Refresh installed state" }.shortcut,
         )
+    }
+
+    @Test
+    fun versionIndexReportsUnknownRemoteAvailability() {
+        val unknownVersion =
+            java.copy(
+                installedVersions =
+                    listOf(
+                        CandidateVersion(
+                            version = "17.0.12-tem",
+                            isInstalled = true,
+                            isDefault = false,
+                            remoteAvailability = RemoteAvailability.Unknown,
+                        ),
+                    ),
+            )
+        val result = searchGlobalIndex(buildGlobalSearchIndex(listOf(unknownVersion), emptyList()), "17.0.12").single()
+        assertTrue(result.subtitle.contains("Availability unknown"))
     }
 }

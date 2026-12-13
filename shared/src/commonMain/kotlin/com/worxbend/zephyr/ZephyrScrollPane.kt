@@ -1,6 +1,7 @@
 package com.worxbend.zephyr
 
 import androidx.compose.foundation.LocalScrollbarStyle
+import androidx.compose.foundation.ScrollbarStyle
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,6 +10,10 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.verticalScroll
@@ -36,11 +41,37 @@ internal fun ZephyrScrollPane(
         VerticalScrollbar(
             adapter = rememberScrollbarAdapter(scroll),
             modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
-            style =
-                LocalScrollbarStyle.current.copy(
-                    unhoverColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    hoverColor = MaterialTheme.colorScheme.onSurface,
-                ),
+            style = zephyrScrollbarStyle(),
         )
     }
 }
+
+/** Show where long desktop lazy lists continue, without drawing over trailing row actions. */
+@Composable
+internal fun ZephyrLazyScrollPane(
+    modifier: Modifier = Modifier,
+    spacing: Dp = 10.dp,
+    state: LazyListState = rememberLazyListState(),
+    content: LazyListScope.() -> Unit,
+) {
+    Box(modifier) {
+        LazyColumn(
+            state = state,
+            modifier = Modifier.fillMaxSize().padding(end = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(spacing),
+            content = content,
+        )
+        VerticalScrollbar(
+            adapter = rememberScrollbarAdapter(state),
+            modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+            style = zephyrScrollbarStyle(),
+        )
+    }
+}
+
+@Composable
+private fun zephyrScrollbarStyle(): ScrollbarStyle =
+    LocalScrollbarStyle.current.copy(
+        unhoverColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        hoverColor = MaterialTheme.colorScheme.onSurface,
+    )

@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.storage
 
 import com.worxbend.zephyr.data.operationTestDirectory
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermission
 import kotlin.test.Test
@@ -73,6 +74,38 @@ class AtomicDocumentStoreTest {
             Files.createSymbolicLink(alias, external)
             assertFailsWith<IllegalStateException> { AtomicDocumentStore(alias.resolve("journal")).replace("new") }
             Files.list(external).use { assertTrue(it.toList().isEmpty()) }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun oversizedReplacementFailsBeforeCreatingMissingParentDirectories() {
+        val directory = operationTestDirectory("zephyr-oversize-nodir-")
+        try {
+            val missingParent = directory.resolve("nested/state")
+            val store = AtomicDocumentStore(missingParent.resolve("journal"))
+            assertFailsWith<IllegalStateException> { store.replace("x".repeat(8 * 1_024 * 1_024 + 1)) }
+            assertFalse(Files.exists(directory.resolve("nested")))
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cleanupFailureIsAddedAsSuppressedAndDoesNotMaskPrimaryException() {
+        val directory = operationTestDirectory("zephyr-cleanup-suppressed-")
+        try {
+            val path = directory.resolve("journal")
+            val store =
+                AtomicDocumentStore(
+                    destination = path,
+                    move = { _, _ -> throw IOException("primary move failure") },
+                    deleteTemporary = { throw IOException("cleanup failure") },
+                )
+            val failure = assertFailsWith<IOException> { store.replace("payload") }
+            assertEquals("primary move failure", failure.message)
+            assertEquals(listOf("cleanup failure"), failure.suppressed.map { it.message })
         } finally {
             directory.toFile().deleteRecursively()
         }

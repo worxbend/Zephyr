@@ -16,19 +16,39 @@ internal fun operationNotification(
     longRunningThresholdMillis: Long = 10_000L,
 ): OperationNotification? {
     val completedAt = entry.completedAtEpochMillis ?: return null
-    if (entry.status == OperationStatus.Running || policy == OperationNotificationPolicy.Off) return null
+    if (policy == OperationNotificationPolicy.Off) return null
     val duration = (completedAt - entry.startedAtEpochMillis).coerceAtLeast(0)
     if (policy == OperationNotificationPolicy.LongRunning && duration < longRunningThresholdMillis) return null
     val stepCount = entry.transaction.commands.size
-    val succeeded = entry.status == OperationStatus.Succeeded
+    val (title, message) =
+        when (entry.status) {
+            OperationStatus.Running -> {
+                return null
+            }
+
+            OperationStatus.Succeeded -> {
+                "Toolchain operation completed" to
+                    "$stepCount reviewed step(s) completed in Zephyr."
+            }
+
+            OperationStatus.Failed -> {
+                "Toolchain operation needs attention" to
+                    "$stepCount reviewed step(s) finished with a failure. Open Task Center for details."
+            }
+
+            OperationStatus.Interrupted -> {
+                "Toolchain operation interrupted" to
+                    "$stepCount reviewed step(s) stopped before completion. Open Task Center to review or resume."
+            }
+
+            OperationStatus.Indeterminate -> {
+                "Toolchain operation needs verification" to
+                    "$stepCount reviewed step(s) could not be verified automatically. Open Task Center to check status."
+            }
+        }
     return OperationNotification(
         entryId = entry.id,
-        title = if (succeeded) "Toolchain operation completed" else "Toolchain operation needs attention",
-        message =
-            if (succeeded) {
-                "$stepCount reviewed step(s) completed in Zephyr."
-            } else {
-                "$stepCount reviewed step(s) finished with a failure. Open Task Center for details."
-            },
+        title = title,
+        message = message,
     )
 }

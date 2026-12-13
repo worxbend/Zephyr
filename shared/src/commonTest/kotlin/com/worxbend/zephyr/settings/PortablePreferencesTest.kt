@@ -6,6 +6,9 @@ import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.InstallTarget
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class PortablePreferencesTest {
     @Test
@@ -16,7 +19,7 @@ class PortablePreferencesTest {
                 favoriteCandidates = setOf("gradle", "kotlin"),
                 toolchainProfiles =
                     listOf(
-                        ToolchainProfile("Backend\tJVM", listOf(InstallTarget("java", "21-tem"))),
+                        ToolchainProfile("Backend JVM", listOf(InstallTarget("java", "21-tem"))),
                     ),
                 projectWorkspaces =
                     listOf(
@@ -28,7 +31,7 @@ class PortablePreferencesTest {
                         sourceLabel = "Source profile",
                         candidates = listOf(DesiredCandidateState("java", "21-tem", listOf("21-tem"))),
                     ),
-                savedJdkFilters = listOf(SavedJdkFilter("Local", "17\nlts", "Installed", "tem", "Version")),
+                savedJdkFilters = listOf(SavedJdkFilter("Local\tFilter", "17\nlts", "Installed", "tem", "Version")),
                 navigationWidthDp = 300,
             )
         val portable = source.portablePreferences()
@@ -61,5 +64,102 @@ class PortablePreferencesTest {
         assertEquals(DesiredStateSourceKind.Snapshot, machineState.desiredToolchainState?.sourceKind)
         assertEquals("Machine baseline", machineState.desiredToolchainState?.sourceLabel)
         assertEquals(false, rendered.contains("/private/work/backend"))
+    }
+
+    @Test
+    fun carriageReturnsAndEscapeSequencesRoundTripLosslessly() {
+        val portable =
+            AppSettings(
+                savedJdkFilters =
+                    listOf(
+                        SavedJdkFilter(
+                            name = "Win\r\nFilter\t\\r",
+                            query = "21\r17\r\n\\n\\t\\\\",
+                            status = "Installed",
+                            providerCode = "tem",
+                            sort = "Version",
+                        ),
+                    ),
+                favoriteJdkVendors = setOf("tem\rzulu"),
+                recentCandidates = listOf("java\r\nkotlin"),
+            ).portablePreferences()
+
+        val rendered = renderPortablePreferences(portable)
+        assertFalse('\r' in rendered)
+        assertTrue("\\r" in rendered)
+
+        val parsed = parsePortablePreferences(rendered)
+        assertEquals(portable, parsed)
+        assertEquals(rendered, renderPortablePreferences(parsed))
+        assertEquals(portable, parsePortablePreferences(rendered.replace("\n", "\r\n")))
+    }
+
+    @Test
+    fun malformedRecordAritiesFailWithIllegalArgumentException() {
+        val base = renderPortablePreferences(AppSettings().portablePreferences())
+        val malformedRecords =
+            listOf(
+                "profile\tBackend",
+                "profile\tBackend\tjava",
+                "profile\tBackend\tjava\t21-tem\textra",
+                "filter\tLocal",
+                "filter\tLocal\t17\tInstalled\ttem",
+                "filter\tLocal\t17\tInstalled\ttem\tVersion\textra",
+                "favorite-candidate\tjava\textra",
+                "favorite-vendor\ttem\textra",
+                "recent\tjava\textra",
+            )
+
+        malformedRecords.forEach { record ->
+            assertFailsWith<IllegalArgumentException>("Expected rejection for record: $record") {
+                parsePortablePreferences("$base$record\n")
+            }
+        }
+    }
+
+    @Test
+    fun unknownRecordTagsFailWithIllegalArgumentException() {
+        val base = renderPortablePreferences(AppSettings().portablePreferences())
+        val unknownRecords =
+            listOf(
+                "unknown\tvalue",
+                "workspace\t/tmp/.sdkmanrc\tBackend",
+                "pro\\file\tBackend\tjava\t21-tem",
+            )
+
+        unknownRecords.forEach { record ->
+            assertFailsWith<IllegalArgumentException>("Expected rejection for unknown record: $record") {
+                parsePortablePreferences("$base$record\n")
+            }
+        }
+    }
+
+    @Test
+    fun invalidProfileNamesAndSdkmanTargetsFailWithIllegalArgumentException() {
+        val base = renderPortablePreferences(AppSettings().portablePreferences())
+        val invalidProfiles =
+            listOf(
+                "profile\t\tjava\t21-tem",
+                "profile\t   \tjava\t21-tem",
+                "profile\tBackend\\tJVM\tjava\t21-tem",
+                "profile\tBackend\\nJVM\tjava\t21-tem",
+                "profile\tBackend\\rJVM\tjava\t21-tem",
+                "profile\tBackend\u0000JVM\tjava\t21-tem",
+                "profile\tBackend\u007FJVM\tjava\t21-tem",
+                "profile\tBackend\t\t21-tem",
+                "profile\tBackend\t../java\t21-tem",
+                "profile\tBackend\tJava\t21-tem",
+                "profile\tBackend\tjava;rm\t21-tem",
+                "profile\tBackend\tjava\t",
+                "profile\tBackend\tjava\t../21-tem",
+                "profile\tBackend\tjava\t21 tem",
+                "profile\tBackend\tjava\t${"1".repeat(257)}",
+            )
+
+        invalidProfiles.forEach { record ->
+            assertFailsWith<IllegalArgumentException>("Expected rejection for invalid profile: $record") {
+                parsePortablePreferences("$base$record\n")
+            }
+        }
     }
 }

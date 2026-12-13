@@ -3,7 +3,6 @@ package com.worxbend.zephyr
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -67,10 +66,11 @@ internal fun ToolchainProfilesScreen(
             "Save named default-version sets, compare them with this machine, and activate the complete environment.",
         )
         ZephyrPanel(Modifier.fillMaxWidth()) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 OutlinedTextField(
                     value = profileName,
@@ -80,7 +80,7 @@ internal fun ToolchainProfilesScreen(
                     label = { Text("Profile name") },
                     placeholder = { Text("Backend, Android, Data…") },
                 )
-                Column(Modifier.weight(1f)) {
+                Column {
                     Text("Capture current defaults", fontWeight = FontWeight.SemiBold)
                     Text(
                         "${currentDefaults.size} candidate default(s) will be saved.",
@@ -122,8 +122,8 @@ internal fun ToolchainProfilesScreen(
         ) {
             items(settings.toolchainProfiles, key = ToolchainProfile::name) { profile ->
                 val activationPlan = planToolchainActivation(profile.targets, state.candidates)
-                val profileDesiredState = desiredStateFromProfile(profile)
-                val isDesiredState = settings.desiredToolchainState == profileDesiredState
+                val profileDesiredState = desiredStateFromProfileOrNull(profile)
+                val isDesiredState = profileDesiredState != null && settings.desiredToolchainState == profileDesiredState
                 val missingCount = activationPlan.count { it.action == SdkmanCommandAction.Install }
                 val defaultChangeCount = activationPlan.count { it.action == SdkmanCommandAction.SetDefault }
                 ZephyrPanel(Modifier.fillMaxWidth()) {
@@ -131,22 +131,22 @@ internal fun ToolchainProfilesScreen(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
+                        ZephyrRecordLayout(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            content = {
+                                Column {
+                                    Text(profile.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        when {
+                                            activationPlan.isEmpty() -> "${profile.targets.size} target(s) active"
+                                            else -> "$missingCount missing • $defaultChangeCount default change(s)"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(profile.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    when {
-                                        activationPlan.isEmpty() -> "${profile.targets.size} target(s) active"
-                                        else -> "$missingCount missing • $defaultChangeCount default change(s)"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
                             if (activationPlan.isNotEmpty()) {
                                 ZephyrToolbarButton(
                                     label = "Review activation (${activationPlan.size})",
@@ -164,9 +164,12 @@ internal fun ToolchainProfilesScreen(
                             } else {
                                 ZephyrToolbarButton(
                                     label = "Use as desired",
+                                    enabled = profileDesiredState != null,
                                     onClick = {
-                                        onSettingsChange {
-                                            it.copy(desiredToolchainState = profileDesiredState)
+                                        profileDesiredState?.let { desired ->
+                                            onSettingsChange {
+                                                it.copy(desiredToolchainState = desired)
+                                            }
                                         }
                                     },
                                 )

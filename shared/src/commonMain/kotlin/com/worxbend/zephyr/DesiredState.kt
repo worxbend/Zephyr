@@ -4,48 +4,84 @@ import com.worxbend.zephyr.data.EnvironmentSnapshot
 import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.DesiredStateSourceKind
 import com.worxbend.zephyr.domain.DesiredToolchainState
+import com.worxbend.zephyr.domain.containsControlCharacters
+import com.worxbend.zephyr.domain.isControlCharacter
+import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
+import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.settings.ToolchainProfile
 
 internal fun desiredStateFromProfile(profile: ToolchainProfile): DesiredToolchainState =
-    DesiredToolchainState(
+    requireNotNull(desiredStateFromProfileOrNull(profile)) {
+        "Profile cannot produce a valid desired toolchain state."
+    }
+
+internal fun desiredStateFromProfileOrNull(profile: ToolchainProfile): DesiredToolchainState? {
+    val candidates =
+        profile.targets
+            .distinctBy { it.candidate }
+            .sortedBy { it.candidate }
+            .map { target ->
+                if (!isValidSdkmanCandidateName(target.candidate) || !isValidSdkmanVersion(target.version)) {
+                    return null
+                }
+                DesiredCandidateState(
+                    candidate = target.candidate,
+                    defaultVersion = target.version,
+                    installedVersions = listOf(target.version),
+                )
+            }
+    if (candidates.isEmpty()) return null
+    return DesiredToolchainState(
         sourceKind = DesiredStateSourceKind.Profile,
         sourceLabel = profile.name.normalizedDesiredSourceLabel(),
-        candidates =
-            profile.targets
-                .distinctBy { it.candidate }
-                .sortedBy { it.candidate }
-                .map {
-                    DesiredCandidateState(
-                        candidate = it.candidate,
-                        defaultVersion = it.version,
-                        installedVersions = listOf(it.version),
-                    )
-                },
+        candidates = candidates,
     )
+}
 
 internal fun desiredStateFromSnapshot(snapshot: EnvironmentSnapshot): DesiredToolchainState =
-    DesiredToolchainState(
+    requireNotNull(desiredStateFromSnapshotOrNull(snapshot)) {
+        "Snapshot cannot produce a valid desired toolchain state."
+    }
+
+internal fun desiredStateFromSnapshotOrNull(snapshot: EnvironmentSnapshot): DesiredToolchainState? {
+    val candidates =
+        snapshot.candidates
+            .filter { it.installedVersions.isNotEmpty() }
+            .distinctBy { it.candidate }
+            .sortedBy { it.candidate }
+            .map { entry ->
+                val versions = entry.installedVersions.distinct().sorted()
+                if (!isValidSdkmanCandidateName(entry.candidate) || !versions.all(::isValidSdkmanVersion)) {
+                    return null
+                }
+                DesiredCandidateState(
+                    candidate = entry.candidate,
+                    defaultVersion = entry.defaultVersion?.takeIf { it in versions },
+                    installedVersions = versions,
+                )
+            }
+    if (candidates.isEmpty()) return null
+    return DesiredToolchainState(
         sourceKind = DesiredStateSourceKind.Snapshot,
         sourceLabel = "Snapshot ${snapshot.capturedAtEpochMillis}",
-        candidates =
-            snapshot.candidates
-                .filter { it.installedVersions.isNotEmpty() }
-                .sortedBy { it.candidate }
-                .map {
-                    DesiredCandidateState(
-                        candidate = it.candidate,
-                        defaultVersion = it.defaultVersion,
-                        installedVersions = it.installedVersions.distinct().sorted(),
-                    )
-                },
+        candidates = candidates,
     )
+}
 
 private const val MAX_DESIRED_SOURCE_LABEL_LENGTH = 80
 
-private fun String.normalizedDesiredSourceLabel(): String =
-    trim()
-        .map { if (it.code < 32 || it.code == 127) ' ' else it }
-        .joinToString("")
-        .trim()
+private fun String.normalizedDesiredSourceLabel(): String {
+    val trimmed = trim()
+    val sanitized =
+        if (trimmed.containsControlCharacters()) {
+            trimmed
+                .map { if (it.isControlCharacter()) ' ' else it }
+                .joinToString("")
+                .trim()
+        } else {
+            trimmed
+        }
+    return sanitized
         .ifBlank { "Saved profile" }
         .take(MAX_DESIRED_SOURCE_LABEL_LENGTH)
+}

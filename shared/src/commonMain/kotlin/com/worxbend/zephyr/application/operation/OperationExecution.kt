@@ -8,7 +8,10 @@ import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
+
+internal const val SDKMAN_UPDATED_OUTCOME = "SDKMAN was updated."
 
 /** Executes one durable plan step; never retries a mutation or performs presentation refreshes. */
 internal class OperationExecution(
@@ -42,35 +45,50 @@ internal class OperationExecution(
                 }
 
                 SdkmanCommandAction.SelfUpdate -> {
-                    when (val result = repository.selfUpdate()) {
-                        SdkmanSelfUpdateStatus.NotChecked -> {
-                            CommandOutcome(
-                                false,
-                                "SDKMAN update was not checked.",
-                                CommandOutcomeStatus.Indeterminate,
-                            )
-                        }
-
-                        SdkmanSelfUpdateStatus.UpToDate -> {
-                            CommandOutcome(true, "SDKMAN is up to date.")
-                        }
-
-                        SdkmanSelfUpdateStatus.Updated -> {
-                            CommandOutcome(true, "SDKMAN was updated.")
-                        }
-
-                        is SdkmanSelfUpdateStatus.Failed -> {
-                            CommandOutcome(false, result.message)
-                        }
-                    }
+                    executeSelfUpdate()
                 }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
+            ZephyrLogger.warn("Task step ${command.action.name} failed with an unexpected exception.", failure)
             // A thrown adapter error does not prove the external effect did not happen.
             CommandOutcome(false, failure.message ?: "Task outcome could not be verified.", CommandOutcomeStatus.Indeterminate)
         }
+
+    private suspend fun executeSelfUpdate(): CommandOutcome =
+        when (val result = repository.selfUpdate()) {
+            SdkmanSelfUpdateStatus.NotChecked -> {
+                CommandOutcome(
+                    success = false,
+                    message = "SDKMAN update was not checked.",
+                    status = CommandOutcomeStatus.Indeterminate,
+                )
+            }
+
+            SdkmanSelfUpdateStatus.UpToDate -> {
+                CommandOutcome(success = true, message = "SDKMAN is up to date.")
+            }
+
+            SdkmanSelfUpdateStatus.Updated -> {
+                CommandOutcome(success = true, message = SDKMAN_UPDATED_OUTCOME)
+            }
+
+            is SdkmanSelfUpdateStatus.Failed -> {
+                val status =
+                    if (isTimeoutFailureMessage(result.message)) {
+                        CommandOutcomeStatus.Indeterminate
+                    } else {
+                        CommandOutcomeStatus.Failed
+                    }
+                CommandOutcome(success = false, message = result.message, status = status)
+            }
+        }
+}
+
+private fun isTimeoutFailureMessage(message: String): Boolean {
+    val normalized = message.lowercase()
+    return "timed out" in normalized || "timeout" in normalized
 }
 
 internal fun CommandOutcome.operationStepStatus(): OperationStepStatus =

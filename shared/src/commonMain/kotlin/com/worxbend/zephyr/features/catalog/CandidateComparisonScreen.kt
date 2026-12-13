@@ -22,7 +22,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.worxbend.zephyr.domain.BatchItemStatus
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
@@ -33,14 +32,22 @@ internal fun CandidateComparisonScreen(
     viewModel: ZephyrViewModel,
 ) {
     val metrics = LocalZephyrMetrics.current
-    val candidates = state.candidates.filter { it.installedVersions.size >= 2 }
-    val candidateKeys = candidates.map { it.name }
-    var candidateName by remember(candidateKeys) { mutableStateOf(candidateKeys.firstOrNull()) }
-    val candidate = candidates.firstOrNull { it.name == candidateName }
+    val candidates = remember(state.candidates) { state.candidates.filter { it.installedVersions.size >= 2 } }
+    var preferredCandidateName by remember { mutableStateOf<String?>(null) }
+    val candidate =
+        remember(candidates, preferredCandidateName) {
+            candidates.firstOrNull { it.name == preferredCandidateName } ?: candidates.firstOrNull()
+        }
+    val activeCandidateName = candidate?.name
     val versions = candidate?.installedVersions.orEmpty()
-    var selected by remember(candidateName, versions) {
-        mutableStateOf(versions.take(2).map { it.version }.toSet())
+    val availableVersionIds = remember(versions) { versions.mapTo(linkedSetOf()) { it.version } }
+    var chosenVersions by remember(activeCandidateName) {
+        mutableStateOf(versions.take(2).mapTo(linkedSetOf()) { it.version }.toSet())
     }
+    val selected =
+        remember(chosenVersions, availableVersionIds) {
+            chosenVersions.intersect(availableVersionIds)
+        }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -68,7 +75,7 @@ internal fun CandidateComparisonScreen(
                 ZephyrToolbarButton(
                     label = item.displayName,
                     detail = item.installedVersions.size.toString(),
-                    onClick = { candidateName = item.name },
+                    onClick = { preferredCandidateName = item.name },
                 )
             }
         }
@@ -83,7 +90,7 @@ internal fun CandidateComparisonScreen(
                         Checkbox(
                             checked = version.version in selected,
                             onCheckedChange = { checked ->
-                                selected = if (checked) selected + version.version else selected - version.version
+                                chosenVersions = if (checked) selected + version.version else selected - version.version
                             },
                         )
                         Text(version.version)
@@ -97,34 +104,44 @@ internal fun CandidateComparisonScreen(
                 "Comparison remains hidden until two or more versions are selected.",
                 "Select first two",
             ) {
-                selected = versions.take(2).map { it.version }.toSet()
+                chosenVersions = versions.take(2).map { it.version }.toSet()
             }
             return@Column
         }
-        val rows = candidate?.comparisonRows(selected, state.protectedVersions).orEmpty()
+        val rows =
+            remember(candidate, selected, state.protectedVersions) {
+                candidate?.comparisonRows(selected, state.protectedVersions).orEmpty()
+            }
         ZephyrPanel(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().padding(metrics.panelPadding)) {
-                ComparisonTableRow(
-                    values = listOf("Version", "Vendor", "Installed", "Default", "Available", "Local-only", "Protected"),
-                    header = true,
-                )
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    items(rows, key = VersionComparisonRow::version) { row ->
+            BoxWithConstraints(Modifier.fillMaxSize().padding(metrics.panelPadding)) {
+                val compact = maxWidth < 900.dp * zephyrContentScale()
+                Column(Modifier.fillMaxSize()) {
+                    if (!compact) {
                         ComparisonTableRow(
-                            values =
-                                listOf(
-                                    row.version,
-                                    row.vendor,
-                                    row.installed.yesNo(),
-                                    row.default.yesNo(),
-                                    row.available.yesNo(),
-                                    row.localOnly.yesNo(),
-                                    row.protected.yesNo(),
-                                ),
+                            values = COMPARISON_HEADERS,
+                            compact = false,
+                            header = true,
                         )
+                    }
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(rows, key = VersionComparisonRow::version) { row ->
+                            ComparisonTableRow(
+                                values =
+                                    listOf(
+                                        row.version,
+                                        row.vendor,
+                                        row.installed.yesNo(),
+                                        row.default.yesNo(),
+                                        row.available.yesNo(),
+                                        row.localOnly.yesNo(),
+                                        row.protected.yesNo(),
+                                    ),
+                                compact = compact,
+                            )
+                        }
                     }
                 }
             }
@@ -132,54 +149,52 @@ internal fun CandidateComparisonScreen(
     }
 }
 
+private val COMPARISON_HEADERS = listOf("Version", "Vendor", "Installed", "Default", "Available", "Local-only", "Protected")
+
 @Composable
 private fun ComparisonTableRow(
     values: List<String>,
+    compact: Boolean,
     header: Boolean = false,
 ) {
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 7.dp)) {
-        if (maxWidth < 900.dp * zephyrContentScale()) {
-            if (!header) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(values.first(), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        val labels = listOf("Version", "Vendor", "Installed", "Default", "Available", "Local-only", "Protected")
-                        values.drop(1).forEachIndexed { index, value ->
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    labels[index + 1],
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Text(value, style = MaterialTheme.typography.bodySmall)
-                            }
+    if (compact) {
+        if (!header) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(values.first(), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    values.drop(1).forEachIndexed { index, value ->
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                COMPARISON_HEADERS[index + 1],
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(value, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
             }
-        } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                values.forEachIndexed { index, value ->
-                    Text(
-                        value,
-                        modifier = Modifier.weight(if (index < 2) 1.45f else 1f),
-                        style = if (header) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodySmall,
-                        color = if (header) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                        fontWeight = if (header || index == 0) FontWeight.SemiBold else FontWeight.Normal,
-                    )
-                }
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            values.forEachIndexed { index, value ->
+                Text(
+                    value,
+                    modifier = Modifier.weight(if (index < 2) 1.45f else 1f),
+                    style = if (header) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodySmall,
+                    color = if (header) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                    fontWeight = if (header || index == 0) FontWeight.SemiBold else FontWeight.Normal,
+                )
             }
         }
     }
 }
 
 private fun Boolean.yesNo(): String = if (this) "Yes" else "No"
-
-internal fun batchStatusTone(status: BatchItemStatus): BadgeTone =
-    when (status) {
-        BatchItemStatus.Succeeded -> BadgeTone.Success
-        BatchItemStatus.Failed -> BadgeTone.Error
-        BatchItemStatus.Skipped -> BadgeTone.Warning
-        BatchItemStatus.Running -> BadgeTone.Primary
-        BatchItemStatus.Pending -> BadgeTone.Neutral
-    }

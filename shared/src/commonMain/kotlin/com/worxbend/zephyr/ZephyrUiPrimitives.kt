@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -45,10 +46,12 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -67,6 +70,7 @@ import com.worxbend.zephyr.domain.BatchItemStatus
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.OperationStatus
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
+import kotlinx.coroutines.delay
 import org.jetbrains.compose.resources.painterResource
 import zephyr.shared.generated.resources.Res
 import zephyr.shared.generated.resources.ic_jdk
@@ -296,11 +300,12 @@ internal fun ContextActionArea(
     }
 }
 
-private fun String.withLinks(linkColor: Color): AnnotatedString {
-    val urlPattern = Regex("""https?://[^\s)]+""")
-    return buildAnnotatedString {
+private val URL_LINK_PATTERN = Regex("""https?://[^\s)]+""")
+
+private fun String.withLinks(linkColor: Color): AnnotatedString =
+    buildAnnotatedString {
         append(this@withLinks)
-        urlPattern.findAll(this@withLinks).forEach { match ->
+        URL_LINK_PATTERN.findAll(this@withLinks).forEach { match ->
             addLink(
                 LinkAnnotation.Url(
                     url = match.value.trimEnd('.', ','),
@@ -311,7 +316,6 @@ private fun String.withLinks(linkColor: Color): AnnotatedString {
             )
         }
     }
-}
 
 @Composable
 internal fun AccordionHeader(
@@ -329,6 +333,7 @@ internal fun AccordionHeader(
             .clip(RoundedCornerShape(metrics.cornerRadius))
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f))
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(metrics.cornerRadius))
+            .semantics { stateDescription = if (collapsed) "Collapsed" else "Expanded" }
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 11.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -457,6 +462,7 @@ internal fun Badge(
         badgeSymbol(tone)?.let { symbol ->
             Text(
                 symbol,
+                modifier = Modifier.clearAndSetSemantics {},
                 color = foreground,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
@@ -495,10 +501,11 @@ internal fun MessageOverlay(
     val message = event?.message ?: legacyMessage ?: return
     val eventId = event?.id ?: LEGACY_MESSAGE_EVENT_ID
     val severity = event?.severity ?: if (state.errorMessage != null) ActivitySeverity.Error else ActivitySeverity.Info
-    LaunchedEffect(eventId, severity) {
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    LaunchedEffect(eventId, severity, message) {
         if (severity != ActivitySeverity.Error) {
-            kotlinx.coroutines.delay(10_000)
-            onDismiss(eventId)
+            delay(10_000)
+            latestOnDismiss(eventId)
         }
     }
     val tone =
@@ -537,61 +544,69 @@ internal fun MessageOverlay(
 
 internal const val LEGACY_MESSAGE_EVENT_ID = Long.MIN_VALUE
 
-@Composable
-internal fun BusyOverlay(state: ZephyrUiState.Ready) {
-    val label =
-        when {
-            state.batchUninstallProgress.any { it.status == BatchItemStatus.Running } -> {
-                val completed =
-                    state.batchUninstallProgress.count {
-                        it.status == BatchItemStatus.Succeeded || it.status == BatchItemStatus.Failed
-                    }
-                "Uninstalling version ${completed + 1} of ${state.batchUninstallProgress.size}"
-            }
+private fun <T> batchStepProgress(
+    items: List<T>,
+    statusOf: (T) -> BatchItemStatus,
+    verb: String,
+): String? {
+    if (items.none { statusOf(it) == BatchItemStatus.Running }) return null
+    val completed =
+        items.count {
+            val status = statusOf(it)
+            status == BatchItemStatus.Succeeded || status == BatchItemStatus.Failed
+        }
+    return "$verb ${completed + 1} of ${items.size}"
+}
 
-            state.batchInstallProgress.any { it.status == BatchItemStatus.Running } -> {
-                val completed =
-                    state.batchInstallProgress.count {
-                        it.status == BatchItemStatus.Succeeded || it.status == BatchItemStatus.Failed
-                    }
-                "Installing toolchain item ${completed + 1} of ${state.batchInstallProgress.size}"
-            }
-
-            state.localOnlyScanInProgress -> {
-                state.localOnlyScanProgress?.let {
+internal fun ZephyrUiState.Ready.busyLabel(): String? =
+    batchStepProgress(batchUninstallProgress, { it.status }, "Uninstalling version")
+        ?: batchStepProgress(batchInstallProgress, { it.status }, "Installing toolchain item")
+        ?: batchStepProgress(snapshotRestoreProgress, { it.status }, "Restoring snapshot step")
+        ?: batchStepProgress(updateActivationProgress, { it.status }, "Activating update step")
+        ?: when {
+            localOnlyScanInProgress -> {
+                localOnlyScanProgress?.let {
                     "Scanning local-only versions: ${it.completed} of ${it.total} completed" +
                         if (it.activeCandidates.isEmpty()) "" else "; active ${it.activeCandidates.joinToString()}"
                 } ?: "Scanning local-only versions"
             }
 
-            state.storageScanInProgress -> {
+            storageScanInProgress -> {
                 "Measuring installed payloads"
             }
 
-            state.isCatalogLoading -> {
+            isCatalogLoading -> {
                 "Loading SDKMAN catalog"
             }
 
-            state.detailLoadingCandidate != null -> {
+            detailLoadingCandidate != null -> {
                 "Loading package details"
             }
 
-            state.transactionPreviewLoading -> {
-                "Calculating disk impact"
+            journalExportInProgress -> {
+                "Exporting operation journal"
             }
 
-            state.diagnosticsExportInProgress -> {
+            diagnosticsExportInProgress -> {
                 "Exporting support bundle"
             }
 
-            state.isRefreshing -> {
-                "Refreshing"
+            transactionPreviewLoading -> {
+                "Calculating disk impact"
+            }
+
+            isRefreshing -> {
+                "Refreshing SDKMAN state"
             }
 
             else -> {
-                return
+                null
             }
         }
+
+@Composable
+internal fun BusyOverlay(state: ZephyrUiState.Ready) {
+    val label = state.busyLabel() ?: return
     Box(
         Modifier.fillMaxSize().padding(top = LocalZephyrMetrics.current.toolbarHeight + 12.dp),
         contentAlignment = Alignment.TopCenter,
@@ -602,6 +617,7 @@ internal fun BusyOverlay(state: ZephyrUiState.Ready) {
                 .clip(MaterialTheme.shapes.large)
                 .background(MaterialTheme.colorScheme.surface)
                 .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
+                .semantics { liveRegion = LiveRegionMode.Polite }
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),

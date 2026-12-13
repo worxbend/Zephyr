@@ -27,12 +27,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.data.ProxyCredentialStatus
 import com.worxbend.zephyr.features.settings.SettingsPresenter
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.CleanupGracePeriod
 import com.worxbend.zephyr.settings.MetadataRefreshSchedule
 import com.worxbend.zephyr.settings.MotionPreference
 import com.worxbend.zephyr.settings.OperationNotificationPolicy
+import com.worxbend.zephyr.settings.SettingsFailureReason
+import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.TextScale
 import com.worxbend.zephyr.settings.ThemePreference
 import com.worxbend.zephyr.settings.UiDensity
@@ -42,7 +45,7 @@ import com.worxbend.zephyr.settings.UpdateNotificationPolicy
 internal fun SettingsScreen(
     settings: AppSettings,
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
-    settingsSaveStatus: com.worxbend.zephyr.settings.SettingsSaveStatus? = null,
+    settingsSaveStatus: SettingsSaveStatus? = null,
     onRetrySettingsSave: () -> Unit = {},
 ) {
     val services = LocalAppServices.current
@@ -64,6 +67,7 @@ internal fun SettingsScreen(
     val customSdkmanHome = workflow.customSdkmanHome
     val sdkmanHomeMessage = workflow.sdkmanHomeMessage
     val portablePreferencesMessage = workflow.portablePreferencesMessage
+    val proxyControlsEnabled = workflow.loaded && !workflow.busy
     var proxyPassword by remember { mutableStateOf("") }
     ZephyrScrollPane(
         modifier =
@@ -77,45 +81,75 @@ internal fun SettingsScreen(
         settingsSaveStatus?.let { status ->
             val description =
                 when (status) {
-                    com.worxbend.zephyr.settings.SettingsSaveStatus.Loading -> {
+                    SettingsSaveStatus.Loading -> {
                         "Loading saved settings…"
                     }
 
-                    is com.worxbend.zephyr.settings.SettingsSaveStatus.Dirty -> {
+                    is SettingsSaveStatus.Dirty -> {
                         "Settings have unsaved changes."
                     }
 
-                    is com.worxbend.zephyr.settings.SettingsSaveStatus.Saving -> {
+                    is SettingsSaveStatus.Saving -> {
                         "Saving settings…"
                     }
 
-                    is com.worxbend.zephyr.settings.SettingsSaveStatus.Saved -> {
+                    is SettingsSaveStatus.Saved -> {
                         "Settings saved."
                     }
 
-                    is com.worxbend.zephyr.settings.SettingsSaveStatus.Failed -> {
+                    is SettingsSaveStatus.Failed -> {
                         when (status.reason) {
-                            com.worxbend.zephyr.settings.SettingsFailureReason.Load -> {
+                            SettingsFailureReason.Load -> {
                                 "Saved settings could not be loaded. Existing persisted settings have not been replaced."
                             }
 
-                            com.worxbend.zephyr.settings.SettingsFailureReason.Save -> {
+                            SettingsFailureReason.Save -> {
                                 "Settings have unsaved changes. Saving failed; changes are not durably confirmed."
                             }
 
-                            com.worxbend.zephyr.settings.SettingsFailureReason.Transform -> {
+                            SettingsFailureReason.Transform -> {
                                 "The settings change could not be applied."
                             }
                         }
                     }
                 }
-            Text(description, style = MaterialTheme.typography.bodySmall)
-            if (status is com.worxbend.zephyr.settings.SettingsSaveStatus.Failed) {
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color =
+                    if (status is SettingsSaveStatus.Failed) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+            )
+            if (status is SettingsSaveStatus.Failed) {
                 ZephyrToolbarButton("Retry settings save", onClick = onRetrySettingsSave)
             }
         }
         if (!workflow.loaded && !workflow.busy) {
-            ZephyrToolbarButton("Retry loading service settings", onClick = presenter::load)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                ZephyrToolbarButton("Retry loading service settings", onClick = presenter::load)
+                workflow.loadError?.let { error ->
+                    Text(
+                        error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        } else {
+            workflow.loadError?.let { error ->
+                Text(
+                    error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
         }
         SettingsGroup("Appearance", "Workbench colors and information density") {
             ZephyrSettingsRow(
@@ -271,7 +305,12 @@ internal fun SettingsScreen(
                 Text(
                     it,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color =
+                        if (workflow.sdkmanHomeMessageIsError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                 )
             }
             Text(
@@ -291,6 +330,7 @@ internal fun SettingsScreen(
             ) {
                 Checkbox(
                     checked = proxyConfiguration.enabled,
+                    enabled = proxyControlsEnabled,
                     onCheckedChange = { presenter.editProxy { proxy -> proxy.copy(enabled = it) } },
                 )
                 Text("Use proxy for SDKMAN network commands", modifier = Modifier.weight(1f))
@@ -299,8 +339,8 @@ internal fun SettingsScreen(
                 Badge("Password stored securely", BadgeTone.Success)
             }
             when (proxyConfiguration.credentialStatus) {
-                com.worxbend.zephyr.data.ProxyCredentialStatus.Unavailable -> Badge("Credential service unavailable", BadgeTone.Warning)
-                com.worxbend.zephyr.data.ProxyCredentialStatus.Failed -> Badge("Credential lookup failed", BadgeTone.Warning)
+                ProxyCredentialStatus.Unavailable -> Badge("Credential service unavailable", BadgeTone.Warning)
+                ProxyCredentialStatus.Failed -> Badge("Credential lookup failed", BadgeTone.Warning)
                 else -> Unit
             }
             if (proxyConfiguration.pendingCredentialCleanup) {
@@ -314,6 +354,7 @@ internal fun SettingsScreen(
                 OutlinedTextField(
                     value = proxyConfiguration.host,
                     onValueChange = { presenter.editProxy { proxy -> proxy.copy(host = it.take(255)) } },
+                    enabled = proxyControlsEnabled,
                     label = { Text("Host") },
                     singleLine = true,
                     modifier = Modifier.width(280.dp * zephyrContentScale()),
@@ -321,6 +362,7 @@ internal fun SettingsScreen(
                 OutlinedTextField(
                     value = proxyPort,
                     onValueChange = { presenter.editPort(it) },
+                    enabled = proxyControlsEnabled,
                     label = { Text("Port") },
                     singleLine = true,
                     modifier = Modifier.width(120.dp * zephyrContentScale()),
@@ -328,6 +370,7 @@ internal fun SettingsScreen(
                 OutlinedTextField(
                     value = proxyConfiguration.username,
                     onValueChange = { presenter.editProxy { proxy -> proxy.copy(username = it.take(128)) } },
+                    enabled = proxyControlsEnabled,
                     label = { Text("Username (optional)") },
                     singleLine = true,
                     modifier = Modifier.width(280.dp * zephyrContentScale()),
@@ -335,6 +378,7 @@ internal fun SettingsScreen(
                 OutlinedTextField(
                     value = proxyPassword,
                     onValueChange = { proxyPassword = it.take(512) },
+                    enabled = proxyControlsEnabled,
                     label = { Text(if (proxyConfiguration.hasStoredPassword) "New password (optional)" else "Password (optional)") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
@@ -344,7 +388,7 @@ internal fun SettingsScreen(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ZephyrToolbarButton(
                     label = "Save proxy",
-                    enabled = workflow.loaded && !workflow.busy,
+                    enabled = proxyControlsEnabled,
                     onClick = {
                         presenter.saveProxy(proxyPassword.takeIf(String::isNotEmpty))
                         proxyPassword = ""
@@ -354,10 +398,10 @@ internal fun SettingsScreen(
                     label = "Clear password",
                     onClick = { presenter.clearPassword() },
                     enabled =
-                        !workflow.busy &&
+                        proxyControlsEnabled &&
                             (
                                 proxyConfiguration.hasStoredPassword || proxyConfiguration.pendingCredentialCleanup ||
-                                    proxyConfiguration.credentialStatus == com.worxbend.zephyr.data.ProxyCredentialStatus.Failed
+                                    proxyConfiguration.credentialStatus == ProxyCredentialStatus.Failed
                             ),
                 )
             }
@@ -365,7 +409,12 @@ internal fun SettingsScreen(
                 Text(
                     it,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color =
+                        if (workflow.proxyMessageIsError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                 )
             }
         }
@@ -391,7 +440,16 @@ internal fun SettingsScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             portablePreferencesMessage?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color =
+                        if (workflow.portablePreferencesMessageIsError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                )
             }
         }
         SettingsGroup("Keyboard shortcuts", "Use Zephyr without leaving the keyboard") {

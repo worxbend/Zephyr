@@ -1,0 +1,374 @@
+package com.worxbend.zephyr
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.dragAndDrop
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import androidx.compose.ui.test.withKeyDown
+import com.worxbend.zephyr.actions.ZephyrActionIds
+import com.worxbend.zephyr.actions.ZephyrActionRequest
+import com.worxbend.zephyr.data.SdkmanRepository
+import com.worxbend.zephyr.domain.ActivityEvent
+import com.worxbend.zephyr.domain.ActivitySeverity
+import com.worxbend.zephyr.domain.BatchItemStatus
+import com.worxbend.zephyr.domain.CandidateCatalogItem
+import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.PlannedSdkmanCommand
+import com.worxbend.zephyr.domain.SdkmanCommandAction
+import com.worxbend.zephyr.domain.SdkmanStatus
+import com.worxbend.zephyr.domain.SnapshotRestoreProgress
+import com.worxbend.zephyr.settings.AppSettings
+import com.worxbend.zephyr.viewmodel.ZephyrRoute
+import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import kotlinx.coroutines.test.StandardTestDispatcher
+import java.lang.reflect.Proxy
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalTestApi::class)
+class ZephyrShellUiTest {
+    @Test
+    fun sidebarResizeHandleSupportsConsecutiveDragsWithoutStaleState() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val viewModel = idleViewModel()
+            val ports = MemoryRouteServices()
+            var latestSettings = AppSettings()
+            try {
+                setContent {
+                    var settings by remember { mutableStateOf(AppSettings()) }
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = memoryReady().copy(route = ZephyrRoute.About),
+                                viewModel = viewModel,
+                                settings = settings,
+                                onSettingsChange = { transform ->
+                                    settings = transform(settings)
+                                    latestSettings = settings
+                                },
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                val handle = onNodeWithContentDescription("Resize navigation sidebar")
+                handle.assertExists()
+                onNodeWithText("Installed").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Collapsed"))
+                onNodeWithText("Installed").performClick()
+                onNodeWithText("Installed").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Expanded"))
+                handle.performMouseInput {
+                    dragAndDrop(center, center + Offset(40f, 0f))
+                }
+                waitForIdle()
+                val afterFirstDrag = latestSettings.navigationWidthDp
+                assertTrue(afterFirstDrag > 240, "Expected first drag to widen sidebar beyond default, got $afterFirstDrag")
+
+                handle.performMouseInput {
+                    dragAndDrop(center, center + Offset(35f, 0f))
+                }
+                waitForIdle()
+                val afterSecondDrag = latestSettings.navigationWidthDp
+                assertTrue(
+                    afterSecondDrag > afterFirstDrag + 10,
+                    "Expected second drag to accumulate on updated width ($afterFirstDrag -> $afterSecondDrag)",
+                )
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun globalSearchDialogSwitchesModesWithShortcutsAndActivatesOnNumPadEnter() =
+        runDesktopComposeUiTest(width = 1000, height = 800) {
+            var selected: GlobalSearchTarget? = null
+            var mode by mutableStateOf(SearchOverlayMode.GlobalSearch)
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    GlobalSearchDialog(
+                        state = memoryReady(),
+                        mode = mode,
+                        onDismiss = {},
+                        onSelect = { selected = it },
+                        onSwitchMode = { mode = it },
+                    )
+                }
+            }
+            onNodeWithText("Search Zephyr").assertExists()
+
+            onNode(hasSetTextAction()).performKeyInput {
+                withKeyDown(Key.CtrlLeft) {
+                    withKeyDown(Key.ShiftLeft) {
+                        pressKey(Key.P)
+                    }
+                }
+            }
+            waitForIdle()
+            assertEquals(SearchOverlayMode.CommandPalette, mode)
+            onNodeWithText("Command palette").assertExists()
+
+            onNode(hasSetTextAction()).performKeyInput {
+                withKeyDown(Key.CtrlLeft) {
+                    pressKey(Key.K)
+                }
+            }
+            waitForIdle()
+            assertEquals(SearchOverlayMode.GlobalSearch, mode)
+            onNodeWithText("Search Zephyr").assertExists()
+
+            onNode(hasSetTextAction()).performKeyInput {
+                withKeyDown(Key.CtrlLeft) {
+                    withKeyDown(Key.ShiftLeft) {
+                        pressKey(Key.P)
+                    }
+                }
+            }
+            waitForIdle()
+            onNode(hasSetTextAction()).performKeyInput {
+                pressKey(Key.NumPadEnter)
+            }
+            waitForIdle()
+            assertNotNull(selected, "Expected NumPadEnter to activate the selected search target")
+        }
+
+    @Test
+    fun activityCenterPanelDismissesOnEscapeAndOutsideScrimClick() =
+        runDesktopComposeUiTest(width = 1000, height = 800) {
+            var closeCount = 0
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    ActivityCenterPanel(
+                        state =
+                            memoryReady().copy(
+                                activityCenterOpen = true,
+                                activityEvents = listOf(ActivityEvent(1L, 1_000L, ActivitySeverity.Info, "Synced state")),
+                            ),
+                        onDismissEvent = {},
+                        onAction = {},
+                        onClose = { closeCount++ },
+                    )
+                }
+            }
+            onNodeWithText("Synced state").assertExists()
+            onRoot().performKeyInput { pressKey(Key.Escape) }
+            waitForIdle()
+            assertEquals(1, closeCount)
+
+            onNodeWithContentDescription("Close activity panel").performClick()
+            waitForIdle()
+            assertEquals(2, closeCount)
+        }
+
+    @Test
+    fun messageOverlayRestartsAutoDismissTimerForConsecutiveLegacyMessages() =
+        runDesktopComposeUiTest {
+            mainClock.autoAdvance = false
+            var state by mutableStateOf(memoryReady().copy(lastOutcome = "First legacy message"))
+            val dismissed = mutableListOf<Pair<String, Long>>()
+            var callbackVersion by mutableStateOf("v1")
+            setContent {
+                val version = callbackVersion
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    MessageOverlay(
+                        state = state,
+                        onDismiss = { id -> dismissed += version to id },
+                        onAction = {},
+                    )
+                }
+            }
+            mainClock.advanceTimeByFrame()
+            onNodeWithText("First legacy message").assertExists()
+
+            mainClock.advanceTimeBy(8_000)
+            assertTrue(dismissed.isEmpty(), "First message should not dismiss after 8 seconds")
+
+            state = state.copy(lastOutcome = "Second legacy message")
+            callbackVersion = "v2"
+            mainClock.advanceTimeByFrame()
+            onNodeWithText("Second legacy message").assertExists()
+
+            mainClock.advanceTimeBy(3_000)
+            assertTrue(
+                dismissed.isEmpty(),
+                "Second legacy message must restart the 10-second timer instead of dismissing at 11s total",
+            )
+
+            mainClock.advanceTimeBy(7_500)
+            assertEquals(listOf("v2" to LEGACY_MESSAGE_EVENT_ID), dismissed)
+        }
+
+    @Test
+    fun compactToolbarOverflowPreservesUnreadActivityCount() =
+        runDesktopComposeUiTest(width = 500, height = 800) {
+            val viewModel = idleViewModel()
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state =
+                                    memoryReady().copy(
+                                        route = ZephyrRoute.About,
+                                        activityEvents =
+                                            listOf(
+                                                ActivityEvent(1L, 1_000L, ActivitySeverity.Info, "First unread"),
+                                                ActivityEvent(2L, 2_000L, ActivitySeverity.Warning, "Second unread"),
+                                            ),
+                                    ),
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                val overflow = onNodeWithContentDescription("More actions, 2 unread")
+                overflow.assertExists().performClick()
+                onNodeWithText("Activity (2 unread)").assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun busyLabelAndBusyOverlayCoverAllLongRunningOperationsWithPoliteLiveRegion() =
+        runDesktopComposeUiTest {
+            val journalState = memoryReady().copy(journalExportInProgress = true)
+            assertEquals("Exporting operation journal", journalState.busyLabel())
+
+            val snapshotState =
+                memoryReady().copy(
+                    snapshotRestoreProgress =
+                        listOf(
+                            SnapshotRestoreProgress(
+                                command = PlannedSdkmanCommand(SdkmanCommandAction.Install, "gradle", "9.0"),
+                                status = BatchItemStatus.Running,
+                            ),
+                        ),
+                )
+            assertEquals("Restoring snapshot step 1 of 1", snapshotState.busyLabel())
+
+            val updateState =
+                memoryReady().copy(
+                    updateActivationProgress =
+                        listOf(
+                            SnapshotRestoreProgress(
+                                command = PlannedSdkmanCommand(SdkmanCommandAction.Install, "kotlin", "2.1.0"),
+                                status = BatchItemStatus.Succeeded,
+                            ),
+                            SnapshotRestoreProgress(
+                                command = PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "kotlin", "2.1.0"),
+                                status = BatchItemStatus.Running,
+                            ),
+                        ),
+                )
+            assertEquals("Activating update step 2 of 2", updateState.busyLabel())
+
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    BusyOverlay(updateState)
+                }
+            }
+            onNodeWithText("Activating update step 2 of 2").assertExists()
+            onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertExists()
+        }
+
+    @Test
+    fun accessibilitySemanticsCoverAccordionNavigationGroupAndPackageTableStar() =
+        runDesktopComposeUiTest(width = 1100, height = 800) {
+            val ports = MemoryRouteServices()
+            var collapsed by mutableStateOf(true)
+            var favorite by mutableStateOf(false)
+            setContent {
+                CompositionLocalProvider(LocalAppServices provides ports.services) {
+                    ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                        Column {
+                            AccordionHeader(
+                                title = "Vendors",
+                                count = 2,
+                                collapsed = collapsed,
+                                onClick = { collapsed = !collapsed },
+                            )
+                            Badge("Healthy", BadgeTone.Success)
+                            PackageTable(
+                                packages =
+                                    listOf(
+                                        CandidateCatalogItem(
+                                            name = "gradle",
+                                            displayName = "Gradle",
+                                            kind = CandidateKind.Sdk,
+                                            description = "Build tool",
+                                            stableVersion = "9.0",
+                                            websiteUrl = null,
+                                            isInstalled = false,
+                                        ),
+                                    ),
+                                favoriteCandidates = if (favorite) setOf("gradle") else emptySet(),
+                                onFavoriteChange = { _, next -> favorite = next },
+                                onOpen = {},
+                            )
+                        }
+                    }
+                }
+            }
+            onNodeWithText("Vendors").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Collapsed"))
+            onNodeWithText("Vendors").performClick()
+            onNodeWithText("Vendors").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Expanded"))
+            onNodeWithText("Healthy").assertExists()
+
+            onNodeWithContentDescription("Add Gradle to favorites").assertExists().performClick()
+            onNodeWithContentDescription("Remove Gradle from favorites").assertExists()
+        }
+
+    @Test
+    fun zephyrActionHandlerDispatchesKnownActionsAndRejectsUnknownRequests() {
+        val viewModel = idleViewModel()
+        try {
+            val handler = zephyrActionHandler(viewModel)
+            assertFalse(handler.handle(ZephyrActionRequest("zephyr.unknown.action")))
+            assertTrue(handler.handle(ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED)))
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    private fun idleViewModel(): ZephyrViewModel {
+        val repository =
+            Proxy.newProxyInstance(
+                SdkmanRepository::class.java.classLoader,
+                arrayOf(SdkmanRepository::class.java),
+            ) { _, method, _ ->
+                if (method.name == "detect") {
+                    SdkmanStatus(true, "memory-home")
+                } else {
+                    error("Unexpected repository call: ${method.name}")
+                }
+            } as SdkmanRepository
+        return ZephyrViewModel(repository, StandardTestDispatcher())
+    }
+}

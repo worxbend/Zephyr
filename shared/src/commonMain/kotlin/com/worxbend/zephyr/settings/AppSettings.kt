@@ -3,6 +3,9 @@ package com.worxbend.zephyr.settings
 import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.containsControlCharacters
+import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
+import com.worxbend.zephyr.domain.isValidSdkmanVersion
 
 data class AppSettings(
     val themePreference: ThemePreference = ThemePreference.System,
@@ -70,6 +73,7 @@ fun AppSettings.reviewDueLocalOnly(nowEpochMillis: Long): Set<ProtectedVersion> 
     return localOnlyObservations
         .asSequence()
         .filter { nowEpochMillis - it.firstSeenEpochMillis >= graceMillis }
+        .filter { isValidSdkmanCandidateName(it.candidate) && isValidSdkmanVersion(it.version) }
         .map { ProtectedVersion(it.candidate, it.version) }
         .toSet()
 }
@@ -92,8 +96,8 @@ data class ProjectWorkspaceReference(
         require(sdkmanRcPath.isNotBlank()) { "A project workspace path is required." }
         require(displayName.isNotBlank()) { "A project workspace name is required." }
         require(
-            sdkmanRcPath.none { it.code < 32 || it.code == 127 } &&
-                displayName.none { it.code < 32 || it.code == 127 },
+            !sdkmanRcPath.containsControlCharacters() &&
+                !displayName.containsControlCharacters(),
         ) { "Project workspace values contain unsupported control characters." }
     }
 }

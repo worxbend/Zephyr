@@ -53,7 +53,7 @@ internal class SecretToolExecutor(
             val isolated = File("/usr/bin/setsid").canExecute() && File("/bin/kill").canExecute()
             // Refuse a weaker fallback that could abandon reparented children outside our ownership.
             if (!isolated) return@withContext SecretToolResult.Unavailable
-            val command = listOf("/usr/bin/setsid", executable.absolutePath) + arguments
+            val command = listOf("/usr/bin/setsid", "--", executable.absolutePath) + arguments
             val launch = LaunchOwner()
             val started = CompletableFuture<Process>()
             daemon("zephyr-secret-launch") {
@@ -228,7 +228,7 @@ internal class SecretToolProxyStore(
     private val executor: SecretToolExecutor = SecretToolExecutor(),
 ) : ProxySecretStore {
     override suspend fun read(binding: ProxyCredentialBinding): ProxySecretLookup =
-        when (val result = executor.execute(executable, listOf("lookup") + attributes(binding))) {
+        when (val result = executor.execute(executable, listOf("lookup", "--") + attributes(binding))) {
             is SecretToolResult.Completed -> {
                 when {
                     result.backendUnavailable -> {
@@ -262,10 +262,10 @@ internal class SecretToolProxyStore(
         binding: ProxyCredentialBinding,
         secret: String,
     ): ProxySecretMutation =
-        mutation(executor.execute(executable, listOf("store", "--label=Zephyr proxy password") + attributes(binding), secret))
+        mutation(executor.execute(executable, listOf("store", "--label=Zephyr proxy password", "--") + attributes(binding), secret))
 
     override suspend fun clear(binding: ProxyCredentialBinding): ProxySecretMutation =
-        mutation(executor.execute(executable, listOf("clear") + attributes(binding)))
+        mutation(executor.execute(executable, listOf("clear", "--") + attributes(binding)))
 
     private fun mutation(result: SecretToolResult): ProxySecretMutation =
         when (result) {

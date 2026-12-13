@@ -2,6 +2,8 @@ package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.storage.AtomicDocumentStore
+import com.worxbend.zephyr.storage.resolveXdgDirectory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -44,6 +46,8 @@ internal class JvmOperationStore(
         val content =
             try {
                 document.read()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
             } catch (failure: Exception) {
                 val exception = UnreadableOperationLedgerException(failure)
                 blocked = exception
@@ -60,10 +64,11 @@ internal class JvmOperationStore(
 
 actual fun createOperationStore(): OperationStore = JvmOperationStore()
 
-private fun defaultOperationStorePath(): Path {
-    val stateHome =
-        System.getenv("XDG_STATE_HOME")?.takeIf(String::isNotBlank)?.let(Path::of)
-            ?: Path.of(System.getProperty("user.home"), ".local", "state")
+internal fun defaultOperationStorePath(
+    xdgStateHome: String? = System.getenv("XDG_STATE_HOME"),
+    userHome: String = System.getProperty("user.home"),
+): Path {
+    val stateHome = resolveXdgDirectory(xdgStateHome, Path.of(userHome, ".local", "state"))
     // Keep the old filename so unreadable V1 evidence is not silently bypassed.
     return stateHome.resolve("zephyr").resolve("task-center-v1.ledger")
 }

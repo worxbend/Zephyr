@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -11,6 +12,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.UTFDataFormatException
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -52,7 +54,8 @@ internal class JvmProxyConfigurationService(
         val previous =
             try {
                 readSnapshot()
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                logProxyFailure("read-snapshot", failure)
                 return ProxySaveResult(false, "Proxy settings could not be read; no changes were made.")
             }
         val previousEncoded = preferences.get(SNAPSHOT, null)
@@ -76,8 +79,12 @@ internal class JvmProxyConfigurationService(
         try {
             encode(next)
             encode(intent)
-        } catch (_: Exception) {
+        } catch (failure: SnapshotStorageLimitException) {
+            logProxyFailure("encode-snapshot-limit", failure)
             return ProxySaveResult(false, "Proxy settings exceed the supported storage limit.")
+        } catch (failure: Exception) {
+            logProxyFailure("encode-snapshot", failure)
+            return ProxySaveResult(false, "Proxy settings could not be encoded; no changes were made.")
         }
         var staged: ProxyCredentialBinding? = null
         var committed = false
@@ -107,7 +114,8 @@ internal class JvmProxyConfigurationService(
         } catch (cancelled: CancellationException) {
             if (!committed) withContext(NonCancellable) { rollback(previous, previousEncoded, staged) }
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            logProxyFailure(if (committed) "save-post-commit-cleanup" else "save-commit", failure)
             val restored = if (!committed) rollback(previous, previousEncoded, staged) else false
             return ProxySaveResult(
                 false,
@@ -139,7 +147,8 @@ internal class JvmProxyConfigurationService(
                     persist(previous.copy(pendingCleanup = (previous.pendingCleanup + listOfNotNull(staged)).distinct()))
                 }
                 true
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                logProxyFailure("rollback-preferences", failure)
                 false
             }
         return cleaned && restored
@@ -158,7 +167,8 @@ internal class JvmProxyConfigurationService(
                 val snapshot =
                     try {
                         readSnapshot()
-                    } catch (_: Exception) {
+                    } catch (failure: Exception) {
+                        logProxyFailure("clear-read-snapshot", failure)
                         return@withLock ProxySaveResult(false, "Proxy settings could not be read; password clearance was not verified.")
                     }
                 val bindings = (snapshot.pendingCleanup + listOfNotNull(snapshot.binding)).distinct()
@@ -173,7 +183,8 @@ internal class JvmProxyConfigurationService(
                 try {
                     if (bindings.isNotEmpty()) persist(snapshot.copy(binding = null, pendingCleanup = emptyList()))
                     ProxySaveResult(true, "Stored proxy password cleared.")
-                } catch (_: Exception) {
+                } catch (failure: Exception) {
+                    logProxyFailure("clear-persist-snapshot", failure)
                     ProxySaveResult(false, "Password absence was verified, but settings cleanup needs retry.", recoveryRequired = true)
                 }
             }
@@ -197,7 +208,8 @@ internal class JvmProxyConfigurationService(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            logProxyFailure("delete-verified-secret", failure)
             false
         }
 
@@ -280,38 +292,60 @@ internal class JvmProxyConfigurationService(
                 check(cleanup.distinct().size == cleanup.size)
                 Snapshot(configuration, binding, cleanup)
             }
-        } catch (_: Exception) {
-            throw IllegalStateException("Proxy settings snapshot is invalid.")
+        } catch (failure: Exception) {
+            throw IllegalStateException("Proxy settings snapshot is invalid.", failure)
         }
     }
 
     private fun encode(snapshot: Snapshot): String {
+        if (snapshot.pendingCleanup.size > MAX_PENDING_CLEANUP) {
+            throw SnapshotStorageLimitException("Pending proxy credential cleanup count exceeds limit.")
+        }
         val output = ByteArrayOutputStream()
-        DataOutputStream(output).use {
-            it.writeInt(1)
-            it.writeBoolean(snapshot.configuration.enabled)
-            it.writeUTF(snapshot.configuration.host)
-            it.writeInt(snapshot.configuration.port)
-            it.writeUTF(snapshot.configuration.username)
-            it.writeUTF(snapshot.binding?.revision.orEmpty())
-            check(snapshot.pendingCleanup.size <= 64)
-            it.writeInt(snapshot.pendingCleanup.size)
-            snapshot.pendingCleanup.forEach { binding ->
-                it.writeUTF(binding.identity.host)
-                it.writeInt(binding.identity.port)
-                it.writeUTF(binding.identity.username)
-                it.writeUTF(binding.revision)
+        try {
+            DataOutputStream(output).use {
+                it.writeInt(1)
+                it.writeBoolean(snapshot.configuration.enabled)
+                it.writeUTF(snapshot.configuration.host)
+                it.writeInt(snapshot.configuration.port)
+                it.writeUTF(snapshot.configuration.username)
+                it.writeUTF(snapshot.binding?.revision.orEmpty())
+                it.writeInt(snapshot.pendingCleanup.size)
+                snapshot.pendingCleanup.forEach { binding ->
+                    it.writeUTF(binding.identity.host)
+                    it.writeInt(binding.identity.port)
+                    it.writeUTF(binding.identity.username)
+                    it.writeUTF(binding.revision)
+                }
             }
+        } catch (failure: UTFDataFormatException) {
+            throw SnapshotStorageLimitException("Proxy settings field exceeds UTF storage limit.", failure)
         }
-        return Base64.getEncoder().encodeToString(output.toByteArray()).also {
-            check(it.length <= Preferences.MAX_VALUE_LENGTH)
+        val encoded = Base64.getEncoder().encodeToString(output.toByteArray())
+        if (encoded.length > Preferences.MAX_VALUE_LENGTH) {
+            throw SnapshotStorageLimitException("Encoded proxy snapshot exceeds Preferences.MAX_VALUE_LENGTH.")
         }
+        return encoded
     }
+
+    private fun logProxyFailure(
+        operation: String,
+        failure: Throwable,
+    ) {
+        val exceptionType = failure::class.simpleName ?: failure.javaClass.name
+        ZephyrLogger.warn("Proxy configuration $operation failed ($exceptionType).")
+    }
+
+    private class SnapshotStorageLimitException(
+        message: String,
+        cause: Throwable? = null,
+    ) : IllegalStateException(message, cause)
 
     private fun String.urlEncoded(): String = URLEncoder.encode(this, StandardCharsets.UTF_8).replace("+", "%20")
 
     private companion object {
         const val SNAPSHOT = "proxy-snapshot-v1"
+        const val MAX_PENDING_CLEANUP = 64
 
         // Serializes app-local instances (settings presenter and repository factory). Multi-process writers unsupported.
         val lock = Mutex()

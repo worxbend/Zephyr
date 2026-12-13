@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -69,10 +70,11 @@ internal fun Content(
                 }
 
                 ZephyrRoute.BrowseSdks -> {
+                    val sdkCatalog = remember(state.catalog) { state.catalog.filter { it.kind == CandidateKind.Sdk } }
                     BrowseScreen(
                         title = "Browse SDKs",
                         subtitle = state.catalogFreshnessDescription(),
-                        items = state.catalog.filter { it.kind == CandidateKind.Sdk },
+                        items = sdkCatalog,
                         loading = state.isCatalogLoading,
                         favoriteCandidates = settings.favoriteCandidates,
                         viewMode = settings.catalogViewMode,

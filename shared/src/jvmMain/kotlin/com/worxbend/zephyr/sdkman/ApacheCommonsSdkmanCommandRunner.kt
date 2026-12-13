@@ -60,9 +60,11 @@ class ApacheCommonsSdkmanCommandRunner(
             result
         }
 
-    private fun sanitizedEnvironment(): Map<String, String> {
-        val environment = System.getenv().toMutableMap()
+    internal fun sanitizedEnvironment(baseEnvironment: Map<String, String> = System.getenv()): Map<String, String> {
+        val environment = baseEnvironment.toMutableMap()
         ALL_PROXY_ENVIRONMENT_KEYS.forEach(environment::remove)
+        STRIPPED_SHELL_ENVIRONMENT_KEYS.forEach(environment::remove)
+        environment.keys.removeIf { it.startsWith(BASH_FUNCTION_ENV_PREFIX) }
         proxyEnvironment()
             .filterKeys { it in PROXY_ENVIRONMENT_KEYS }
             .filterValues { it.isNotBlank() }
@@ -72,7 +74,6 @@ class ApacheCommonsSdkmanCommandRunner(
             environment[CANONICAL_HTTPS_PROXY_LOWERCASE] = proxy
         }
         environment["SDKMAN_DIR"] = sdkmanHome.toString()
-        environment.remove("BASH_ENV")
         // SDKMAN's human-readable output is parsed below. Keep its structure stable
         // regardless of the desktop session locale.
         environment["LC_ALL"] = "C"
@@ -151,10 +152,11 @@ private fun preferredProxy(environment: Map<String, String>): String? =
 
 internal fun classifyConnectivity(result: SdkmanCommandResult): ConnectivityOutcome {
     val httpCode =
-        result.stdout
-            .trim()
-            .takeLast(3)
-            .toIntOrNull()
+        TRAILING_HTTP_STATUS_PATTERN
+            .find(result.stdout.trim())
+            ?.groupValues
+            ?.get(1)
+            ?.toIntOrNull()
     val normalized = result.output.lowercase()
     return when {
         result.timedOut -> ConnectivityOutcome.Timeout
@@ -170,7 +172,7 @@ internal fun classifyConnectivity(result: SdkmanCommandResult): ConnectivityOutc
             "timed out" in normalized ||
             "timeout" in normalized -> ConnectivityOutcome.Timeout
 
-        httpCode != null && httpCode in 200..399 -> ConnectivityOutcome.Online
+        result.success && httpCode != null && httpCode in 200..399 -> ConnectivityOutcome.Online
 
         httpCode != null && httpCode in 400..599 -> ConnectivityOutcome.Service
 
@@ -184,6 +186,7 @@ private const val BASH_PATH = "/bin/bash"
 private const val SDKMAN_HEALTH_URL = "https://api.sdkman.io/2/healthcheck"
 private const val NANOS_PER_MILLISECOND = 1_000_000L
 private const val CURL_TIMEOUT_EXIT_CODE = 28
+private val TRAILING_HTTP_STATUS_PATTERN = Regex("""(?:^|\s)(\d{3})$""")
 private val TLS_CURL_EXIT_CODES = setOf(35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91)
 private val SERVICE_CURL_EXIT_CODES = setOf(5, 6, 7, 22, 52, 55, 56)
 private val PROXY_ENVIRONMENT_KEYS = setOf("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
@@ -192,6 +195,18 @@ private const val CANONICAL_HTTPS_PROXY = "HTTPS_PROXY"
 private const val CANONICAL_HTTPS_PROXY_LOWERCASE = "https_proxy"
 private val ALL_PROXY_ENVIRONMENT_KEYS =
     PROXY_ENVIRONMENT_KEYS + setOf("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
+private val STRIPPED_SHELL_ENVIRONMENT_KEYS =
+    setOf(
+        "BASH_ENV",
+        "ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "BASH_XTRACEFD",
+        "PS4",
+        "CDPATH",
+        "GLOBIGNORE",
+    )
+private const val BASH_FUNCTION_ENV_PREFIX = "BASH_FUNC_"
 
 fun String.stripAnsi(): String =
     replace(ANSI_OSC_SEQUENCE, "")

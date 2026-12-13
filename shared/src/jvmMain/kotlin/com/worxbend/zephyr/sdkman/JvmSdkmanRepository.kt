@@ -2,12 +2,13 @@ package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.data.CommandSatisfaction
 import com.worxbend.zephyr.data.SdkmanRepository
+import com.worxbend.zephyr.data.SensitiveTextRedactor
+import com.worxbend.zephyr.data.defaultSensitiveExportPaths
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.CommandOutcome
 import com.worxbend.zephyr.domain.CommandOutcomeStatus
-import com.worxbend.zephyr.domain.ConnectivityState
 import com.worxbend.zephyr.domain.ConnectivityStatus
 import com.worxbend.zephyr.domain.DiskImpactEstimate
 import com.worxbend.zephyr.domain.DiskImpactKind
@@ -33,48 +34,97 @@ import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okio.FileSystem
 import okio.Path
 import okio.Path.Companion.toPath
+import java.io.IOException
+import java.nio.file.InvalidPathException
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
-class JvmSdkmanRepository(
+class JvmSdkmanRepository internal constructor(
     private val fileSystem: FileSystem,
     private val sdkmanHomeResolver: () -> Path = ::defaultSdkmanHome,
     private val protectedVersionStore: ProtectedVersionStore = InMemoryProtectedVersionStore(),
     private val candidateCacheStore: CandidateMetadataCacheStore = NoOpCandidateMetadataCacheStore,
+    private val ioDispatcher: CoroutineDispatcher,
     private val commandRunnerFactory: (Path) -> SdkmanCommandRunner,
 ) : SdkmanRepository {
-    private var sdkmanHome: Path? = null
-    private var commandRunner: SdkmanCommandRunner? = null
-    private var catalogCache: List<CandidateCatalogItem>? = null
+    constructor(
+        fileSystem: FileSystem,
+        sdkmanHomeResolver: () -> Path = ::defaultSdkmanHome,
+        protectedVersionStore: ProtectedVersionStore = InMemoryProtectedVersionStore(),
+        candidateCacheStore: CandidateMetadataCacheStore = NoOpCandidateMetadataCacheStore,
+        commandRunnerFactory: (Path) -> SdkmanCommandRunner,
+    ) : this(
+        fileSystem,
+        sdkmanHomeResolver,
+        protectedVersionStore,
+        candidateCacheStore,
+        Dispatchers.IO,
+        commandRunnerFactory,
+    )
 
-    override suspend fun detect(): SdkmanStatus {
-        val home = locateHome()
-        sdkmanHome = home
-        commandRunner = commandRunnerFactory(home)
+    private val environment = AtomicReference<ResolvedSdkmanEnvironment?>(null)
+    private val environmentLock = Any()
+    private val catalogCache = AtomicReference<List<CandidateCatalogItem>?>(null)
+    private val protectedVersionsMutex = Mutex()
 
-        val init = home / "bin" / "sdkman-init.sh"
-        val candidates = home / "candidates"
-        val missing =
-            when {
-                fileSystem.metadataOrNull(init) == null -> "Missing SDKMAN init script at $init."
-                !inspector().safeRoot() -> "Missing SDKMAN candidates directory at $candidates."
-                else -> null
+    override suspend fun detect(): SdkmanStatus =
+        withContext(ioDispatcher) {
+            val env = refreshEnvironment()
+            val home = env.home
+            val binDir = home / "bin"
+            val binMetadata = fileSystem.metadataOrNull(binDir)
+            val init = binDir / "sdkman-init.sh"
+            val initMetadata = fileSystem.metadataOrNull(init)
+            val candidates = home / "candidates"
+            val missing =
+                when {
+                    binMetadata == null || !binMetadata.isDirectory || binMetadata.symlinkTarget != null -> {
+                        "Missing or unsafe SDKMAN bin directory at $binDir."
+                    }
+
+                    initMetadata == null -> {
+                        "Missing SDKMAN init script at $init."
+                    }
+
+                    initMetadata.symlinkTarget != null || !initMetadata.isRegularFile -> {
+                        "Unsafe SDKMAN init script at $init."
+                    }
+
+                    !inspector(home).safeRoot() -> {
+                        "Missing SDKMAN candidates directory at $candidates."
+                    }
+
+                    else -> {
+                        null
+                    }
+                }
+
+            if (missing == null) {
+                SdkmanStatus(isInstalled = true, home = home.toString())
+            } else {
+                SdkmanStatus(isInstalled = false, home = home.toString(), reason = missing)
             }
-
-        return if (missing == null) {
-            SdkmanStatus(isInstalled = true, home = home.toString())
-        } else {
-            SdkmanStatus(isInstalled = false, home = home.toString(), reason = missing)
         }
-    }
 
     override suspend fun cliVersion(): String? {
-        val result = runner().run(SdkmanCommand.Version, 8.seconds)
+        val result = ensureEnvironment().runner.run(SdkmanCommand.Version, 8.seconds)
+        if (result.timedOut) {
+            ZephyrLogger.warn("Unable to read SDKMAN CLI version (timedOut=true, exit=${result.exitCode}).")
+            return null
+        }
         if (!result.success) {
-            ZephyrLogger.warn("Unable to read SDKMAN CLI version: ${result.output.ifBlank { "exit ${result.exitCode}" }}")
+            ZephyrLogger.warn("Unable to read SDKMAN CLI version (exit=${result.exitCode}).")
         }
         return result.stdout
             .lineSequence()
@@ -83,73 +133,79 @@ class JvmSdkmanRepository(
             ?: result.stdout.trim().takeIf { it.isNotBlank() }
     }
 
-    override suspend fun installedCandidates(): List<Candidate> {
-        val candidatesPath = home() / "candidates"
-        if (!inspector().safeRoot()) return emptyList()
-        return fileSystem
-            .listOrNull(candidatesPath)
-            .orEmpty()
-            .mapNotNull { candidatePath ->
-                val metadata = fileSystem.metadataOrNull(candidatePath) ?: return@mapNotNull null
-                candidatePath.name.takeIf {
-                    metadata.isDirectory && metadata.symlinkTarget == null && isValidCandidate(it)
-                }
-            }.mapNotNull { name ->
-                val versions = installedVersionsFor(name)
-                if (versions.isEmpty()) return@mapNotNull null
-                val default = defaultVersionFor(name)
-                val kind = candidateKindFor(name)
-                Candidate(
-                    name = name,
-                    displayName = displayNameFor(name),
-                    description = null,
-                    websiteUrl = null,
-                    kind = kind,
-                    installedVersions =
-                        versions.map {
-                            CandidateVersion(
-                                version = it,
-                                isInstalled = true,
-                                isDefault = it == default,
-                                remoteAvailability = RemoteAvailability.Unknown,
-                            )
-                        },
-                    defaultVersion = default,
-                    hasLocalOnlyVersions = false,
-                    localOnlyVersionCount = 0,
-                    localOnlyVersions = emptyList(),
-                )
-            }.sortedWith(compareBy<Candidate> { it.kind != com.worxbend.zephyr.domain.CandidateKind.Jdk }.thenBy { it.displayName })
-    }
+    override suspend fun installedCandidates(): List<Candidate> =
+        withContext(ioDispatcher) {
+            val sdkmanHome = resolvedEnvironment().home
+            val candidatesPath = sdkmanHome / "candidates"
+            if (!inspector(sdkmanHome).safeRoot()) return@withContext emptyList()
+            fileSystem
+                .listOrNull(candidatesPath)
+                .orEmpty()
+                .mapNotNull { candidatePath ->
+                    val metadata = fileSystem.metadataOrNull(candidatePath) ?: return@mapNotNull null
+                    candidatePath.name.takeIf {
+                        metadata.isDirectory && metadata.symlinkTarget == null && isValidCandidate(it)
+                    }
+                }.mapNotNull { name ->
+                    val versions = installedVersionsFor(sdkmanHome, name)
+                    if (versions.isEmpty()) return@mapNotNull null
+                    val default = defaultVersionFor(sdkmanHome, name)
+                    val kind = candidateKindFor(name)
+                    Candidate(
+                        name = name,
+                        displayName = displayNameFor(name),
+                        description = null,
+                        websiteUrl = null,
+                        kind = kind,
+                        installedVersions =
+                            versions.map {
+                                CandidateVersion(
+                                    version = it,
+                                    isInstalled = true,
+                                    isDefault = it == default,
+                                    remoteAvailability = RemoteAvailability.Unknown,
+                                )
+                            },
+                        defaultVersion = default,
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    )
+                }.sortedWith(compareBy<Candidate> { it.kind != com.worxbend.zephyr.domain.CandidateKind.Jdk }.thenBy { it.displayName })
+        }
 
     override suspend fun catalog(refreshMetadata: Boolean): List<CandidateCatalogItem> {
-        if (!refreshMetadata) catalogCache?.let { return it }
+        if (!refreshMetadata) catalogCache.get()?.let { return it }
         if (refreshMetadata) {
             val updateOutcome = refreshCandidateMetadata()
             if (!updateOutcome.success) {
-                ZephyrLogger.warn("Continuing catalog load after metadata refresh failure: ${updateOutcome.message}")
+                ZephyrLogger.warn("Continuing catalog load after metadata refresh failure (status=${updateOutcome.status}).")
             }
         }
         val installed = installedCandidates().map { it.name }.toSet()
-        val result = runner().run(SdkmanCommand.ListCandidates, 20.seconds)
+        val result = ensureEnvironment().runner.run(SdkmanCommand.ListCandidates, 20.seconds)
+        if (result.timedOut) {
+            ZephyrLogger.warn("SDKMAN sdk list timed out (exit=${result.exitCode}).")
+            throw IllegalStateException("sdk list timed out.")
+        }
         if (!result.success) {
-            val message = "sdk list failed: ${result.output.ifBlank { "exit ${result.exitCode}" }}"
-            ZephyrLogger.warn(message)
-            throw IllegalStateException(message)
+            ZephyrLogger.warn("SDKMAN sdk list failed (exit=${result.exitCode}).")
+            val detail = redactErrorOutput(result.output).trim().ifBlank { "exit ${result.exitCode}" }
+            throw IllegalStateException("sdk list failed: $detail")
         }
         val parsed = SdkmanListParser.parseCatalog(result.stdout, installed)
         if (parsed.isEmpty()) {
-            val message = "sdk list returned no parseable packages. Output started with: ${result.stdout.take(300)}"
-            ZephyrLogger.warn(message)
-            throw IllegalStateException(message)
+            ZephyrLogger.warn("SDKMAN sdk list returned no parseable packages (stdoutLength=${result.stdout.length}).")
+            val preview = redactErrorOutput(result.stdout.take(300))
+            throw IllegalStateException("sdk list returned no parseable packages. Output started with: $preview")
         }
-        return parsed.also {
-            catalogCache = it
-            candidateCacheStore.save(it)
-        }
+        catalogCache.set(parsed)
+        withContext(ioDispatcher) { candidateCacheStore.save(parsed) }
+        return parsed
     }
 
-    override suspend fun cachedCatalog(): com.worxbend.zephyr.data.CandidateMetadataCache? = candidateCacheStore.load()
+    override suspend fun cachedCatalog(): com.worxbend.zephyr.data.CandidateMetadataCache? =
+        withContext(ioDispatcher) { candidateCacheStore.load() }
 
     override suspend fun versions(candidate: String): List<CandidateVersion> {
         val report = versionReport(candidate)
@@ -159,9 +215,12 @@ class JvmSdkmanRepository(
 
     override suspend fun mergedCandidate(candidate: String): Candidate? {
         validateCandidate(candidate)
-        check(inspector().safeCandidate(candidate)) { "Unsafe SDKMAN candidate directory." }
-        val localVersions = installedVersionsFor(candidate)
-        val default = defaultVersionFor(candidate)
+        val (localVersions, default) =
+            withContext(ioDispatcher) {
+                val sdkmanHome = resolvedEnvironment().home
+                check(inspector(sdkmanHome).safeCandidate(candidate)) { "Unsafe SDKMAN candidate directory." }
+                installedVersionsFor(sdkmanHome, candidate) to defaultVersionFor(sdkmanHome, candidate)
+            }
         val report = versionReport(candidate)
         val remote =
             report.versions.map { version ->
@@ -198,7 +257,7 @@ class JvmSdkmanRepository(
             ).distinctBy { it.version }.sortedWith(versionComparator())
 
         val kind = candidateKindFor(candidate)
-        val metadata = catalogCache?.firstOrNull { it.name == candidate }
+        val metadata = catalogCache.get()?.firstOrNull { it.name == candidate }
         val localOnly =
             merged
                 .filter { report.isTrusted && it.isInstalled && it.isConfirmedLocalOnly }
@@ -221,11 +280,11 @@ class JvmSdkmanRepository(
 
     override suspend fun checkConnectivity(): ConnectivityStatus =
         try {
-            ConnectivityStatus.from(runner().diagnoseConnectivity(SDKMAN_READ_TIMEOUT))
+            ConnectivityStatus.from(ensureEnvironment().runner.diagnoseConnectivity(SDKMAN_READ_TIMEOUT))
         } catch (exception: CancellationException) {
             throw exception
         } catch (exception: Exception) {
-            ZephyrLogger.warn("SDKMAN connectivity diagnostic failed.")
+            ZephyrLogger.warn("SDKMAN connectivity diagnostic failed.", exception)
             ConnectivityStatus.from(
                 com.worxbend.zephyr.domain.ConnectivityDiagnostic(
                     route = com.worxbend.zephyr.domain.ConnectivityRouteKind.Direct,
@@ -236,293 +295,299 @@ class JvmSdkmanRepository(
             )
         }
 
-    override suspend fun integrityChecks(): List<IntegrityCheck> {
-        val sdkmanHome = home()
-        val candidatesPath = sdkmanHome / "candidates"
-        val missingScripts =
-            REQUIRED_SDKMAN_SCRIPTS.filter { relative ->
-                fileSystem.metadataOrNull(sdkmanHome / relative)?.let { metadata ->
-                    !metadata.isDirectory && metadata.symlinkTarget == null
-                } != true
-            }
-        val safeCandidatesRoot = inspector().safeRoot()
-        val candidateEntries = if (safeCandidatesRoot) fileSystem.listOrNull(candidatesPath).orEmpty() else emptyList()
-        val invalidCandidates =
-            candidateEntries.filter { path ->
-                val metadata = fileSystem.metadataOrNull(path)
-                !isValidCandidate(path.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null
-            }
-        val validCandidates = candidateEntries - invalidCandidates.toSet()
-        val invalidVersions =
-            validCandidates.flatMap { candidatePath ->
-                fileSystem
-                    .listOrNull(candidatePath)
-                    .orEmpty()
-                    .filter { it.name != "current" }
-                    .filter { versionPath ->
-                        val metadata = fileSystem.metadataOrNull(versionPath)
-                        !isValidVersion(versionPath.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null
-                    }.map { "${candidatePath.name}/${it.name}" }
-            }
-        val invalidDefaultLinks =
-            validCandidates.mapNotNull { candidatePath ->
-                val current = candidatePath / "current"
-                fileSystem.metadataOrNull(current)?.let {
-                    candidatePath.name.takeIf { currentLinkTargetVersion(candidatePath, current) == null }
+    override suspend fun integrityChecks(): List<IntegrityCheck> =
+        withContext(ioDispatcher) {
+            val sdkmanHome = resolvedEnvironment().home
+            val candidatesPath = sdkmanHome / "candidates"
+            val missingScripts =
+                REQUIRED_SDKMAN_SCRIPTS.filter { relative ->
+                    fileSystem.metadataOrNull(sdkmanHome / relative)?.let { metadata ->
+                        !metadata.isDirectory && metadata.symlinkTarget == null
+                    } != true
+                }
+            val safeCandidatesRoot = inspector(sdkmanHome).safeRoot()
+            val candidateEntries = if (safeCandidatesRoot) fileSystem.listOrNull(candidatesPath).orEmpty() else emptyList()
+            val invalidCandidates =
+                candidateEntries.filter { path ->
+                    val metadata = fileSystem.metadataOrNull(path)
+                    !isValidCandidate(path.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null
+                }
+            val validCandidates = candidateEntries - invalidCandidates.toSet()
+            val invalidVersions =
+                validCandidates.flatMap { candidatePath ->
+                    fileSystem
+                        .listOrNull(candidatePath)
+                        .orEmpty()
+                        .filter { it.name != "current" }
+                        .filter { versionPath ->
+                            val metadata = fileSystem.metadataOrNull(versionPath)
+                            !isValidVersion(versionPath.name) || metadata?.isDirectory != true || metadata.symlinkTarget != null
+                        }.map { "${candidatePath.name}/${it.name}" }
+                }
+            val invalidDefaultLinks =
+                validCandidates.mapNotNull { candidatePath ->
+                    val current = candidatePath / "current"
+                    fileSystem.metadataOrNull(current)?.let {
+                        candidatePath.name.takeIf { currentLinkTargetVersion(sdkmanHome, candidatePath, current) == null }
+                    }
+                }
+
+            listOf(
+                IntegrityCheck(
+                    id = IntegrityCheckId.RequiredScripts,
+                    title = "Required scripts",
+                    status = if (missingScripts.isEmpty()) IntegrityStatus.Passed else IntegrityStatus.Failed,
+                    detail =
+                        if (missingScripts.isEmpty()) {
+                            "${REQUIRED_SDKMAN_SCRIPTS.size} required SDKMAN scripts are present."
+                        } else {
+                            "Missing or unsafe: ${missingScripts.joinToString()}."
+                        },
+                ),
+                IntegrityCheck(
+                    id = IntegrityCheckId.CandidatesDirectory,
+                    title = "Candidates directory",
+                    status =
+                        if (safeCandidatesRoot) {
+                            IntegrityStatus.Passed
+                        } else {
+                            IntegrityStatus.Failed
+                        },
+                    detail =
+                        if (safeCandidatesRoot) {
+                            "The SDKMAN candidates directory is available."
+                        } else {
+                            "The SDKMAN candidates directory is missing or unreadable."
+                        },
+                ),
+                integrityEntryCheck(
+                    id = IntegrityCheckId.CandidateEntries,
+                    title = "Candidate entries",
+                    invalid = invalidCandidates.map(Path::name),
+                    successDetail =
+                        "${validCandidates.size} candidate director${if (validCandidates.size == 1) "y" else "ies"} passed validation.",
+                ),
+                integrityEntryCheck(
+                    id = IntegrityCheckId.VersionEntries,
+                    title = "Version entries",
+                    invalid = invalidVersions,
+                    successDetail = "Installed version directories use valid identifiers and do not escape through symlinks.",
+                ),
+                IntegrityCheck(
+                    id = IntegrityCheckId.DefaultLinks,
+                    title = "Default links",
+                    status = if (invalidDefaultLinks.isEmpty()) IntegrityStatus.Passed else IntegrityStatus.Failed,
+                    detail =
+                        if (invalidDefaultLinks.isEmpty()) {
+                            "Every current link resolves to a local version directory."
+                        } else {
+                            "Broken or escaping current links: ${invalidDefaultLinks.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}."
+                        },
+                ),
+            )
+        }
+
+    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
+        withContext(ioDispatcher) {
+            val sdkmanHome = resolvedEnvironment().home
+            val available = availableDiskBytes(sdkmanHome)
+            val siblingCache = mutableMapOf<String, SiblingSizeEstimate>()
+            when (transaction) {
+                is SdkmanTransaction.Install -> {
+                    val sibling = siblingInstallEstimate(sdkmanHome, transaction.candidate, siblingCache)
+                    val estimatedBytes = sibling.medianBytes
+                    DiskImpactEstimate(
+                        kind = if (estimatedBytes == null) DiskImpactKind.Unknown else DiskImpactKind.Required,
+                        bytes = estimatedBytes,
+                        availableBytes = available,
+                        confidence = if (estimatedBytes == null) EstimateConfidence.Unknown else EstimateConfidence.Estimated,
+                        explanation =
+                            if (estimatedBytes == null) {
+                                "No local sibling installation is available for a size estimate."
+                            } else {
+                                "Estimated from the median size of ${sibling.siblingCount} installed ${displayNameFor(
+                                    transaction.candidate,
+                                )} version(s)."
+                            },
+                    )
+                }
+
+                is SdkmanTransaction.BatchInstall -> {
+                    val estimates =
+                        transaction.targets.map { target ->
+                            siblingInstallEstimate(sdkmanHome, target.candidate, siblingCache).medianBytes
+                        }
+                    val total = exactStorageSum(estimates)
+                    DiskImpactEstimate(
+                        kind = if (total != null) DiskImpactKind.Required else DiskImpactKind.Unknown,
+                        bytes = total,
+                        availableBytes = available,
+                        confidence =
+                            if (total != null) {
+                                EstimateConfidence.Estimated
+                            } else {
+                                EstimateConfidence.Unknown
+                            },
+                        explanation =
+                            if (total != null) {
+                                "Combined estimate for ${transaction.targets.size} sequential installs."
+                            } else {
+                                "One or more selected candidates have no local sibling size evidence."
+                            },
+                    )
+                }
+
+                is SdkmanTransaction.SnapshotRestore,
+                is SdkmanTransaction.ToolchainActivation,
+                is SdkmanTransaction.UpdateActivation,
+                -> {
+                    val installCommands = transaction.commands.filter { it.action == SdkmanCommandAction.Install }
+                    val estimates =
+                        installCommands.map { command ->
+                            siblingInstallEstimate(sdkmanHome, requireNotNull(command.candidate), siblingCache).medianBytes
+                        }
+                    val total = exactStorageSum(estimates)
+                    DiskImpactEstimate(
+                        kind =
+                            when {
+                                estimates.isEmpty() -> DiskImpactKind.None
+                                total != null -> DiskImpactKind.Required
+                                else -> DiskImpactKind.Unknown
+                            },
+                        bytes =
+                            when {
+                                estimates.isEmpty() -> 0
+                                total != null -> total
+                                else -> null
+                            },
+                        availableBytes = available,
+                        confidence =
+                            when {
+                                estimates.isEmpty() -> EstimateConfidence.Exact
+                                total != null -> EstimateConfidence.Estimated
+                                else -> EstimateConfidence.Unknown
+                            },
+                        explanation =
+                            when {
+                                estimates.isEmpty() -> "Changing persisted defaults does not add or remove versions."
+                                total != null -> "Combined estimate for ${installCommands.size} planned install(s)."
+                                else -> "One or more planned installs have no local sibling size evidence."
+                            },
+                    )
+                }
+
+                is SdkmanTransaction.Uninstall -> {
+                    reclaimableEstimate(
+                        sdkmanHome = sdkmanHome,
+                        versions = listOf(transaction.version),
+                        candidate = transaction.candidate,
+                        availableBytes = available,
+                    )
+                }
+
+                is SdkmanTransaction.BatchUninstall -> {
+                    val estimates =
+                        transaction.targets.map { target ->
+                            reclaimableEstimate(
+                                sdkmanHome = sdkmanHome,
+                                versions = listOf(target.version),
+                                candidate = target.candidate,
+                                availableBytes = available,
+                            )
+                        }
+                    val total = exactStorageSum(estimates.map { it.bytes })
+                    DiskImpactEstimate(
+                        kind = if (total == null) DiskImpactKind.Unknown else DiskImpactKind.Reclaimable,
+                        bytes = total,
+                        availableBytes = available,
+                        confidence = if (total == null) EstimateConfidence.Unknown else EstimateConfidence.Exact,
+                        explanation =
+                            if (total == null) {
+                                "One or more selected version sizes are unknown or exceed the supported total."
+                            } else {
+                                "Exact combined size of ${transaction.targets.size} selected local version directories."
+                            },
+                    )
+                }
+
+                is SdkmanTransaction.CleanLocalOnly -> {
+                    reclaimableEstimate(
+                        sdkmanHome = sdkmanHome,
+                        versions = transaction.versions,
+                        candidate = transaction.candidate,
+                        availableBytes = available,
+                    )
+                }
+
+                is SdkmanTransaction.SetDefault,
+                SdkmanTransaction.RefreshMetadata,
+                -> {
+                    DiskImpactEstimate(
+                        kind = DiskImpactKind.None,
+                        bytes = 0,
+                        availableBytes = available,
+                        confidence = EstimateConfidence.Exact,
+                        explanation = "This operation does not add or remove an installed candidate version.",
+                    )
+                }
+
+                SdkmanTransaction.SelfUpdate -> {
+                    DiskImpactEstimate(
+                        kind = DiskImpactKind.Unknown,
+                        availableBytes = available,
+                        confidence = EstimateConfidence.Unknown,
+                        explanation = "SDKMAN does not publish the size of its own update before execution.",
+                    )
                 }
             }
+        }
 
-        return listOf(
-            IntegrityCheck(
-                id = IntegrityCheckId.RequiredScripts,
-                title = "Required scripts",
-                status = if (missingScripts.isEmpty()) IntegrityStatus.Passed else IntegrityStatus.Failed,
-                detail =
-                    if (missingScripts.isEmpty()) {
-                        "${REQUIRED_SDKMAN_SCRIPTS.size} required SDKMAN scripts are present."
-                    } else {
-                        "Missing or unsafe: ${missingScripts.joinToString()}."
-                    },
-            ),
-            IntegrityCheck(
-                id = IntegrityCheckId.CandidatesDirectory,
-                title = "Candidates directory",
-                status =
-                    if (safeCandidatesRoot) {
-                        IntegrityStatus.Passed
-                    } else {
-                        IntegrityStatus.Failed
-                    },
-                detail =
-                    if (safeCandidatesRoot) {
-                        "The SDKMAN candidates directory is available."
-                    } else {
-                        "The SDKMAN candidates directory is missing or unreadable."
-                    },
-            ),
-            integrityEntryCheck(
-                id = IntegrityCheckId.CandidateEntries,
-                title = "Candidate entries",
-                invalid = invalidCandidates.map(Path::name),
-                successDetail =
-                    "${validCandidates.size} candidate director${if (validCandidates.size == 1) "y" else "ies"} passed validation.",
-            ),
-            integrityEntryCheck(
-                id = IntegrityCheckId.VersionEntries,
-                title = "Version entries",
-                invalid = invalidVersions,
-                successDetail = "Installed version directories use valid identifiers and do not escape through symlinks.",
-            ),
-            IntegrityCheck(
-                id = IntegrityCheckId.DefaultLinks,
-                title = "Default links",
-                status = if (invalidDefaultLinks.isEmpty()) IntegrityStatus.Passed else IntegrityStatus.Failed,
-                detail =
-                    if (invalidDefaultLinks.isEmpty()) {
-                        "Every current link resolves to a local version directory."
-                    } else {
-                        "Broken or escaping current links: ${invalidDefaultLinks.take(MAX_INTEGRITY_DETAIL_ITEMS).joinToString()}."
-                    },
-            ),
-        )
-    }
-
-    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate {
-        val available = availableDiskBytes()
-        return when (transaction) {
-            is SdkmanTransaction.Install -> {
-                validateCandidate(transaction.candidate)
-                val siblingSizes =
-                    installedVersionsFor(transaction.candidate)
-                        .mapNotNull { version -> directorySize(home() / "candidates" / transaction.candidate / version) }
-                        .filter { it > 0 }
-                        .sorted()
-                val estimatedBytes = siblingSizes.takeIf { it.isNotEmpty() }?.let(::medianSize)
-                DiskImpactEstimate(
-                    kind = if (estimatedBytes == null) DiskImpactKind.Unknown else DiskImpactKind.Required,
-                    bytes = estimatedBytes,
-                    availableBytes = available,
-                    confidence = if (estimatedBytes == null) EstimateConfidence.Unknown else EstimateConfidence.Estimated,
-                    explanation =
-                        if (estimatedBytes == null) {
-                            "No local sibling installation is available for a size estimate."
-                        } else {
-                            "Estimated from the median size of ${siblingSizes.size} installed ${displayNameFor(
-                                transaction.candidate,
-                            )} version(s)."
-                        },
-                )
-            }
-
-            is SdkmanTransaction.BatchInstall -> {
-                val estimates =
-                    transaction.targets.map { target ->
-                        estimateDiskImpact(SdkmanTransaction.Install(target.candidate, target.version))
-                    }
-                val total = exactStorageSum(estimates.map { it.bytes })
-                DiskImpactEstimate(
-                    kind = if (total != null) DiskImpactKind.Required else DiskImpactKind.Unknown,
-                    bytes = total,
-                    availableBytes = available,
-                    confidence =
-                        if (total != null) {
-                            EstimateConfidence.Estimated
-                        } else {
-                            EstimateConfidence.Unknown
-                        },
-                    explanation =
-                        if (total != null) {
-                            "Combined estimate for ${transaction.targets.size} sequential installs."
-                        } else {
-                            "One or more selected candidates have no local sibling size evidence."
-                        },
-                )
-            }
-
-            is SdkmanTransaction.SnapshotRestore,
-            is SdkmanTransaction.ToolchainActivation,
-            is SdkmanTransaction.UpdateActivation,
-            -> {
-                val installCommands = transaction.commands.filter { it.action == SdkmanCommandAction.Install }
-                val estimates =
-                    installCommands.map { command ->
-                        estimateDiskImpact(
-                            SdkmanTransaction.Install(
-                                requireNotNull(command.candidate),
-                                requireNotNull(command.version),
-                            ),
-                        )
-                    }
-                val total = exactStorageSum(estimates.map { it.bytes })
-                DiskImpactEstimate(
-                    kind =
-                        when {
-                            estimates.isEmpty() -> DiskImpactKind.None
-                            total != null -> DiskImpactKind.Required
-                            else -> DiskImpactKind.Unknown
-                        },
-                    bytes =
-                        when {
-                            estimates.isEmpty() -> 0
-                            total != null -> total
-                            else -> null
-                        },
-                    availableBytes = available,
-                    confidence =
-                        when {
-                            estimates.isEmpty() -> EstimateConfidence.Exact
-                            total != null -> EstimateConfidence.Estimated
-                            else -> EstimateConfidence.Unknown
-                        },
-                    explanation =
-                        when {
-                            estimates.isEmpty() -> "Changing persisted defaults does not add or remove versions."
-                            total != null -> "Combined estimate for ${installCommands.size} planned install(s)."
-                            else -> "One or more planned installs have no local sibling size evidence."
-                        },
-                )
-            }
-
-            is SdkmanTransaction.Uninstall -> {
-                reclaimableEstimate(
-                    versions = listOf(transaction.version),
-                    candidate = transaction.candidate,
-                    availableBytes = available,
-                )
-            }
-
-            is SdkmanTransaction.BatchUninstall -> {
-                val estimates =
-                    transaction.targets.map { target ->
-                        reclaimableEstimate(
-                            versions = listOf(target.version),
-                            candidate = target.candidate,
-                            availableBytes = available,
-                        )
-                    }
-                val total = exactStorageSum(estimates.map { it.bytes })
-                DiskImpactEstimate(
-                    kind = if (total == null) DiskImpactKind.Unknown else DiskImpactKind.Reclaimable,
-                    bytes = total,
-                    availableBytes = available,
-                    confidence = if (total == null) EstimateConfidence.Unknown else EstimateConfidence.Exact,
-                    explanation =
-                        if (total == null) {
-                            "One or more selected version sizes are unknown or exceed the supported total."
-                        } else {
-                            "Exact combined size of ${transaction.targets.size} selected local version directories."
-                        },
-                )
-            }
-
-            is SdkmanTransaction.CleanLocalOnly -> {
-                reclaimableEstimate(
-                    versions = transaction.versions,
-                    candidate = transaction.candidate,
-                    availableBytes = available,
-                )
-            }
-
-            is SdkmanTransaction.SetDefault,
-            SdkmanTransaction.RefreshMetadata,
-            -> {
-                DiskImpactEstimate(
-                    kind = DiskImpactKind.None,
-                    bytes = 0,
-                    availableBytes = available,
-                    confidence = EstimateConfidence.Exact,
-                    explanation = "This operation does not add or remove an installed candidate version.",
-                )
-            }
-
-            SdkmanTransaction.SelfUpdate -> {
-                DiskImpactEstimate(
-                    kind = DiskImpactKind.Unknown,
-                    availableBytes = available,
-                    confidence = EstimateConfidence.Unknown,
-                    explanation = "SDKMAN does not publish the size of its own update before execution.",
-                )
-            }
+    override suspend fun storageInventory(candidates: List<Candidate>): StorageInventory {
+        val protected = protectedVersions()
+        return withContext(ioDispatcher) {
+            val context = currentCoroutineContext()
+            val sdkmanHome = resolvedEnvironment().home
+            val entries =
+                candidates
+                    .flatMap { candidate ->
+                        validateCandidate(candidate.name)
+                        candidate.installedVersions
+                            .asSequence()
+                            .filter(CandidateVersion::isInstalled)
+                            .map { version ->
+                                context.ensureActive()
+                                require(isValidVersion(version.version)) { "Invalid SDKMAN version identifier." }
+                                val path = versionPath(sdkmanHome, candidate.name, version.version)
+                                VersionStorage(
+                                    candidate = candidate.name,
+                                    candidateDisplayName = candidate.displayName,
+                                    version = version.version,
+                                    measurement =
+                                        if (versionPathState(sdkmanHome, path) == PathPostcondition.Satisfied) {
+                                            measureStorageDirectory(fileSystem, path, checkActive = context::ensureActive)
+                                        } else {
+                                            StorageMeasurement.Unknown(StorageUnknownReason.Unreadable)
+                                        },
+                                    isDefault = candidate.defaultVersion == version.version,
+                                    isProtected = ProtectedVersion(candidate.name, version.version) in protected,
+                                    remoteAvailability = version.remoteAvailability,
+                                )
+                            }.toList()
+                    }.sortedWith(com.worxbend.zephyr.domain.storageSizeComparator)
+            StorageInventory(
+                versions = entries,
+                scannedAtEpochMillis = System.currentTimeMillis(),
+                availableBytes = availableDiskBytes(sdkmanHome),
+            )
         }
     }
 
-    override suspend fun storageInventory(candidates: List<Candidate>): StorageInventory {
-        val protected = protectedVersionStore.load()
-        val entries =
-            candidates
-                .flatMap { candidate ->
-                    validateCandidate(candidate.name)
-                    candidate.installedVersions
-                        .asSequence()
-                        .filter(CandidateVersion::isInstalled)
-                        .map { version ->
-                            require(isValidVersion(version.version)) { "Invalid SDKMAN version identifier." }
-                            VersionStorage(
-                                candidate = candidate.name,
-                                candidateDisplayName = candidate.displayName,
-                                version = version.version,
-                                measurement =
-                                    if (versionPathState(versionPath(candidate.name, version.version)) ==
-                                        PathPostcondition.Satisfied
-                                    ) {
-                                        measureStorageDirectory(fileSystem, versionPath(candidate.name, version.version))
-                                    } else {
-                                        StorageMeasurement.Unknown(StorageUnknownReason.Unreadable)
-                                    },
-                                isDefault = candidate.defaultVersion == version.version,
-                                isProtected = ProtectedVersion(candidate.name, version.version) in protected,
-                                remoteAvailability = version.remoteAvailability,
-                            )
-                        }.toList()
-                }.sortedWith(com.worxbend.zephyr.domain.storageSizeComparator)
-        return StorageInventory(
-            versions = entries,
-            scannedAtEpochMillis = System.currentTimeMillis(),
-            availableBytes = availableDiskBytes(),
-        )
-    }
-
-    override suspend fun protectedVersions(): Set<ProtectedVersion> = protectedVersionStore.load()
+    override suspend fun protectedVersions(): Set<ProtectedVersion> =
+        protectedVersionsMutex.withLock {
+            withContext(ioDispatcher) {
+                protectedVersionStore.load()
+            }
+        }
 
     override suspend fun setVersionProtected(
         candidate: String,
@@ -531,33 +596,57 @@ class JvmSdkmanRepository(
     ): CommandOutcome {
         invalidCommandInput(candidate, version)?.let { return it }
         val target = ProtectedVersion(candidate, version)
-        val current = protectedVersionStore.load()
-        val updated = if (protected) current + target else current - target
-        return try {
-            protectedVersionStore.save(updated)
-            CommandOutcome(
-                success = true,
-                message = if (protected) "Protected $version from cleanup." else "Removed cleanup protection from $version.",
-            )
-        } catch (exception: Exception) {
-            ZephyrLogger.warn("Unable to persist protected SDKMAN versions.", exception)
-            CommandOutcome(false, "Unable to save protected versions: ${exception.message}")
+        return protectedVersionsMutex.withLock {
+            withContext(ioDispatcher) {
+                try {
+                    val current = protectedVersionStore.load()
+                    val updated = if (protected) current + target else current - target
+                    protectedVersionStore.save(updated)
+                    CommandOutcome(
+                        success = true,
+                        message = if (protected) "Protected $version from cleanup." else "Removed cleanup protection from $version.",
+                    )
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: Exception) {
+                    ZephyrLogger.warn("Unable to persist protected SDKMAN versions.", exception)
+                    val detail =
+                        exception.message
+                            ?.let(::redactErrorOutput)
+                            ?.trim()
+                            ?.takeIf(String::isNotBlank)
+                    CommandOutcome(
+                        success = false,
+                        message =
+                            if (detail != null) {
+                                "Unable to save protected versions: $detail"
+                            } else {
+                                "Unable to save protected versions."
+                            },
+                    )
+                }
+            }
         }
     }
 
     override suspend fun refreshCandidateMetadata(): CommandOutcome {
-        catalogCache = null
-        return runner().run(SdkmanCommand.UpdateCandidateMetadata, 30.seconds).toOutcome("Candidate metadata refreshed.")
+        catalogCache.set(null)
+        return ensureEnvironment().runner.run(SdkmanCommand.UpdateCandidateMetadata, 30.seconds).toOutcome("Candidate metadata refreshed.")
     }
 
     override suspend fun selfUpdate(): SdkmanSelfUpdateStatus {
-        val result = runner().run(SdkmanCommand.SelfUpdate, 2.minutes)
+        val result = ensureEnvironment().runner.run(SdkmanCommand.SelfUpdate, 2.minutes)
         val output = result.output.lowercase()
         return when {
+            result.timedOut -> {
+                ZephyrLogger.warn("SDKMAN self-update timed out (exit=${result.exitCode}).")
+                SdkmanSelfUpdateStatus.Failed("SDKMAN self-update timed out.")
+            }
+
             !result.success -> {
-                val message = result.output.ifBlank { "SDKMAN self-update failed." }
-                ZephyrLogger.warn(message)
-                SdkmanSelfUpdateStatus.Failed(message)
+                ZephyrLogger.warn("SDKMAN self-update failed (exit=${result.exitCode}).")
+                val detail = redactErrorOutput(result.output).trim()
+                SdkmanSelfUpdateStatus.Failed(detail.ifBlank { "SDKMAN self-update failed." })
             }
 
             "no update" in output || "up-to-date" in output || "up to date" in output -> {
@@ -575,16 +664,18 @@ class JvmSdkmanRepository(
         version: String,
     ): CommandOutcome {
         invalidCommandInput(candidate, version)?.let { return it }
-        catalogCache = null
-        val target = versionPath(candidate, version)
-        when (versionPathState(target)) {
+        catalogCache.set(null)
+        val env = ensureEnvironment()
+        val target = versionPath(env.home, candidate, version)
+        when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
             PathPostcondition.Satisfied -> return alreadySatisfied("$version is already installed.")
             PathPostcondition.Indeterminate -> return indeterminate("The existing $version installation could not be verified safely.")
             PathPostcondition.Unsatisfied -> Unit
         }
-        val result = runner().run(SdkmanCommand.Install(candidate, version), 10.minutes)
+        val result = env.runner.run(SdkmanCommand.Install(candidate, version), 10.minutes)
+        val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target) }
         return result.verifiedOutcome(
-            postcondition = versionPathState(target),
+            postcondition = postcondition,
             successMessage = "Installed $version.",
             missingMessage = "SDKMAN finished, but $version is not installed.",
         )
@@ -595,22 +686,24 @@ class JvmSdkmanRepository(
         version: String,
     ): CommandOutcome {
         invalidCommandInput(candidate, version)?.let { return it }
-        if (defaultVersionFor(candidate) == version) {
+        val env = ensureEnvironment()
+        if (withContext(ioDispatcher) { defaultVersionFor(env.home, candidate) } == version) {
             return CommandOutcome(false, "Choose another default before uninstalling $version.")
         }
-        if (ProtectedVersion(candidate, version) in protectedVersionStore.load()) {
+        if (ProtectedVersion(candidate, version) in protectedVersions()) {
             return CommandOutcome(false, "Unpin $version before uninstalling it.")
         }
-        catalogCache = null
-        val target = versionPath(candidate, version)
-        when (versionPathState(target)) {
+        catalogCache.set(null)
+        val target = versionPath(env.home, candidate, version)
+        when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
             PathPostcondition.Unsatisfied -> return alreadySatisfied("$version is already absent.")
             PathPostcondition.Indeterminate -> return indeterminate("The $version installation could not be verified safely.")
             PathPostcondition.Satisfied -> Unit
         }
-        val result = runner().run(SdkmanCommand.Uninstall(candidate, version), 2.minutes)
+        val result = env.runner.run(SdkmanCommand.Uninstall(candidate, version), 2.minutes)
+        val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }
         return result.verifiedOutcome(
-            postcondition = versionPathState(target).inverted(),
+            postcondition = postcondition,
             successMessage = "Uninstalled $version.",
             missingMessage = "SDKMAN finished, but $version is still installed.",
         )
@@ -621,17 +714,19 @@ class JvmSdkmanRepository(
         version: String,
     ): CommandOutcome {
         invalidCommandInput(candidate, version)?.let { return it }
-        when (versionPathState(versionPath(candidate, version))) {
+        val env = ensureEnvironment()
+        when (withContext(ioDispatcher) { versionPathState(env.home, versionPath(env.home, candidate, version)) }) {
             PathPostcondition.Unsatisfied -> return CommandOutcome(false, "Install $version before making it the default.")
             PathPostcondition.Indeterminate -> return indeterminate("The $version installation could not be verified safely.")
             PathPostcondition.Satisfied -> Unit
         }
-        if (defaultVersionFor(candidate) == version) {
+        if (withContext(ioDispatcher) { defaultVersionFor(env.home, candidate) } == version) {
             return alreadySatisfied("$version is already the default.")
         }
-        val result = runner().run(SdkmanCommand.SetDefault(candidate, version), 30.seconds)
+        val result = env.runner.run(SdkmanCommand.SetDefault(candidate, version), 30.seconds)
+        val postcondition = withContext(ioDispatcher) { defaultPostcondition(env.home, candidate, version) }
         return result.verifiedOutcome(
-            postcondition = defaultPostcondition(candidate, version),
+            postcondition = postcondition,
             successMessage = "Default set to $version.",
             missingMessage = "SDKMAN finished, but the default is not $version.",
         )
@@ -644,13 +739,14 @@ class JvmSdkmanRepository(
         if (!isValidCandidate(candidate)) return invalidCandidateOutcome()
         if (versions.isEmpty()) return CommandOutcome(false, "Select at least one version to clean.")
         if (versions.any { !isValidVersion(it) }) return invalidVersionOutcome()
-        val default = defaultVersionFor(candidate)
+        val env = ensureEnvironment()
+        val default = withContext(ioDispatcher) { defaultVersionFor(env.home, candidate) }
         val requestedVersions = versions.distinct()
         val eligible = requestedVersions.filterNot { it == default }
         if (eligible.size != requestedVersions.size) {
             return CommandOutcome(false, "Choose another default version before cleaning this one.")
         }
-        val protected = protectedVersionStore.load()
+        val protected = protectedVersions()
         if (eligible.any { ProtectedVersion(candidate, it) in protected }) {
             return CommandOutcome(false, "Unpin protected versions before cleaning them.")
         }
@@ -663,11 +759,11 @@ class JvmSdkmanRepository(
             }
         if (!evidence.isTrusted) {
             ZephyrLogger.warn(
-                "Cleanup blocked because SDKMAN version evidence was incomplete for $candidate: ${evidence.issues.joinToString()}",
+                "Cleanup blocked because SDKMAN version evidence was incomplete for $candidate (issues=${evidence.issues.size}).",
             )
             return CommandOutcome(false, "Cleanup is blocked because live SDKMAN version evidence is incomplete.")
         }
-        val installed = installedVersionsFor(candidate).toSet()
+        val installed = withContext(ioDispatcher) { installedVersionsFor(env.home, candidate).toSet() }
         val localOnlyVersions =
             evidence.versions
                 .filter { it.isConfirmedLocalOnly && it.version in installed }
@@ -678,8 +774,8 @@ class JvmSdkmanRepository(
         }
         val outcomes = mutableListOf<CommandOutcome>()
         eligible.forEach { version ->
-            val target = versionPath(candidate, version)
-            when (versionPathState(target)) {
+            val target = versionPath(env.home, candidate, version)
+            when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
                 PathPostcondition.Unsatisfied -> {
                     outcomes += alreadySatisfied("$version is already absent.")
                     return@forEach
@@ -692,15 +788,16 @@ class JvmSdkmanRepository(
 
                 PathPostcondition.Satisfied -> {}
             }
-            val result = runner().run(SdkmanCommand.Uninstall(candidate, version), 2.minutes)
+            val result = env.runner.run(SdkmanCommand.Uninstall(candidate, version), 2.minutes)
+            val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }
             outcomes +=
                 result.verifiedOutcome(
-                    postcondition = versionPathState(target).inverted(),
+                    postcondition = postcondition,
                     successMessage = "Cleaned $version.",
                     missingMessage = "$version is still installed after cleanup.",
                 )
         }
-        catalogCache = null
+        catalogCache.set(null)
         val unsuccessful = outcomes.filterNot { it.success }
         return when {
             unsuccessful.isNotEmpty() -> {
@@ -734,50 +831,63 @@ class JvmSdkmanRepository(
         }
     }
 
-    override suspend fun commandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction {
-        val candidate = command.candidate
-        val version = command.version
-        if (candidate != null && version != null) {
-            invalidCommandInput(candidate, version)?.let { return CommandSatisfaction.Indeterminate }
-        }
-        val condition =
-            when (command.action) {
-                SdkmanCommandAction.Install -> {
-                    versionPathState(
-                        versionPath(requireNotNull(candidate), requireNotNull(version)),
-                    )
-                }
-
-                SdkmanCommandAction.Uninstall -> {
-                    versionPathState(
-                        versionPath(requireNotNull(candidate), requireNotNull(version)),
-                    ).inverted()
-                }
-
-                SdkmanCommandAction.SetDefault -> {
-                    defaultPostcondition(
-                        requireNotNull(candidate),
-                        requireNotNull(version),
-                    )
-                }
-
-                SdkmanCommandAction.UpdateMetadata,
-                SdkmanCommandAction.SelfUpdate,
-                -> {
-                    PathPostcondition.Indeterminate
-                }
+    override suspend fun commandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction =
+        withContext(ioDispatcher) {
+            val candidate = command.candidate
+            val version = command.version
+            if (candidate != null && version != null) {
+                invalidCommandInput(candidate, version)?.let { return@withContext CommandSatisfaction.Indeterminate }
             }
-        return when (condition) {
-            PathPostcondition.Satisfied -> CommandSatisfaction.Satisfied
-            PathPostcondition.Unsatisfied -> CommandSatisfaction.Unsatisfied
-            PathPostcondition.Indeterminate -> CommandSatisfaction.Indeterminate
+            val sdkmanHome = resolvedEnvironment().home
+            val condition =
+                when (command.action) {
+                    SdkmanCommandAction.Install -> {
+                        versionPathState(
+                            sdkmanHome,
+                            versionPath(sdkmanHome, requireNotNull(candidate), requireNotNull(version)),
+                        )
+                    }
+
+                    SdkmanCommandAction.Uninstall -> {
+                        versionPathState(
+                            sdkmanHome,
+                            versionPath(sdkmanHome, requireNotNull(candidate), requireNotNull(version)),
+                        ).inverted()
+                    }
+
+                    SdkmanCommandAction.SetDefault -> {
+                        defaultPostcondition(
+                            sdkmanHome,
+                            requireNotNull(candidate),
+                            requireNotNull(version),
+                        )
+                    }
+
+                    SdkmanCommandAction.UpdateMetadata,
+                    SdkmanCommandAction.SelfUpdate,
+                    -> {
+                        PathPostcondition.Indeterminate
+                    }
+                }
+            when (condition) {
+                PathPostcondition.Satisfied -> CommandSatisfaction.Satisfied
+                PathPostcondition.Unsatisfied -> CommandSatisfaction.Unsatisfied
+                PathPostcondition.Indeterminate -> CommandSatisfaction.Indeterminate
+            }
         }
-    }
 
     private suspend fun versionReport(candidate: String): VersionParseReport {
         validateCandidate(candidate)
-        check(inspector().safeCandidate(candidate)) { "Unsafe SDKMAN candidate directory." }
-        val result = runner().run(SdkmanCommand.ListVersions(candidate), 20.seconds)
+        val env = ensureEnvironment()
+        withContext(ioDispatcher) {
+            check(inspector(env.home).safeCandidate(candidate)) { "Unsafe SDKMAN candidate directory." }
+        }
+        val result = env.runner.run(SdkmanCommand.ListVersions(candidate), 20.seconds)
+        if (result.timedOut) {
+            val message = "Unable to list versions for $candidate (SDKMAN timed out, exit ${result.exitCode})."
+            ZephyrLogger.warn(message)
+            throw IllegalStateException(message)
+        }
         if (!result.success) {
             val message = "Unable to list versions for $candidate (SDKMAN exit ${result.exitCode})."
             ZephyrLogger.warn(message)
@@ -790,34 +900,42 @@ class JvmSdkmanRepository(
     }
 
     private fun versionPath(
+        sdkmanHome: Path,
         candidate: String,
         version: String,
-    ): Path = home() / "candidates" / candidate / version
+    ): Path = sdkmanHome / "candidates" / candidate / version
 
-    private fun inspector(): SdkmanFilesystemInspector = SdkmanFilesystemInspector(fileSystem, home())
+    private fun inspector(sdkmanHome: Path): SdkmanFilesystemInspector = SdkmanFilesystemInspector(fileSystem, sdkmanHome)
 
-    private fun versionPathState(path: Path): PathPostcondition = inspector().versionState(path)
+    private fun versionPathState(
+        sdkmanHome: Path,
+        path: Path,
+    ): PathPostcondition = inspector(sdkmanHome).versionState(path)
 
     private fun defaultPostcondition(
+        sdkmanHome: Path,
         candidate: String,
         version: String,
     ): PathPostcondition {
-        if (!inspector().safeCandidate(candidate)) return PathPostcondition.Indeterminate
-        val candidatePath = home() / "candidates" / candidate
+        if (!inspector(sdkmanHome).safeCandidate(candidate)) return PathPostcondition.Indeterminate
+        val candidatePath = sdkmanHome / "candidates" / candidate
         val current = candidatePath / "current"
         val metadata = fileSystem.metadataOrNull(current) ?: return PathPostcondition.Unsatisfied
         if (metadata.symlinkTarget == null) return PathPostcondition.Indeterminate
-        return if (currentLinkTargetVersion(candidatePath, current) == version) {
+        return if (currentLinkTargetVersion(sdkmanHome, candidatePath, current) == version) {
             PathPostcondition.Satisfied
         } else {
             PathPostcondition.Unsatisfied
         }
     }
 
-    private fun installedVersionsFor(candidate: String): List<String> {
+    private fun installedVersionsFor(
+        sdkmanHome: Path,
+        candidate: String,
+    ): List<String> {
         validateCandidate(candidate)
-        if (!inspector().safeCandidate(candidate)) return emptyList()
-        val candidatePath = home() / "candidates" / candidate
+        if (!inspector(sdkmanHome).safeCandidate(candidate)) return emptyList()
+        val candidatePath = sdkmanHome / "candidates" / candidate
         return fileSystem
             .listOrNull(candidatePath)
             .orEmpty()
@@ -829,7 +947,29 @@ class JvmSdkmanRepository(
             }.sorted()
     }
 
-    private fun reclaimableEstimate(
+    private suspend fun siblingInstallEstimate(
+        sdkmanHome: Path,
+        candidate: String,
+        cache: MutableMap<String, SiblingSizeEstimate>,
+    ): SiblingSizeEstimate {
+        validateCandidate(candidate)
+        cache[candidate]?.let { return it }
+        val siblingSizes =
+            installedVersionsFor(sdkmanHome, candidate)
+                .mapNotNull { version -> directorySize(sdkmanHome, sdkmanHome / "candidates" / candidate / version) }
+                .filter { it > 0 }
+                .sorted()
+        val estimate =
+            SiblingSizeEstimate(
+                siblingCount = siblingSizes.size,
+                medianBytes = siblingSizes.takeIf { it.isNotEmpty() }?.let(::medianSize),
+            )
+        cache[candidate] = estimate
+        return estimate
+    }
+
+    private suspend fun reclaimableEstimate(
+        sdkmanHome: Path,
         versions: List<String>,
         candidate: String,
         availableBytes: Long?,
@@ -838,7 +978,7 @@ class JvmSdkmanRepository(
         require(versions.all(::isValidVersion)) { "Invalid SDKMAN version identifier." }
         val sizes =
             versions.map { version ->
-                directorySize(home() / "candidates" / candidate / version)
+                directorySize(sdkmanHome, sdkmanHome / "candidates" / candidate / version)
             }
         val total = exactStorageSum(sizes)
         val exact = total != null
@@ -856,58 +996,62 @@ class JvmSdkmanRepository(
         )
     }
 
-    private fun directorySize(root: Path): Long? {
-        if (versionPathState(root) != PathPostcondition.Satisfied) return null
-        return (measureStorageDirectory(fileSystem, root) as? StorageMeasurement.Exact)?.bytes
+    private suspend fun directorySize(
+        sdkmanHome: Path,
+        root: Path,
+    ): Long? {
+        if (versionPathState(sdkmanHome, root) != PathPostcondition.Satisfied) return null
+        val context = currentCoroutineContext()
+        return (measureStorageDirectory(fileSystem, root, checkActive = context::ensureActive) as? StorageMeasurement.Exact)?.bytes
     }
 
-    private fun availableDiskBytes(): Long? =
-        runCatching {
+    private fun availableDiskBytes(sdkmanHome: Path): Long? =
+        try {
             java.nio.file.Files
                 .getFileStore(
                     java.nio.file.Path
-                        .of(home().toString()),
+                        .of(sdkmanHome.toString()),
                 ).usableSpace
-        }.getOrNull()
+        } catch (_: IOException) {
+            null
+        } catch (_: InvalidPathException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
 
-    private fun defaultVersionFor(candidate: String): String? {
+    private fun defaultVersionFor(
+        sdkmanHome: Path,
+        candidate: String,
+    ): String? {
         validateCandidate(candidate)
-        if (!inspector().safeCandidate(candidate)) return null
-        val candidatePath = home() / "candidates" / candidate
-        return currentLinkTargetVersion(candidatePath, candidatePath / "current")
+        if (!inspector(sdkmanHome).safeCandidate(candidate)) return null
+        val candidatePath = sdkmanHome / "candidates" / candidate
+        return currentLinkTargetVersion(sdkmanHome, candidatePath, candidatePath / "current")
     }
 
     private fun currentLinkTargetVersion(
+        sdkmanHome: Path,
         candidatePath: Path,
         currentPath: Path,
     ): String? {
-        if (!inspector().safeCandidate(candidatePath.name)) return null
+        if (!inspector(sdkmanHome).safeCandidate(candidatePath.name)) return null
         val symlinkTarget = fileSystem.metadataOrNull(currentPath)?.symlinkTarget ?: return null
-        val candidateNio =
-            java.nio.file.Path
-                .of(candidatePath.toString())
-                .toAbsolutePath()
-                .normalize()
-        val rawTarget =
-            java.nio.file.Path
-                .of(symlinkTarget.toString())
+        val candidateNio = parseNioPathOrNull(candidatePath.toString())?.toAbsolutePath()?.normalize() ?: return null
+        val rawTarget = parseNioPathOrNull(symlinkTarget.toString()) ?: return null
         val resolvedTarget =
             if (rawTarget.isAbsolute) {
                 rawTarget.normalize()
             } else {
-                java.nio.file.Path
-                    .of(currentPath.parent!!.toString())
-                    .resolve(rawTarget)
-                    .normalize()
+                candidateNio.resolve(rawTarget).normalize()
             }
         val canonicalTarget =
-            runCatching { fileSystem.canonicalize(resolvedTarget.toString().toPath()) }.getOrNull()
-                ?: return null
-        val targetNio =
-            java.nio.file.Path
-                .of(canonicalTarget.toString())
-                .toAbsolutePath()
-                .normalize()
+            try {
+                fileSystem.canonicalize(resolvedTarget.toString().toPath())
+            } catch (_: IOException) {
+                return null
+            }
+        val targetNio = parseNioPathOrNull(canonicalTarget.toString())?.toAbsolutePath()?.normalize() ?: return null
         if (targetNio.parent != candidateNio) return null
         val version = targetNio.fileName?.toString()?.takeIf(::isValidVersion) ?: return null
         val targetMetadata = fileSystem.metadataOrNull(candidatePath / version) ?: return null
@@ -916,12 +1060,37 @@ class JvmSdkmanRepository(
 
     private fun locateHome(): Path {
         val configured = sdkmanHomeResolver()
-        return runCatching { fileSystem.canonicalize(configured) }.getOrDefault(configured)
+        return try {
+            fileSystem.canonicalize(configured)
+        } catch (_: IOException) {
+            configured
+        }
     }
 
-    private fun home(): Path = sdkmanHome ?: locateHome().also { sdkmanHome = it }
+    private fun refreshEnvironment(): ResolvedSdkmanEnvironment =
+        synchronized(environmentLock) {
+            val home = locateHome()
+            ResolvedSdkmanEnvironment(home, commandRunnerFactory(home)).also(environment::set)
+        }
 
-    private fun runner(): SdkmanCommandRunner = commandRunner ?: commandRunnerFactory(home()).also { commandRunner = it }
+    private fun resolvedEnvironment(): ResolvedSdkmanEnvironment {
+        environment.get()?.let { return it }
+        return synchronized(environmentLock) {
+            environment.get() ?: run {
+                val home = locateHome()
+                ResolvedSdkmanEnvironment(home, commandRunnerFactory(home)).also(environment::set)
+            }
+        }
+    }
+
+    private suspend fun ensureEnvironment(): ResolvedSdkmanEnvironment =
+        environment.get() ?: withContext(ioDispatcher) { resolvedEnvironment() }
+
+    private fun redactErrorOutput(text: String): String {
+        val sdkmanPath = environment.get()?.home?.toString()
+        val sensitivePaths = defaultSensitiveExportPaths() + listOfNotNull(sdkmanPath)
+        return SensitiveTextRedactor(sensitivePaths).redact(text)
+    }
 
     private fun invalidCommandInput(
         candidate: String,
@@ -946,18 +1115,41 @@ class JvmSdkmanRepository(
     private fun invalidVersionOutcome(): CommandOutcome = CommandOutcome(false, "Invalid SDKMAN version identifier.")
 
     private fun SdkmanCommandResult.toOutcome(successMessage: String): CommandOutcome =
-        if (success) {
-            CommandOutcome(true, stdout.lineSequence().lastOrNull { it.isNotBlank() }?.trim() ?: successMessage)
-        } else {
-            CommandOutcome(false, output.ifBlank { "SDKMAN command failed." })
+        when {
+            timedOut -> {
+                indeterminate("SDKMAN timed out before finishing.")
+            }
+
+            success -> {
+                CommandOutcome(
+                    success = true,
+                    message =
+                        stdout
+                            .lineSequence()
+                            .lastOrNull { it.isNotBlank() }
+                            ?.trim()
+                            ?.let(::redactErrorOutput)
+                            ?: successMessage,
+                )
+            }
+
+            else -> {
+                val detail = redactErrorOutput(output).trim()
+                CommandOutcome(false, detail.ifBlank { "SDKMAN command failed." }, CommandOutcomeStatus.Failed)
+            }
         }
 
     private fun SdkmanCommandResult.verifiedOutcome(
         postcondition: PathPostcondition,
         successMessage: String,
         missingMessage: String,
-    ): CommandOutcome =
-        when (postcondition) {
+    ): CommandOutcome {
+        if (timedOut) {
+            return indeterminate(
+                "SDKMAN timed out before finishing; the resulting filesystem state must be verified before retrying.",
+            )
+        }
+        return when (postcondition) {
             PathPostcondition.Satisfied -> {
                 if (success) {
                     CommandOutcome(true, successMessage, CommandOutcomeStatus.Applied)
@@ -989,21 +1181,37 @@ class JvmSdkmanRepository(
                 )
             }
         }
+    }
 
     private fun alreadySatisfied(message: String): CommandOutcome = CommandOutcome(true, message, CommandOutcomeStatus.AlreadySatisfied)
 
     private fun indeterminate(message: String): CommandOutcome = CommandOutcome(false, message, CommandOutcomeStatus.Indeterminate)
+
+    private data class ResolvedSdkmanEnvironment(
+        val home: Path,
+        val runner: SdkmanCommandRunner,
+    )
+
+    private data class SiblingSizeEstimate(
+        val siblingCount: Int,
+        val medianBytes: Long?,
+    )
 }
 
 internal fun measureStorageDirectory(
     fileSystem: FileSystem,
     root: Path,
     maxEntries: Int = MAX_DISK_ESTIMATE_ENTRIES,
+    checkActive: () -> Unit = {},
 ): StorageMeasurement {
     require(maxEntries > 0) { "Storage scan entry limit must be positive." }
+    checkActive()
     val rootMetadata =
-        runCatching { fileSystem.metadataOrNull(root) }.getOrNull()
-            ?: return StorageMeasurement.Unknown(StorageUnknownReason.Missing)
+        try {
+            fileSystem.metadataOrNull(root)
+        } catch (_: IOException) {
+            return StorageMeasurement.Unknown(StorageUnknownReason.Unreadable)
+        } ?: return StorageMeasurement.Unknown(StorageUnknownReason.Missing)
     if (rootMetadata.symlinkTarget != null) {
         return StorageMeasurement.Unknown(StorageUnknownReason.SymbolicLink)
     }
@@ -1017,18 +1225,26 @@ internal fun measureStorageDirectory(
     var total = 0L
     var visited = 0
     while (pending.isNotEmpty()) {
+        checkActive()
         val directory = pending.removeLast()
         val children =
-            runCatching { fileSystem.list(directory) }
-                .getOrElse { return StorageMeasurement.Unknown(StorageUnknownReason.Unreadable) }
+            try {
+                fileSystem.list(directory)
+            } catch (_: IOException) {
+                return StorageMeasurement.Unknown(StorageUnknownReason.Unreadable)
+            }
         for (child in children) {
             visited += 1
+            if (visited % STORAGE_SCAN_CANCELLATION_CHECK_INTERVAL == 0) checkActive()
             if (visited > maxEntries) {
                 return StorageMeasurement.Unknown(StorageUnknownReason.EntryLimit)
             }
             val metadata =
-                runCatching { fileSystem.metadataOrNull(child) }.getOrNull()
-                    ?: return StorageMeasurement.Unknown(StorageUnknownReason.ChangedDuringScan)
+                try {
+                    fileSystem.metadataOrNull(child)
+                } catch (_: IOException) {
+                    return StorageMeasurement.Unknown(StorageUnknownReason.Unreadable)
+                } ?: return StorageMeasurement.Unknown(StorageUnknownReason.ChangedDuringScan)
             observed += child to metadata.storageFingerprint()
             when {
                 metadata.symlinkTarget != null -> {
@@ -1056,16 +1272,28 @@ internal fun measureStorageDirectory(
             }
         }
     }
-    val changed =
-        observed.any { (path, fingerprint) ->
-            runCatching { fileSystem.metadataOrNull(path) }.getOrNull()?.storageFingerprint() != fingerprint
+    observed.forEachIndexed { index, (path, fingerprint) ->
+        if (index % STORAGE_SCAN_CANCELLATION_CHECK_INTERVAL == 0) checkActive()
+        val currentMetadata =
+            try {
+                fileSystem.metadataOrNull(path)
+            } catch (_: IOException) {
+                return StorageMeasurement.Unknown(StorageUnknownReason.Unreadable)
+            }
+        if (currentMetadata?.storageFingerprint() != fingerprint) {
+            return StorageMeasurement.Unknown(StorageUnknownReason.ChangedDuringScan)
         }
-    return if (changed) {
-        StorageMeasurement.Unknown(StorageUnknownReason.ChangedDuringScan)
-    } else {
-        StorageMeasurement.Exact(total)
     }
+    return StorageMeasurement.Exact(total)
 }
+
+private fun parseNioPathOrNull(raw: String): java.nio.file.Path? =
+    try {
+        java.nio.file.Path
+            .of(raw)
+    } catch (_: InvalidPathException) {
+        null
+    }
 
 private data class StorageFingerprint(
     val isRegularFile: Boolean,
@@ -1134,6 +1362,7 @@ private fun integrityEntryCheck(
     )
 
 private const val MAX_DISK_ESTIMATE_ENTRIES = 1_000_000
+private const val STORAGE_SCAN_CANCELLATION_CHECK_INTERVAL = 256
 private const val COMMAND_OUTPUT_TRUNCATED_MARKER = "Command output was truncated."
 private const val MAX_INTEGRITY_DETAIL_ITEMS = 5
 private val SDKMAN_READ_TIMEOUT = 8.seconds

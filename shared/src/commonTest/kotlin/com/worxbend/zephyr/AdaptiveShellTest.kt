@@ -23,4 +23,12 @@ class AdaptiveShellTest {
         assertTrue(ShellLayout.Wide.showsFullToolbar)
         assertFalse(ShellLayout.Medium.showsFullToolbar)
     }
+
+    @Test
+    fun compactHeaderTriggersOnlyBelowSixHundredScaledDp() {
+        assertTrue(usesCompactHeader(360f))
+        assertTrue(usesCompactHeader(599.9f))
+        assertFalse(usesCompactHeader(600f))
+        assertFalse(usesCompactHeader(900f))
+    }
 }

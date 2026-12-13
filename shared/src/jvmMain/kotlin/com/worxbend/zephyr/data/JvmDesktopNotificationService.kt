@@ -15,9 +15,11 @@ internal class JvmDesktopNotificationService(
                 executable.absolutePath,
                 "--app-name=Zephyr",
                 "--icon=dialog-information",
+                "--",
                 title,
                 message,
-            ).redirectErrorStream(true)
+            ).redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start()
             true
         }.getOrDefault(false)

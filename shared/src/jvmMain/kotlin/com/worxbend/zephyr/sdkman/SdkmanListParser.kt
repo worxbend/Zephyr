@@ -109,6 +109,7 @@ object SdkmanListParser {
         val rejectedRows = mutableListOf<String>()
         var hasVersionSection = false
         var hasPipeHeader = false
+        var pipeIdentifierColumnIndex: Int? = null
         var hasLooseLegend = false
         var structuralBoundaries = 0
         output.lines().forEach { raw ->
@@ -119,8 +120,10 @@ object SdkmanListParser {
             if (line.startsWith("=") && line.length >= MIN_STRUCTURAL_SEPARATOR_LENGTH) {
                 structuralBoundaries += 1
             }
-            if (isPipeHeader(line)) {
+            val headerIdentifierIndex = pipeHeaderIdentifierIndex(line)
+            if (headerIdentifierIndex != null) {
                 hasPipeHeader = true
+                pipeIdentifierColumnIndex = headerIdentifierIndex
                 return@forEach
             }
             if (isLooseLegendLine(line)) {
@@ -130,12 +133,21 @@ object SdkmanListParser {
             if (line.isBlank() || line.startsWith("=") || line.startsWith("-") || isVersionInstructionLine(line)) {
                 return@forEach
             }
-            val parsed = parsePipeRow(line)?.let(::listOf) ?: parseLooseRow(line)
-            if (looksLikeRejectedVersionRow(line, parsed)) {
-                rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
-            }
-            parsed.forEach { version ->
-                versions[version.version] = version
+            if (line.contains('|')) {
+                val parsed = parsePipeRow(line, pipeIdentifierColumnIndex)
+                if (parsed != null) {
+                    versions[parsed.version] = parsed
+                } else if (hasPipeHeader || looksLikeRejectedVersionRow(line, emptyList())) {
+                    rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
+                }
+            } else {
+                val loose = parseLooseRow(line)
+                if (loose.hasUnrecognizedTokens || looksLikeRejectedVersionRow(line, loose.versions)) {
+                    rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
+                }
+                loose.versions.forEach { version ->
+                    versions[version.version] = version
+                }
             }
         }
         val issues =
@@ -155,24 +167,27 @@ object SdkmanListParser {
         )
     }
 
-    private fun parsePipeRow(line: String): CandidateVersion? {
-        if (!line.contains("|")) return null
-        val cells = line.split("|").map { it.trim() }
+    private fun parsePipeRow(
+        line: String,
+        identifierColumnIndex: Int?,
+    ): CandidateVersion? {
+        if (!line.contains('|')) return null
+        val cells = line.split('|').map { it.trim() }
         if (cells.size < 2) return null
-        val identifier =
-            cells.lastOrNull {
-                it.matches(versionToken) &&
-                    isValidSdkmanVersion(it) &&
-                    it.any(Char::isDigit) &&
-                    it.lowercase() !in nonVersionTokens
-            } ?: return null
-        val joined = cells.joinToString(" ").lowercase()
+        val resolvedIndex = identifierColumnIndex ?: cells.lastIndex
+        val identifier = cells.getOrNull(resolvedIndex) ?: return null
+        if (!isValidPipeIdentifier(identifier)) return null
+        val markerText =
+            cells
+                .filterIndexed { index, _ -> index != resolvedIndex }
+                .joinToString(" ")
+                .lowercase()
         return CandidateVersion(
             version = identifier,
-            isInstalled = "installed" in joined || "local only" in joined || "local" in joined,
-            isDefault = ">>>" in joined || "current" in joined,
+            isInstalled = "installed" in markerText || "local only" in markerText || "local" in markerText,
+            isDefault = ">>>" in markerText || "current" in markerText,
             remoteAvailability =
-                if ("local only" in joined) {
+                if ("local only" in markerText) {
                     RemoteAvailability.LocalOnly
                 } else {
                     RemoteAvailability.Available
@@ -180,13 +195,14 @@ object SdkmanListParser {
         )
     }
 
-    private fun parseLooseRow(line: String): List<CandidateVersion> {
-        if (line.contains("|")) return emptyList()
-        val tokens = line.split(Regex("""\s+""")).filter { it.isNotBlank() }
+    private fun parseLooseRow(line: String): LooseRowParseResult {
+        if (line.contains("|")) return LooseRowParseResult(emptyList(), hasUnrecognizedTokens = false)
+        val tokens = line.split(whitespace).filter { it.isNotBlank() }
         val versions = mutableListOf<CandidateVersion>()
         var nextIsInstalled = false
         var nextIsDefault = false
         var nextIsLocalOnly = false
+        var hasUnrecognizedTokens = false
 
         tokens.forEach { token ->
             when (token) {
@@ -204,6 +220,7 @@ object SdkmanListParser {
                 }
 
                 else -> {
+                    val hadPendingMarker = nextIsInstalled || nextIsDefault || nextIsLocalOnly
                     if (isLooseVersionToken(token)) {
                         versions +=
                             CandidateVersion(
@@ -217,15 +234,24 @@ object SdkmanListParser {
                                         RemoteAvailability.Available
                                     },
                             )
-                        nextIsInstalled = false
-                        nextIsDefault = false
-                        nextIsLocalOnly = false
+                    } else if (hadPendingMarker || token.any(Char::isDigit)) {
+                        hasUnrecognizedTokens = true
                     }
+                    nextIsInstalled = false
+                    nextIsDefault = false
+                    nextIsLocalOnly = false
                 }
             }
         }
 
-        return versions
+        if (nextIsInstalled || nextIsDefault || nextIsLocalOnly) {
+            hasUnrecognizedTokens = true
+        }
+
+        return LooseRowParseResult(
+            versions = versions,
+            hasUnrecognizedTokens = hasUnrecognizedTokens,
+        )
     }
 
     private fun isVersionInstructionLine(line: String): Boolean {
@@ -242,11 +268,25 @@ object SdkmanListParser {
             lowered.startsWith("> -")
     }
 
-    private fun isPipeHeader(line: String): Boolean {
-        if (!line.contains('|')) return false
+    private fun pipeHeaderIdentifierIndex(line: String): Int? {
+        if (!line.contains('|')) return null
         val cells = line.split('|').map { it.trim().lowercase() }
-        return "identifier" in cells && "version" in cells
+        if ("version" !in cells) return null
+        return cells.indexOf("identifier").takeIf { it >= 0 }
     }
+
+    private fun isValidPipeIdentifier(value: String): Boolean =
+        value.matches(versionToken) &&
+            isValidSdkmanVersion(value) &&
+            value.any(Char::isDigit) &&
+            value.lowercase() !in nonVersionTokens
+
+    private data class LooseRowParseResult(
+        val versions: List<CandidateVersion>,
+        val hasUnrecognizedTokens: Boolean,
+    )
+
+    private val whitespace = Regex("""\s+""")
 
     private fun isLooseLegendLine(line: String): Boolean {
         val lowered = line.lowercase()

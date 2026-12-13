@@ -254,8 +254,36 @@ class JvmProxyConfigurationServiceTest {
             preferences.put("proxy-snapshot-v1", "corrupt-fixture")
             assertFalse(service.save(ProxyConfiguration(true, "proxy.example.com", 8080), null).success)
             assertEquals("corrupt-fixture", preferences.get("proxy-snapshot-v1", ""))
-            kotlin.test.assertFailsWith<IllegalStateException> { service.environment() }
+            val failure = kotlin.test.assertFailsWith<IllegalStateException> { service.environment() }
+            kotlin.test.assertNotNull(failure.cause, "Corrupt snapshot failure should retain original cause")
             Unit
+        }
+
+    @Test
+    fun rejectsHostDelimitersHyphenEdgesAndDelControlCharactersOnSave() =
+        runBlocking {
+            val preferences = MemoryProxyPreferences()
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(preferences, secrets)
+            val invalidConfigs =
+                listOf(
+                    ProxyConfiguration(true, "proxy.example.com?a=1", 8080, "alex"),
+                    ProxyConfiguration(true, "proxy.example.com#frag", 8080, "alex"),
+                    ProxyConfiguration(true, "proxy\\evil", 8080, "alex"),
+                    ProxyConfiguration(true, "proxy%2f.example.com", 8080, "alex"),
+                    ProxyConfiguration(true, "proxy\"evil", 8080, "alex"),
+                    ProxyConfiguration(true, "proxy'evil", 8080, "alex"),
+                    ProxyConfiguration(true, "-proxy.example.com", 8080, "alex"),
+                    ProxyConfiguration(true, "proxy.example.com-", 8080, "alex"),
+                    ProxyConfiguration(true, "proxy\u007F.example.com", 8080, "alex"),
+                    ProxyConfiguration(true, "proxy.example.com", 8080, "alex\u007F"),
+                )
+            invalidConfigs.forEach { config ->
+                val result = service.save(config, "synthetic")
+                assertFalse(result.success, "Expected rejection for $config")
+            }
+            assertTrue(preferences.values.isEmpty())
+            assertTrue(secrets.values.isEmpty())
         }
 
     private class RecordingProxySecrets(

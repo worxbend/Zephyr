@@ -100,6 +100,20 @@ class UpdateCenterTest {
         )
     }
 
+    @Test
+    fun danglingDefaultIsClassifiedAsMissingRatherThanActive() {
+        val dangling =
+            candidate(
+                name = "gradle",
+                defaultVersion = "8.14",
+                installedVersions = listOf("8.10"),
+            )
+        val catalog = catalog("gradle", "8.14")
+
+        val update = availableCandidateUpdates(listOf(dangling), listOf(catalog)).single()
+        assertEquals(StableTargetState.Missing, update.state)
+    }
+
     private fun candidate(
         name: String,
         defaultVersion: String,

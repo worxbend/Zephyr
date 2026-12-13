@@ -102,7 +102,7 @@ internal fun stableCandidateTargets(
                     .toSet()
             val state =
                 when {
-                    candidate.defaultVersion == target -> StableTargetState.Active
+                    target in installed && candidate.defaultVersion == target -> StableTargetState.Active
                     target in installed -> StableTargetState.InstalledInactive
                     else -> StableTargetState.Missing
                 }

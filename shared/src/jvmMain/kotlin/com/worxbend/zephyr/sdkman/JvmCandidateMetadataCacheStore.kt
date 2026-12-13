@@ -5,6 +5,9 @@ import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.storage.AtomicDocumentStore
+import com.worxbend.zephyr.storage.deleteTemporaryFileSafely
+import com.worxbend.zephyr.storage.resolveXdgDirectory
+import com.worxbend.zephyr.storage.syncDirectoryBestEffort
 import kotlinx.coroutines.CancellationException
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
@@ -35,35 +38,55 @@ internal class JvmCandidateMetadataCacheStore(
     private val clock: () -> Long = System::currentTimeMillis,
 ) : CandidateMetadataCacheStore {
     override fun load(): CandidateMetadataCache? =
-        runCatching {
+        try {
             val destination = path.toAbsolutePath().normalize()
-            validateCacheParent(destination.parent, create = false)
-            AtomicDocumentStore(destination).read()?.let(::parseCandidateCache)
-        }.getOrNull()
+            val parent = requireNotNull(destination.parent) { "Cache path has no parent directory." }
+            if (!validateCacheParent(parent, create = false)) {
+                null
+            } else {
+                AtomicDocumentStore(destination).read()?.let(::parseCandidateCache)
+            }
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            ZephyrLogger.warn("Candidate metadata cache could not be loaded; ignoring cached metadata.", exception)
+            null
+        }
 
     override fun save(items: List<CandidateCatalogItem>) {
         var temporary: Path? = null
+        var primaryFailure: Throwable? = null
         try {
-            val destination = path.toAbsolutePath().normalize()
-            validateCacheParent(destination.parent, create = true)
-            temporary = Files.createTempFile(destination.parent, ".zephyr-catalog-", ".tmp")
             val content = renderCandidateCache(CandidateMetadataCache(clock(), items)).toByteArray(StandardCharsets.UTF_8)
             require(content.size <= MAX_CANDIDATE_CACHE_BYTES) { "Candidate metadata cache is too large." }
-            FileChannel.open(temporary, StandardOpenOption.WRITE, NOFOLLOW_LINKS).use { channel ->
-                val bytes = java.nio.ByteBuffer.wrap(content)
-                while (bytes.hasRemaining()) channel.write(bytes)
-                channel.force(true)
-            }
-            validateCacheParent(destination.parent, create = false)
+            val destination = path.toAbsolutePath().normalize()
+            val parent = requireNotNull(destination.parent) { "Cache path has no parent directory." }
+            validateCacheParent(parent, create = true)
+            temporary = Files.createTempFile(parent, ".zephyr-catalog-", ".tmp")
+            FileChannel
+                .open(
+                    temporary,
+                    StandardOpenOption.WRITE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    NOFOLLOW_LINKS,
+                ).use { channel ->
+                    val bytes = java.nio.ByteBuffer.wrap(content)
+                    while (bytes.hasRemaining()) channel.write(bytes)
+                    channel.force(true)
+                }
+            require(validateCacheParent(parent, create = false)) { "Unsafe cache directory." }
             // Replace the directory entry itself, never open/truncate its target.
             // No non-atomic fallback: unsupported/failed replacement keeps old data.
             replace(temporary, destination)
+            syncDirectoryBestEffort(parent)
         } catch (exception: CancellationException) {
+            primaryFailure = exception
             throw exception
-        } catch (_: Exception) {
-            ZephyrLogger.warn("Candidate metadata cache could not be safely replaced; previous cache retained.")
+        } catch (exception: Exception) {
+            primaryFailure = exception
+            ZephyrLogger.warn("Candidate metadata cache could not be safely replaced; previous cache retained.", exception)
         } finally {
-            temporary?.let { runCatching { Files.deleteIfExists(it) } }
+            temporary?.let { deleteTemporaryFileSafely(it, primaryFailure) }
         }
     }
 }
@@ -71,15 +94,19 @@ internal class JvmCandidateMetadataCacheStore(
 private fun validateCacheParent(
     parent: Path,
     create: Boolean,
-) {
-    var current = parent.root
+): Boolean {
+    var current = requireNotNull(parent.root) { "Cache parent path must be absolute." }
     for (component in parent) {
         current = current.resolve(component)
-        if (create && !Files.exists(current, NOFOLLOW_LINKS)) Files.createDirectory(current)
+        if (!Files.exists(current, NOFOLLOW_LINKS)) {
+            if (!create) return false
+            Files.createDirectory(current)
+        }
         require(Files.isDirectory(current, NOFOLLOW_LINKS) && !Files.isSymbolicLink(current)) {
             "Unsafe cache directory."
         }
     }
+    return true
 }
 
 internal fun renderCandidateCache(cache: CandidateMetadataCache): String =
@@ -140,12 +167,10 @@ private fun String.decodedNullable(): String? = if (this == "-") null else decod
 
 private const val MAX_CANDIDATE_CACHE_BYTES = 8 * 1_024 * 1_024
 
-private fun defaultCandidateCachePath(): Path {
-    val root =
-        System
-            .getenv("XDG_CACHE_HOME")
-            ?.takeIf(String::isNotBlank)
-            ?.let(Path::of)
-            ?: Path.of(System.getProperty("user.home"), ".cache")
+internal fun defaultCandidateCachePath(
+    xdgCacheHome: String? = System.getenv("XDG_CACHE_HOME"),
+    userHome: String = System.getProperty("user.home"),
+): Path {
+    val root = resolveXdgDirectory(xdgCacheHome, Path.of(userHome, ".cache"))
     return root.resolve("zephyr").resolve("candidate-catalog-v1.cache")
 }

@@ -25,6 +25,32 @@ data class DiskImpactEstimate(
     init {
         require(bytes == null || bytes >= 0) { "Disk impact bytes cannot be negative." }
         require(availableBytes == null || availableBytes >= 0) { "Available disk bytes cannot be negative." }
+        when (kind) {
+            DiskImpactKind.Unknown -> {
+                require(bytes == null) { "Unknown disk impact cannot report a byte measurement." }
+                require(confidence == EstimateConfidence.Unknown) {
+                    "Unknown disk impact must use Unknown confidence."
+                }
+            }
+
+            DiskImpactKind.None -> {
+                require(bytes == null || bytes == 0L) {
+                    "Zero-impact disk estimates cannot report non-zero bytes."
+                }
+                require(confidence != EstimateConfidence.Unknown) {
+                    "Zero-impact disk estimates cannot use Unknown confidence."
+                }
+            }
+
+            DiskImpactKind.Required,
+            DiskImpactKind.Reclaimable,
+            -> {
+                require(bytes != null) { "Known disk impact requires a byte measurement." }
+                require(confidence != EstimateConfidence.Unknown) {
+                    "Known disk impact cannot use Unknown confidence."
+                }
+            }
+        }
     }
 }
 

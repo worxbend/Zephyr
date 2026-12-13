@@ -15,19 +15,35 @@ class AppRuntime(
 ) {
     private val shutdown =
         AppShutdownCoordinator(settings) {
-            check(policies.closeAndJoin()) { "Application policies have not finished shutting down." }
-            check(viewModel.shutdownAndJoin()) { "Task shutdown or receipt persistence was not acknowledged." }
+            val policiesStopped = policies.closeAndJoin()
+            val tasksStopped = viewModel.shutdownAndJoin()
+            check(policiesStopped && tasksStopped) {
+                if (!policiesStopped) {
+                    "Application policies have not finished shutting down."
+                } else {
+                    "Task shutdown or receipt persistence was not acknowledged."
+                }
+            }
         }
     val isClosed: Boolean get() = shutdown.isClosed
 
     suspend fun requestClose(
         retry: Boolean = false,
         settingsTimeoutMillis: Long = 5_000L,
-    ): SettingsCloseResult {
-        if (retry && !isClosed) {
-            withTimeoutOrNull(5_000L) { viewModel.retryOperationPersistence() }
-            settings.retry()
-        }
-        return shutdown.requestClose(settingsTimeoutMillis)
+    ): SettingsCloseResult =
+        shutdown.requestClose(
+            timeoutMillis = settingsTimeoutMillis,
+            beforeQuiesce = {
+                if (retry) {
+                    withTimeoutOrNull(5_000L) { viewModel.retryOperationPersistence() }
+                    settings.retry()
+                }
+            },
+        )
+
+    fun closeBestEffort() {
+        policies.close()
+        viewModel.close()
+        settings.close()
     }
 }

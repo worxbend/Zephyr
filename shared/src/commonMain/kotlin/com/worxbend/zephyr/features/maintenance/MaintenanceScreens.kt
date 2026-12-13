@@ -1,20 +1,13 @@
 package com.worxbend.zephyr
 
-import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -32,6 +25,7 @@ import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageCleanupDisposition
 import com.worxbend.zephyr.domain.StorageMeasurement
+import com.worxbend.zephyr.domain.StorageTotal
 import com.worxbend.zephyr.domain.VersionStorage
 import com.worxbend.zephyr.domain.formatByteSize
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersionsByCandidate
@@ -117,41 +111,31 @@ internal fun StorageCenterScreen(
             }
 
             else -> {
-                val listState = rememberLazyListState()
-                Box(Modifier.fillMaxSize()) {
-                    LazyColumn(
-                        state = listState,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        items(
-                            items = inventory.versions,
-                            key = { "${it.candidate}:${it.version}" },
-                        ) { entry ->
-                            StorageVersionRow(
-                                entry = entry,
-                                onReviewCleanup = {
-                                    viewModel.requestTransaction(
-                                        if (entry.cleanupDisposition == StorageCleanupDisposition.VerifiedLocalOnly) {
-                                            SdkmanTransaction.CleanLocalOnly(entry.candidate, listOf(entry.version))
-                                        } else {
-                                            SdkmanTransaction.Uninstall(entry.candidate, entry.version)
-                                        },
-                                    )
-                                },
-                            )
-                        }
+                ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
+                    items(
+                        items = inventory.versions,
+                        key = { "${it.candidate}:${it.version}" },
+                    ) { entry ->
+                        StorageVersionRow(
+                            entry = entry,
+                            onReviewCleanup = {
+                                viewModel.requestTransaction(
+                                    if (entry.cleanupDisposition == StorageCleanupDisposition.VerifiedLocalOnly) {
+                                        SdkmanTransaction.CleanLocalOnly(entry.candidate, listOf(entry.version))
+                                    } else {
+                                        SdkmanTransaction.Uninstall(entry.candidate, entry.version)
+                                    },
+                                )
+                            },
+                        )
                     }
-                    VerticalScrollbar(
-                        adapter = rememberScrollbarAdapter(listState),
-                        modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
-                    )
                 }
             }
         }
     }
 }
 
-private fun storageTotalLabel(total: com.worxbend.zephyr.domain.StorageTotal): String =
+private fun storageTotalLabel(total: StorageTotal): String =
     buildString {
         append(formatByteSize(total.knownBytes))
         if (!total.isExact) append(" known + ${total.unknownEntries} unknown")

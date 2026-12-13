@@ -47,6 +47,8 @@ internal class MemoryRouteServices {
     var proxyLoad: (suspend () -> ProxyConfiguration)? = null
     var chooseProject: (suspend () -> SdkmanRcDocument?)? = null
     var readWorkspace: (suspend (ProjectWorkspaceReference) -> ProjectWorkspaceDocument)? = null
+    var launchResult = TerminalLaunchResult(true, "Memory terminal")
+    var launchWorkspaceResult = TerminalLaunchResult(true, "Memory workspace terminal")
 
     val proxy =
         object : ProxyConfigurationService {
@@ -120,13 +122,13 @@ internal class MemoryRouteServices {
                 sdkmanHome: String,
                 candidate: String,
                 version: String,
-            ) = TerminalLaunchResult(true, "Memory terminal")
+            ) = launchResult
 
             override fun launchWorkspace(
                 sdkmanHome: String,
                 workingDirectory: String,
                 targets: List<InstallTarget>,
-            ) = TerminalLaunchResult(true, "Memory workspace terminal")
+            ) = launchWorkspaceResult
         }
     val services =
         AppServices(

@@ -26,7 +26,18 @@ data class SettingsState(
     val portablePreferencesMessage: String? = null,
     val busy: Boolean = false,
     val loaded: Boolean = false,
+    val loadError: String? = null,
+    val proxyMessageIsError: Boolean = false,
+    val sdkmanHomeMessageIsError: Boolean = false,
+    val portablePreferencesMessageIsError: Boolean = false,
 )
+
+private enum class SettingsSection {
+    Load,
+    Proxy,
+    Home,
+    Preferences,
+}
 
 /** Owns settings IO; draft password is passed once, never retained in observable state. */
 class SettingsPresenter(
@@ -44,15 +55,19 @@ class SettingsPresenter(
     }
 
     fun editProxy(transform: (ProxyConfiguration) -> ProxyConfiguration) {
-        if (!state.value.busy && state.value.loaded) mutableState.update { it.copy(proxy = transform(it.proxy)) }
+        mutableState.update { current ->
+            if (!current.busy && current.loaded) current.copy(proxy = transform(current.proxy)) else current
+        }
     }
 
     fun editPort(value: String) {
-        if (!state.value.busy && state.value.loaded) mutableState.update { it.copy(port = value.filter(Char::isDigit).take(5)) }
+        mutableState.update { current ->
+            if (!current.busy && current.loaded) current.copy(port = value.filter(Char::isDigit).take(5)) else current
+        }
     }
 
     fun load() =
-        work("load") {
+        work(SettingsSection.Load) {
             val configuration = proxyService.load()
             val home = homeService.configuredPath()
             mutableState.update {
@@ -61,24 +76,32 @@ class SettingsPresenter(
                     port = configuration.port.toString(),
                     customSdkmanHome = home,
                     loaded = true,
+                    loadError = null,
                 )
             }
         }
 
-    fun saveProxy(password: String?) {
-        if (!state.value.loaded) return
-        val draft = state.value
-        work("proxy") {
+    fun saveProxy(password: String?) =
+        work(SettingsSection.Proxy, requireLoaded = true) { draft ->
             val result = proxyService.save(draft.proxy.copy(port = draft.port.toIntOrNull() ?: 0), password)
-            mutableState.update { it.copy(proxyMessage = result.message) }
+            mutableState.update {
+                it.copy(
+                    proxyMessage = result.message,
+                    proxyMessageIsError = !result.success,
+                )
+            }
             if (result.success || result.settingsSaved || result.recoveryRequired) reloadProxy()
         }
-    }
 
     fun clearPassword() =
-        work("proxy") {
+        work(SettingsSection.Proxy, requireLoaded = true) {
             val result = proxyService.clearPassword()
-            mutableState.update { it.copy(proxyMessage = result.message) }
+            mutableState.update {
+                it.copy(
+                    proxyMessage = result.message,
+                    proxyMessageIsError = !result.success,
+                )
+            }
             if (result.success || result.settingsSaved || result.recoveryRequired) reloadProxy()
         }
 
@@ -88,60 +111,79 @@ class SettingsPresenter(
     }
 
     fun chooseHome() =
-        work("home") {
+        work(SettingsSection.Home) {
             homeService.chooseAndSave()?.let { result ->
                 mutableState.update {
-                    it.copy(sdkmanHomeMessage = result.message, customSdkmanHome = if (result.success) result.path else it.customSdkmanHome)
+                    it.copy(
+                        sdkmanHomeMessage = result.message,
+                        sdkmanHomeMessageIsError = !result.success,
+                        customSdkmanHome = if (result.success) result.path else it.customSdkmanHome,
+                    )
                 }
             }
         }
 
     fun clearHome() =
-        work("home") {
+        work(SettingsSection.Home) {
             val result = homeService.clear()
             mutableState.update {
                 it.copy(
                     sdkmanHomeMessage = result.message,
+                    sdkmanHomeMessageIsError = !result.success,
                     customSdkmanHome = if (result.success) null else it.customSdkmanHome,
                 )
             }
         }
 
     fun exportPreferences(settings: AppSettings) =
-        work("preferences") {
+        work(SettingsSection.Preferences) {
             preferencesService.chooseAndWrite(settings.portablePreferences())?.let { file ->
-                mutableState.update { it.copy(portablePreferencesMessage = "Exported portable preferences to $file.") }
+                mutableState.update {
+                    it.copy(
+                        portablePreferencesMessage = "Exported portable preferences to $file.",
+                        portablePreferencesMessageIsError = false,
+                    )
+                }
             }
         }
 
     fun importPreferences(onSettingsChange: ((AppSettings) -> AppSettings) -> Unit) =
-        work("preferences") {
+        work(SettingsSection.Preferences) {
             preferencesService.chooseAndRead()?.let { portable ->
                 onSettingsChange { it.applyPortablePreferences(portable) }
-                mutableState.update { it.copy(portablePreferencesMessage = "Imported portable preferences.") }
+                mutableState.update {
+                    it.copy(
+                        portablePreferencesMessage = "Imported portable preferences.",
+                        portablePreferencesMessageIsError = false,
+                    )
+                }
             }
         }
 
     private fun work(
-        section: String,
-        action: suspend () -> Unit,
+        section: SettingsSection,
+        requireLoaded: Boolean = false,
+        action: suspend (SettingsState) -> Unit,
     ) {
-        if (state.value.busy) return
-        mutableState.update { it.copy(busy = true) }
+        var admitted: SettingsState? = null
+        mutableState.update { current ->
+            admitted = null
+            if (current.busy || (requireLoaded && !current.loaded)) {
+                current
+            } else {
+                admitted = current
+                current.clearSectionFeedback(section).copy(busy = true)
+            }
+        }
+        val draft = admitted ?: return
         scope.launch {
             try {
-                action()
+                action(draft)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 val message = failure.message ?: "Settings operation failed."
-                mutableState.update {
-                    when (section) {
-                        "home" -> it.copy(sdkmanHomeMessage = message)
-                        "preferences" -> it.copy(portablePreferencesMessage = message)
-                        else -> it.copy(proxyMessage = message)
-                    }
-                }
+                mutableState.update { it.withSectionError(section, message) }
             } finally {
                 mutableState.update { it.copy(busy = false) }
             }
@@ -150,3 +192,22 @@ class SettingsPresenter(
 
     fun close() = scope.cancel()
 }
+
+private fun SettingsState.clearSectionFeedback(section: SettingsSection): SettingsState =
+    when (section) {
+        SettingsSection.Load -> copy(loadError = null)
+        SettingsSection.Proxy -> copy(proxyMessage = null, proxyMessageIsError = false)
+        SettingsSection.Home -> copy(sdkmanHomeMessage = null, sdkmanHomeMessageIsError = false)
+        SettingsSection.Preferences -> copy(portablePreferencesMessage = null, portablePreferencesMessageIsError = false)
+    }
+
+private fun SettingsState.withSectionError(
+    section: SettingsSection,
+    message: String,
+): SettingsState =
+    when (section) {
+        SettingsSection.Load -> copy(loadError = message)
+        SettingsSection.Proxy -> copy(proxyMessage = message, proxyMessageIsError = true)
+        SettingsSection.Home -> copy(sdkmanHomeMessage = message, sdkmanHomeMessageIsError = true)
+        SettingsSection.Preferences -> copy(portablePreferencesMessage = message, portablePreferencesMessageIsError = true)
+    }

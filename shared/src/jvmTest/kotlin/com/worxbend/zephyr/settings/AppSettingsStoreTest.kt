@@ -7,11 +7,20 @@ import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.ProtectedVersion
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 
 class AppSettingsStoreTest {
     @Test
@@ -204,11 +213,127 @@ class AppSettingsStoreTest {
                 .localOnlyObservations,
         )
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun flushAndCloseTimeoutBeforeCloseReopensStoreForSubsequentUpdates() =
+        runTest {
+            val firstSaveGate = CompletableDeferred<Unit>()
+            val saved = mutableListOf<AppSettings>()
+            val repository =
+                SuspendingAppSettingsRepository(
+                    onSave = { settings ->
+                        if (saved.isEmpty()) firstSaveGate.await()
+                        saved += settings
+                    },
+                )
+            val store = AppSettingsStore(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+            assertEquals(SettingsSaveStatus.Saving(1, 0), store.saveStatus.value)
+
+            val timedOutClose = async { store.flushAndClose(timeoutMillis = 50) }
+            runCurrent()
+            advanceTimeBy(50)
+            runCurrent()
+            assertIs<SettingsCloseResult.TimedOut>(timedOutClose.await())
+
+            firstSaveGate.complete(Unit)
+            runCurrent()
+            assertEquals(SettingsSaveStatus.Saved(1), store.saveStatus.value)
+
+            store.update { it.copy(uiDensity = UiDensity.Comfortable) }
+            runCurrent()
+            assertEquals(UiDensity.Comfortable, store.state.value.uiDensity)
+            assertEquals(SettingsSaveStatus.Saved(2), store.saveStatus.value)
+            assertEquals(SettingsCloseResult.Saved(2), store.flushAndClose())
+            assertEquals(2, saved.size)
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun flushAndCloseReturnsSavedWhenCloseCompletesConcurrentlyWithTimeout() =
+        runTest {
+            val saveGate = CompletableDeferred<Unit>()
+            val saved = mutableListOf<AppSettings>()
+            val repository =
+                SuspendingAppSettingsRepository(
+                    onSave = { settings ->
+                        saveGate.await()
+                        saved += settings
+                    },
+                )
+            val store = AppSettingsStore(repository, Dispatchers.Unconfined)
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            assertEquals(SettingsSaveStatus.Saving(1, 0), store.saveStatus.value)
+
+            // Schedule close timeout first, then release save at the same virtual timestamp so the unconfined
+            // writer completes the shared acknowledgement after withTimeoutOrNull returns null and before cancel().
+            val closing = async { store.flushAndClose(timeoutMillis = 50) }
+            runCurrent()
+            launch {
+                delay(50)
+                saveGate.complete(Unit)
+            }
+            advanceTimeBy(50)
+            runCurrent()
+
+            assertEquals(SettingsCloseResult.Saved(1), closing.await())
+            assertEquals(SettingsCloseResult.Saved(1), store.flushAndClose())
+            assertEquals(1, saved.size)
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun flushAndCloseReturnsFailedWhenSaveFailsConcurrentlyWithTimeout() =
+        runTest {
+            val saveGate = CompletableDeferred<Unit>()
+            var failSave = true
+            val repository =
+                SuspendingAppSettingsRepository(
+                    onSave = {
+                        saveGate.await()
+                        if (failSave) error("injected save failure")
+                    },
+                )
+            val store = AppSettingsStore(repository, Dispatchers.Unconfined)
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            val closing = async { store.flushAndClose(timeoutMillis = 50) }
+            runCurrent()
+            launch {
+                delay(50)
+                saveGate.complete(Unit)
+            }
+            advanceTimeBy(50)
+            runCurrent()
+
+            val expectedFailure = SettingsSaveStatus.Failed(1, 0, SettingsFailureReason.Save)
+            assertEquals(SettingsCloseResult.Failed(expectedFailure), closing.await())
+
+            failSave = false
+            store.retry()
+            assertEquals(SettingsCloseResult.Saved(1), store.flushAndClose())
+        }
 }
 
 private class FakeAppSettingsRepository(
     private val initial: AppSettings,
     private val onSave: (AppSettings) -> Unit,
+) : AppSettingsRepository {
+    override suspend fun load(): AppSettings = initial
+
+    override suspend fun save(settings: AppSettings) {
+        onSave(settings)
+    }
+}
+
+private class SuspendingAppSettingsRepository(
+    private val initial: AppSettings = AppSettings(),
+    private val onSave: suspend (AppSettings) -> Unit,
 ) : AppSettingsRepository {
     override suspend fun load(): AppSettings = initial
 

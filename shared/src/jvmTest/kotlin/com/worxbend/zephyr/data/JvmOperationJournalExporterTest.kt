@@ -143,4 +143,85 @@ class JvmOperationJournalExporterTest {
                 directory.toFile().deleteRecursively()
             }
         }
+
+    @Test
+    fun neutralizesCsvFormulaInjectionPrefixesInsideQuotedFields() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-csv-formula-")
+            try {
+                val prefixes = listOf("=SUM(A1:A2)", "+1+1", "-2+3", "@SUM(1)", "\t=cmd", "\r=cmd")
+                val entries =
+                    prefixes.mapIndexed { index, payload ->
+                        OperationJournalEntry(
+                            id = index + 1L,
+                            transaction = SdkmanTransaction.Install("java", "21-tem"),
+                            startedAtEpochMillis = 1_721_234_560_000L,
+                            completedAtEpochMillis = 1_721_234_561_000L,
+                            status = OperationStatus.Succeeded,
+                            outcome = payload,
+                        )
+                    }
+                val result = JvmOperationJournalExporter({ directory }, { 1_721_234_567_000L }, { emptyList() }).export(entries)
+                val csv =
+                    java.nio.file.Path
+                        .of(result.path)
+                        .readText()
+                prefixes.forEach { payload ->
+                    assertTrue(csv.contains("\"'$payload\""), "Expected formula neutralization for $payload in:\n$csv")
+                }
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun skipsDanglingSymlinkAndRetriesOnToctouCollision() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-csv-symlink-race-")
+            try {
+                val fixedClock = 1_721_234_567_000L
+                val entry =
+                    OperationJournalEntry(
+                        id = 1,
+                        transaction = SdkmanTransaction.Install("java", "21-tem"),
+                        startedAtEpochMillis = fixedClock,
+                        status = OperationStatus.Succeeded,
+                        outcome = "ok",
+                    )
+                val firstExport = JvmOperationJournalExporter({ directory }, { fixedClock }, { emptyList() }).export(listOf(entry))
+                val basePath =
+                    java.nio.file.Path
+                        .of(firstExport.path)
+                Files.delete(basePath)
+                // Place a dangling symlink at the primary path: NOFOLLOW_LINKS must skip it.
+                val missingTarget = directory.resolve("nonexistent-target.csv")
+                Files.createSymbolicLink(basePath, missingTarget)
+
+                // Simulate a racing writer creating the -2 path just before CREATE_NEW runs.
+                var raceInjected = false
+                val racingExporter =
+                    JvmOperationJournalExporter(
+                        outputDirectory = { directory },
+                        clock = { fixedClock },
+                        sensitivePaths = { emptyList() },
+                        writeFile = { candidate, content ->
+                            if (!raceInjected) {
+                                raceInjected = true
+                                createNewUtf8ExportFile(candidate, "raced")
+                            }
+                            createNewUtf8ExportFile(candidate, content)
+                        },
+                    )
+                val racedExport = racingExporter.export(listOf(entry))
+                val racedPath =
+                    java.nio.file.Path
+                        .of(racedExport.path)
+
+                assertFalse(Files.exists(missingTarget), "Dangling symlink target must never be created")
+                assertTrue(racedPath.fileName.toString().endsWith("-3.csv"), "Expected -3.csv after symlink and race, got $racedPath")
+                assertTrue(racedPath.readText().contains("Install java 21-tem"))
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
 }

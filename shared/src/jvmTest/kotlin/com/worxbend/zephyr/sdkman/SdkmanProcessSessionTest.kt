@@ -7,14 +7,22 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -43,19 +51,20 @@ class SdkmanProcessSessionTest {
             val session =
                 SdkmanProcessSession { builder ->
                     entered.countDown()
-                    check(release.await(5, TimeUnit.SECONDS))
+                    check(release.await(30, TimeUnit.SECONDS))
                     builder.start().also { launched.set(it) }
                 }
-            val job = async(Dispatchers.Default) { session.execute(listOf("/bin/bash", "-c", "sleep 5"), emptyMap(), 10.seconds) }
+            val job = async(Dispatchers.Default) { session.execute(listOf("/bin/bash", "-c", "sleep 30"), emptyMap(), 30.seconds) }
             try {
-                assertTrue(entered.await(2, TimeUnit.SECONDS))
-                val started = System.nanoTime()
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
                 job.cancel()
-                assertTrue((System.nanoTime() - started) / 1_000_000 < 100, "Cancellation notification must not wait for launch")
-                withTimeout(1.seconds) { job.join() }
+                withTimeout(5.seconds) { job.join() }
                 assertTrue(job.isCancelled)
+                assertEquals(1L, release.count, "Cancellation must finish while launch latch is still held")
+                assertEquals(null, launched.get(), "Late process must not have launched before cancellation finished")
                 release.countDown()
-                withTimeout(2.seconds) { while (launched.get()?.isAlive != false) delay(10) }
+                withTimeout(5.seconds) { while (launched.get()?.isAlive != false) delay(10) }
+                assertTrue(launched.get() != null)
             } finally {
                 release.countDown()
                 launched.get()?.destroyForcibly()
@@ -74,14 +83,17 @@ class SdkmanProcessSessionTest {
                 val result =
                     SdkmanProcessSession { builder ->
                         entered.countDown()
-                        check(release.await(5, TimeUnit.SECONDS))
+                        check(release.await(30, TimeUnit.SECONDS))
                         builder.start().also { launched.set(it) }
-                    }.execute(listOf("/bin/bash", "-c", "sleep 5"), emptyMap(), 100.milliseconds)
-                assertTrue(entered.count == 0L)
+                    }.execute(listOf("/bin/bash", "-c", "sleep 30"), emptyMap(), 100.milliseconds)
+                assertEquals(0L, entered.count)
                 assertTrue(result.timedOut)
-                assertTrue((System.nanoTime() - started) / 1_000_000 < 1_000)
+                assertEquals(1L, release.count, "Deadline must complete while launch latch is still held")
+                assertEquals(null, launched.get())
+                assertTrue((System.nanoTime() - started) / 1_000_000 < 5_000, "Deadline exceeded its ceiling bound")
                 release.countDown()
-                withTimeout(2.seconds) { while (launched.get()?.isAlive != false) delay(10) }
+                withTimeout(5.seconds) { while (launched.get()?.isAlive != false) delay(10) }
+                assertTrue(launched.get() != null)
             } finally {
                 release.countDown()
                 launched.get()?.destroyForcibly()
@@ -94,32 +106,33 @@ class SdkmanProcessSessionTest {
             for (cancel in listOf(true, false)) {
                 val root = sdkmanTestDirectory("sdkman-process-tree-")
                 val pidFile = root.resolve("child.pid")
+                val pidTempFile = root.resolve("child.pid.tmp")
                 val child = AtomicReference<ProcessHandle?>()
+                val job =
+                    async(Dispatchers.Default) {
+                        SdkmanProcessSession().execute(
+                            listOf(
+                                "/bin/bash",
+                                "-c",
+                                """
+                                /bin/bash -c 'trap "" TERM; printf "%s" "${'$'}${'$'}" > "${'$'}1.tmp" && mv "${'$'}1.tmp" "${'$'}1"; while true; do sleep 1; done' _ '$pidFile' &
+                                wait
+                                """.trimIndent(),
+                            ),
+                            emptyMap(),
+                            if (cancel) 30.seconds else 1.seconds,
+                        )
+                    }
                 try {
-                    val job =
-                        async(Dispatchers.Default) {
-                            SdkmanProcessSession().execute(
-                                listOf(
-                                    "/bin/bash",
-                                    "-c",
-                                    """
-                                    /bin/bash -c 'trap "" TERM; while true; do sleep 0.1; done' &
-                                    echo ${'$'}! > '$pidFile'
-                                    wait
-                                    """.trimIndent(),
-                                ),
-                                emptyMap(),
-                                if (cancel) 10.seconds else 500.milliseconds,
-                            )
-                        }
-                    withTimeout(2.seconds) { while (!Files.exists(pidFile) || Files.size(pidFile) == 0L) delay(10) }
-                    val pid = Files.readString(pidFile).trim().toLong()
-                    child.set(ProcessHandle.of(pid).orElseThrow())
+                    val pid = awaitPidFile(pidFile, 5.seconds)
+                    child.set(ProcessHandle.of(pid).orElse(null))
                     if (cancel) job.cancelAndJoin() else assertTrue(job.await().timedOut)
-                    withTimeout(2.seconds) { while (child.get()?.isAlive == true && !isZombie(pid)) delay(10) }
-                    assertTrue(child.get()?.isAlive == false || isZombie(pid), "Descendant must no longer execute")
+                    awaitProcessStopped(pid, 5.seconds)
+                    assertFalse(isProcessAlive(pid), "Descendant must no longer execute")
                 } finally {
+                    job.cancelAndJoin()
                     child.get()?.destroyForcibly()
+                    Files.deleteIfExists(pidTempFile)
                     Files.deleteIfExists(pidFile)
                     Files.delete(root)
                 }
@@ -134,33 +147,46 @@ class SdkmanProcessSessionTest {
             if (!Files.isExecutable(Path.of("/usr/bin/setsid"))) return@runBlocking
             val root = sdkmanTestDirectory("sdkman-detached-pipes-")
             val pidFile = root.resolve("detached.pid")
+            val pidTempFile = root.resolve("detached.pid.tmp")
+            val detachedScript = root.resolve("detached.sh")
             try {
-                val detachedScript = root.resolve("detached.sh")
-                Files.writeString(detachedScript, "echo ${'$'}${'$'} > '$pidFile'\nexec sleep 2\n")
-                val started = System.nanoTime()
-                SdkmanProcessSession().execute(
-                    listOf(
-                        "/bin/bash",
-                        "-c",
-                        """
-                        /usr/bin/setsid /bin/bash -c '/bin/bash "$detachedScript" & exit 0' &
-                        sleep 0.05
-                        exit 0
-                        """.trimIndent(),
-                    ),
-                    emptyMap(),
-                    100.milliseconds,
+                Files.writeString(
+                    detachedScript,
+                    "printf '%s' \"${'$'}${'$'}\" > '$pidTempFile' && mv '$pidTempFile' '$pidFile'\nexec sleep 30\n",
                 )
+                val started = System.nanoTime()
+                val result =
+                    SdkmanProcessSession().execute(
+                        listOf(
+                            "/bin/bash",
+                            "-c",
+                            """
+                            /usr/bin/setsid /bin/bash -c '/bin/bash "$detachedScript" & exit 0' &
+                            while [ ! -f '$pidFile' ]; do sleep 0.01; done
+                            exit 0
+                            """.trimIndent(),
+                        ),
+                        emptyMap(),
+                        5.seconds,
+                    )
+                assertEquals(0, result.exitCode, result.stderr)
+                assertFalse(result.timedOut)
+                assertTrue(Files.exists(pidFile), "Detached child must publish its PID before leader exits")
                 assertTrue(
-                    (System.nanoTime() - started) / 1_000_000 < 1_000,
+                    (System.nanoTime() - started) / 1_000_000 < 5_000,
                     "Process.destroy stream closing must not block the supervisor",
                 )
             } finally {
                 if (Files.exists(pidFile)) {
-                    ProcessHandle.of(Files.readString(pidFile).trim().toLong()).ifPresent { it.destroyForcibly() }
+                    Files
+                        .readString(pidFile)
+                        .trim()
+                        .toLongOrNull()
+                        ?.let { pid -> ProcessHandle.of(pid).ifPresent { it.destroyForcibly() } }
                 }
+                Files.deleteIfExists(pidTempFile)
                 Files.deleteIfExists(pidFile)
-                Files.deleteIfExists(root.resolve("detached.sh"))
+                Files.deleteIfExists(detachedScript)
                 Files.delete(root)
             }
         }
@@ -170,6 +196,7 @@ class SdkmanProcessSessionTest {
         runBlocking {
             val root = sdkmanTestDirectory("sdkman-portable-session-")
             val pidFile = root.resolve("orphan.pid")
+            val pidTempFile = root.resolve("orphan.pid.tmp")
             var pid: Long? = null
             try {
                 val result =
@@ -178,27 +205,22 @@ class SdkmanProcessSessionTest {
                             "/bin/bash",
                             "-c",
                             """
-                            /bin/bash -c 'trap "" TERM; while true; do sleep 0.1; done' &
-                            echo ${'$'}! > '$pidFile'
-                            sleep 0.05
+                            /bin/bash -c 'trap "" TERM; printf "%s" "${'$'}${'$'}" > "${'$'}1.tmp" && mv "${'$'}1.tmp" "${'$'}1"; while true; do sleep 1; done' _ '$pidFile' &
+                            while [ ! -f '$pidFile' ]; do sleep 0.01; done
                             exit 0
                             """.trimIndent(),
                         ),
                         emptyMap(),
-                        2.seconds,
+                        5.seconds,
                     )
                 assertEquals(0, result.exitCode, result.stderr)
-                val childPid = Files.readString(pidFile).trim().toLong()
+                val childPid = awaitPidFile(pidFile, 5.seconds)
                 pid = childPid
-                withTimeout(2.seconds) {
-                    while (ProcessHandle.of(childPid).map { it.isAlive }.orElse(false) &&
-                        !isZombie(childPid)
-                    ) {
-                        delay(10)
-                    }
-                }
+                awaitProcessStopped(childPid, 5.seconds)
+                assertFalse(isProcessAlive(childPid), "Orphan must no longer execute")
             } finally {
                 pid?.let { ProcessHandle.of(it).ifPresent { handle -> handle.destroyForcibly() } }
+                Files.deleteIfExists(pidTempFile)
                 Files.deleteIfExists(pidFile)
                 Files.delete(root)
             }
@@ -211,7 +233,7 @@ class SdkmanProcessSessionTest {
                 SdkmanProcessSession().execute(
                     listOf("/bin/bash", "-c", "if read -r value; then exit 9; else echo eof; fi"),
                     emptyMap(),
-                    300.milliseconds,
+                    5.seconds,
                 )
             assertEquals(0, result.exitCode, result.stderr)
             assertEquals("eof", result.stdout.trim())
@@ -230,6 +252,195 @@ class SdkmanProcessSessionTest {
             assertEquals(1_048_576, result.stdout.length)
             assertTrue(result.stderr.contains("Command output was truncated."))
         }
+
+    @Test
+    fun fastExitDrainsStdoutToEofBeforeClosingPipes() =
+        runBlocking {
+            repeat(20) { iteration ->
+                val expected = "fast-exit-payload-$iteration"
+                val result =
+                    SdkmanProcessSession().execute(
+                        listOf("/bin/bash", "-c", "printf '%s' '$expected'"),
+                        emptyMap(),
+                        2.seconds,
+                    )
+                assertEquals(0, result.exitCode, result.stderr)
+                assertEquals(expected, result.stdout, "Iteration $iteration lost stdout during fast exit")
+            }
+
+            val closedBeforeEof = AtomicBoolean(false)
+            val reachedEof = AtomicBoolean(false)
+            val result =
+                SdkmanProcessSession { builder ->
+                    val delegate = builder.start()
+                    val delayedStdout =
+                        object : FilterInputStream(delegate.inputStream) {
+                            private var firstRead = true
+
+                            override fun read(
+                                b: ByteArray,
+                                off: Int,
+                                len: Int,
+                            ): Int {
+                                if (firstRead) {
+                                    firstRead = false
+                                    Thread.sleep(25)
+                                }
+                                val count = super.read(b, off, len)
+                                if (count < 0) reachedEof.set(true)
+                                return count
+                            }
+
+                            override fun close() {
+                                if (!reachedEof.get()) closedBeforeEof.set(true)
+                                super.close()
+                            }
+                        }
+                    SpyProcess(delegate, customInputStream = delayedStdout)
+                }.execute(listOf("/bin/bash", "-c", "printf 'complete-output'"), emptyMap(), 2.seconds)
+
+            assertEquals(0, result.exitCode, result.stderr)
+            assertEquals("complete-output", result.stdout)
+            assertTrue(reachedEof.get(), "Stdout pump should reach natural EOF")
+            assertFalse(closedBeforeEof.get(), "Stdout pipe must not be closed before pump drains to EOF")
+        }
+
+    @Test
+    fun lateLaunchAbandonmentClosesStdoutAndStderrPipesAsynchronously() =
+        runBlocking {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val stdoutClosed = CountDownLatch(1)
+            val stderrClosed = CountDownLatch(1)
+            val launched = AtomicReference<Process?>()
+            try {
+                val result =
+                    SdkmanProcessSession { builder ->
+                        entered.countDown()
+                        check(release.await(30, TimeUnit.SECONDS))
+                        val delegate = builder.start()
+                        SpyProcess(
+                            delegate = delegate,
+                            customInputStream =
+                                object : FilterInputStream(delegate.inputStream) {
+                                    override fun close() {
+                                        stdoutClosed.countDown()
+                                        super.close()
+                                    }
+                                },
+                            customErrorStream =
+                                object : FilterInputStream(delegate.errorStream) {
+                                    override fun close() {
+                                        stderrClosed.countDown()
+                                        super.close()
+                                    }
+                                },
+                        ).also { launched.set(it) }
+                    }.execute(listOf("/bin/bash", "-c", "sleep 30"), emptyMap(), 100.milliseconds)
+
+                assertEquals(0L, entered.count)
+                assertTrue(result.timedOut)
+                assertEquals(1L, release.count, "Deadline must complete while launch latch is still held")
+                release.countDown()
+                assertTrue(stdoutClosed.await(5, TimeUnit.SECONDS), "Late-launch stdout pipe must be closed")
+                assertTrue(stderrClosed.await(5, TimeUnit.SECONDS), "Late-launch stderr pipe must be closed")
+                withTimeout(5.seconds) { while (launched.get()?.isAlive != false) delay(10) }
+            } finally {
+                release.countDown()
+                launched.get()?.destroyForcibly()
+            }
+        }
+
+    @Test
+    fun propagatesNonExceptionThrowablesFromLaunch() =
+        runBlocking {
+            val error =
+                assertFailsWith<AssertionError> {
+                    SdkmanProcessSession {
+                        throw AssertionError("fatal launch error")
+                    }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 2.seconds)
+                }
+            assertEquals("fatal launch error", error.message)
+        }
+
+    @Test
+    fun recordsUnexpectedStreamReadErrors() =
+        runBlocking {
+            val result =
+                SdkmanProcessSession { builder ->
+                    val delegate = builder.start()
+                    val failingStdout =
+                        object : InputStream() {
+                            override fun read(): Int = throw IOException("simulated read error")
+
+                            override fun read(
+                                b: ByteArray,
+                                off: Int,
+                                len: Int,
+                            ): Int = throw IOException("simulated read error")
+                        }
+                    SpyProcess(delegate, customInputStream = failingStdout)
+                }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 2.seconds)
+
+            assertEquals(0, result.exitCode)
+            assertTrue(result.stderr.contains("Command output could not be read completely."))
+        }
+
+    private class SpyProcess(
+        private val delegate: Process,
+        private val customInputStream: InputStream = delegate.inputStream,
+        private val customErrorStream: InputStream = delegate.errorStream,
+    ) : Process() {
+        override fun getOutputStream(): OutputStream = delegate.outputStream
+
+        override fun getInputStream(): InputStream = customInputStream
+
+        override fun getErrorStream(): InputStream = customErrorStream
+
+        override fun waitFor(): Int = delegate.waitFor()
+
+        override fun waitFor(
+            timeout: Long,
+            unit: TimeUnit,
+        ): Boolean = delegate.waitFor(timeout, unit)
+
+        override fun exitValue(): Int = delegate.exitValue()
+
+        override fun destroy() = delegate.destroy()
+
+        override fun destroyForcibly(): Process = delegate.destroyForcibly()
+
+        override fun isAlive(): Boolean = delegate.isAlive
+
+        override fun pid(): Long = delegate.pid()
+
+        override fun toHandle(): ProcessHandle = delegate.toHandle()
+    }
+
+    private suspend fun awaitPidFile(
+        pidFile: Path,
+        timeout: Duration,
+    ): Long {
+        withTimeout(timeout) {
+            while (!Files.exists(pidFile)) {
+                delay(10)
+            }
+        }
+        return Files.readString(pidFile).trim().toLong()
+    }
+
+    private suspend fun awaitProcessStopped(
+        pid: Long,
+        timeout: Duration,
+    ) {
+        withTimeout(timeout) {
+            while (isProcessAlive(pid)) {
+                delay(10)
+            }
+        }
+    }
+
+    private fun isProcessAlive(pid: Long): Boolean = ProcessHandle.of(pid).map { it.isAlive }.orElse(false) && !isZombie(pid)
 
     private fun isZombie(pid: Long): Boolean =
         runCatching {

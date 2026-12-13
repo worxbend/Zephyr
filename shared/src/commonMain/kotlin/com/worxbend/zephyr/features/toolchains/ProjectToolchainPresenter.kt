@@ -41,8 +41,17 @@ class ProjectToolchainPresenter(
         }
 
     private fun work(action: suspend () -> Unit) {
-        if (state.value.busy) return
-        mutableState.update { it.copy(busy = true, error = null, message = null) }
+        var admitted = false
+        mutableState.update { current ->
+            admitted = false
+            if (current.busy) {
+                current
+            } else {
+                admitted = true
+                current.copy(busy = true, error = null, message = null)
+            }
+        }
+        if (!admitted) return
         scope.launch {
             try {
                 action()

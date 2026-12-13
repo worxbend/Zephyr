@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 
 REPOSITORY = "https://github.com/worxbend/Zephyr"
 SITE_URL = "https://worxbend.github.io/Zephyr/"
@@ -17,8 +18,10 @@ ARCHITECTURES = ("amd64", "arm64")
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def release_values(release: dict) -> dict[str, str]:
+def release_values(release: object) -> dict[str, str]:
     """Fail closed on unpublished releases, missing assets or foreign links."""
+    if not isinstance(release, dict):
+        raise ValueError("Release metadata must be a JSON object")
     if release.get("draft") is not False or release.get("prerelease") is not False:
         raise ValueError("Downloads require a published, stable release")
     tag = release.get("tag_name", "")
@@ -67,57 +70,82 @@ def render(template: str, values: dict[str, str]) -> str:
     return template
 
 
-def build(root: Path, output: Path, release: dict, source_sha: str = "local") -> None:
+def _resolve_output_path(root: Path, output: Path) -> Path:
+    resolved_root = root.resolve()
+    # Normalize without following aliases below root: resolving build/ first would
+    # authorize deleting external data when that directory is a symlink.
+    abs_output = Path(os.path.abspath(output))
+    matched_prefix: Path | None = None
+    for candidate in reversed(abs_output.parents):
+        try:
+            resolved_candidate = candidate.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("Site output paths cannot contain symbolic links") from exc
+        if resolved_candidate == resolved_root:
+            matched_prefix = candidate
+            break
+    if matched_prefix is None:
+        raise ValueError("Site output must be a subdirectory of the repository build directory")
+    relative = abs_output.relative_to(matched_prefix)
+    if len(relative.parts) < 2 or relative.parts[0] != "build":
+        raise ValueError("Site output must be a subdirectory of the repository build directory")
+    current = resolved_root
+    for component in relative.parts:
+        current = current / component
+        if current.is_symlink():
+            raise ValueError("Site output paths cannot contain symbolic links")
+    return current
+
+
+def build(root: Path, output: Path, release: object, source_sha: str = "local") -> None:
     # Validate everything before changing the output directory.
     values = release_values(release)
-    source = root / "site"
+    resolved_root = root.resolve()
+    source = resolved_root / "site"
     rendered = render((source / "index.html").read_text(encoding="utf-8"), values)
     copies = {
         "assets/styles.css": source / "assets/styles.css",
         "assets/app.js": source / "assets/app.js",
-        "assets/icon.png": root / "packaging/linux/com.worxbend.zephyr.png",
-        **{f"assets/screenshot-{i}.png": root / f"Screenshot-{i}.png" for i in range(1, 4)},
+        "assets/icon.png": resolved_root / "packaging/linux/com.worxbend.zephyr.png",
+        **{f"assets/screenshot-{i}.png": resolved_root / f"Screenshot-{i}.png" for i in range(1, 4)},
     }
     for path in copies.values():
         if not path.is_file() or path.is_symlink():
             raise ValueError(f"Missing or linked site asset: {path}")
-    # Normalize without following aliases: resolving build/ first would authorize
-    # deleting external data when that directory is a symlink.
-    output = Path(os.path.abspath(output))
-    build_root = root.resolve() / "build"
-    if output == build_root or not output.is_relative_to(build_root):
-        raise ValueError("Site output must be a subdirectory of the repository build directory")
-    current = root.resolve()
-    for component in ("build", *output.relative_to(build_root).parts):
-        current = current / component
-        if current.is_symlink():
-            raise ValueError("Site output paths cannot contain symbolic links")
-    if output.exists():
-        shutil.rmtree(output)
-    output.mkdir(parents=True)
-    (output / "assets").mkdir()
-    (output / "index.html").write_text(rendered, encoding="utf-8")
+    resolved_output = _resolve_output_path(resolved_root, output)
+    if resolved_output.exists():
+        shutil.rmtree(resolved_output)
+    resolved_output.mkdir(parents=True)
+    (resolved_output / "assets").mkdir()
+    (resolved_output / "index.html").write_text(rendered, encoding="utf-8")
     for destination, path in copies.items():
-        shutil.copyfile(path, output / destination)
-    (output / ".nojekyll").touch()
-    (output / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n", encoding="utf-8")
-    (output / "sitemap.xml").write_text(
+        shutil.copyfile(path, resolved_output / destination)
+    (resolved_output / ".nojekyll").touch()
+    (resolved_output / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n", encoding="utf-8")
+    (resolved_output / "sitemap.xml").write_text(
         f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{SITE_URL}</loc></url></urlset>\n',
         encoding="utf-8",
     )
-    metadata = {"source_sha": source_sha, "release_tag": release["tag_name"], "release_url": values["RELEASE_URL"]}
-    (output / "build-meta.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-    print(f"Built {output}: published {release['tag_name']}, source {source_sha}")
+    release_tag = f"v{values['VERSION']}"
+    metadata = {"source_sha": source_sha, "release_tag": release_tag, "release_url": values["RELEASE_URL"]}
+    (resolved_output / "build-meta.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    print(f"Built {resolved_output}: published {release_tag}, source {source_sha}")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-json", type=Path, default=ROOT / "site/release.json")
     parser.add_argument("--output", type=Path, default=ROOT / "build/site")
     parser.add_argument("--source-sha", default="local")
-    args = parser.parse_args()
-    build(ROOT, args.output, json.loads(args.release_json.read_text(encoding="utf-8")), args.source_sha)
+    args = parser.parse_args(argv)
+    try:
+        release = json.loads(args.release_json.read_text(encoding="utf-8"))
+        build(ROOT, args.output, release, args.source_sha)
+    except (OSError, ValueError) as failure:
+        print(f"Site build failed: {failure}", file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

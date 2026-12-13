@@ -34,6 +34,43 @@ class OperationNotificationsTest {
         )
     }
 
+    @Test
+    fun interruptedAndIndeterminateStatusesUseHonestNonFailureCopy() {
+        val interrupted =
+            operationNotification(
+                OperationNotificationPolicy.AllCompletions,
+                entry(completedAt = 2, status = OperationStatus.Interrupted, outcome = "Stopped in /home/alex"),
+            )!!
+        val indeterminate =
+            operationNotification(
+                OperationNotificationPolicy.AllCompletions,
+                entry(completedAt = 2, status = OperationStatus.Indeterminate, outcome = "Timeout in /home/alex"),
+            )!!
+        val succeeded =
+            operationNotification(
+                OperationNotificationPolicy.AllCompletions,
+                entry(completedAt = 2, status = OperationStatus.Succeeded),
+            )!!
+
+        assertEquals("Toolchain operation completed", succeeded.title)
+        assertEquals("1 reviewed step(s) completed in Zephyr.", succeeded.message)
+
+        assertEquals("Toolchain operation interrupted", interrupted.title)
+        assertFalse(interrupted.message.contains("failure", ignoreCase = true))
+        assertFalse(interrupted.message.contains("/home/alex"))
+
+        assertEquals("Toolchain operation needs verification", indeterminate.title)
+        assertFalse(indeterminate.message.contains("failure", ignoreCase = true))
+        assertFalse(indeterminate.message.contains("/home/alex"))
+
+        assertNull(
+            operationNotification(
+                OperationNotificationPolicy.AllCompletions,
+                entry(completedAt = 2, status = OperationStatus.Running),
+            ),
+        )
+    }
+
     private fun entry(
         completedAt: Long,
         status: OperationStatus = OperationStatus.Succeeded,

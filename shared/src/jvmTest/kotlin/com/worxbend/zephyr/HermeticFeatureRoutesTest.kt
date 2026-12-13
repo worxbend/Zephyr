@@ -1,6 +1,7 @@
 package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -9,13 +10,23 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import androidx.compose.ui.text.TextLayoutResult
+import com.worxbend.zephyr.data.SdkmanRepository
+import com.worxbend.zephyr.data.TerminalLaunchResult
+import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.LocalOnlyCandidateScanProgress
@@ -29,6 +40,7 @@ import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.RemoteEvidenceState
 import com.worxbend.zephyr.domain.SdkmanCommandAction
+import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.recoveryGuidance
 import com.worxbend.zephyr.domain.resumableCommands
@@ -40,8 +52,13 @@ import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import com.worxbend.zephyr.settings.SettingsFailureReason
 import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.ThemePreference
+import com.worxbend.zephyr.settings.ToolchainProfile
+import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import kotlinx.coroutines.test.StandardTestDispatcher
+import java.lang.reflect.Proxy
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
 class HermeticFeatureRoutesTest {
@@ -519,6 +536,187 @@ class HermeticFeatureRoutesTest {
             onNodeWithText("Wrong Maven").assertDoesNotExist()
             onNodeWithText("Gradle").assertExists()
         }
+
+    @Test
+    fun actualBrowseJdksRejectsMismatchedSelectedCandidate() =
+        runDesktopComposeUiTest(width = 1100, height = 900) {
+            val ports = MemoryRouteServices()
+            val javaCandidate =
+                Candidate(
+                    name = "java",
+                    displayName = "Java",
+                    kind = CandidateKind.Jdk,
+                    installedVersions = listOf(CandidateVersion("21.0.5-tem", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "21.0.5-tem",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val wrongSelected =
+                memoryLocalOnlyCandidate().copy(
+                    name = "gradle",
+                    displayName = "Wrong Gradle",
+                    installedVersions = listOf(CandidateVersion("9.0-wrong", true, true, RemoteAvailability.Available)),
+                )
+            val viewModel = idleViewModel()
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        BrowseScreen(
+                            state = memoryReady(listOf(javaCandidate)).copy(selectedCandidate = wrongSelected),
+                            viewModel = viewModel,
+                            settings = AppSettings(),
+                            onSettingsChange = {},
+                            onClean = { _, _ -> },
+                            onUninstall = { _, _ -> },
+                        )
+                    }
+                }
+                onNodeWithText("9.0-wrong").assertDoesNotExist()
+                onNodeWithText("21.0.5-tem").assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun actualDetailShowsProgressWhileLoadingMismatchedSelectedCandidate() =
+        runDesktopComposeUiTest(width = 1100, height = 900) {
+            val ports = MemoryRouteServices()
+            val wrongSelected = memoryLocalOnlyCandidate().copy(name = "maven", displayName = "Wrong Maven")
+            val gradleCandidate = memoryLocalOnlyCandidate()
+            setContent {
+                MemoryRouteHost(ports) {
+                    CandidateDetailScreen(
+                        memoryReady(listOf(gradleCandidate)).copy(
+                            selectedCandidate = wrongSelected,
+                            detailLoadingCandidate = "gradle",
+                        ),
+                        "gradle",
+                        false,
+                        CatalogActions({}, { _, _, _ -> }),
+                        { _, _ -> },
+                        { _, _ -> },
+                    )
+                }
+            }
+            onNodeWithText("removable").assertDoesNotExist()
+        }
+
+    @Test
+    fun actualSettingsRouteRendersLoadErrorErrorStylingAndDisablesProxyControlsUntilLoaded() =
+        runDesktopComposeUiTest(width = 1000, height = 900) {
+            val ports = MemoryRouteServices()
+            ports.proxyLoad = { error("Vault locked") }
+            var expectedErrorColor = Color.Unspecified
+            setContent {
+                MemoryRouteHost(ports) {
+                    expectedErrorColor = MaterialTheme.colorScheme.error
+                    SettingsScreen(
+                        settings = AppSettings(),
+                        onSettingsChange = {},
+                        settingsSaveStatus = SettingsSaveStatus.Failed(1, 0, SettingsFailureReason.Save),
+                        onRetrySettingsSave = {},
+                    )
+                }
+            }
+            onNodeWithText("Vault locked").assertExists().assertTextColor(expectedErrorColor)
+            onNodeWithText("Settings have unsaved changes. Saving failed; changes are not durably confirmed.")
+                .assertExists()
+                .assertTextColor(expectedErrorColor)
+            onNodeWithText("Retry loading service settings").assertExists()
+            onNodeWithText("Host").performScrollTo().assertIsNotEnabled()
+            onNodeWithText("Save proxy").performScrollTo().assertIsNotEnabled()
+
+            ports.proxyLoad = null
+            onNodeWithText("Retry loading service settings").performScrollTo().performClick()
+            waitUntil { ports.proxyLoadCount >= 2 }
+            onNodeWithText("Vault locked").assertDoesNotExist()
+            onNodeWithText("Save proxy").performScrollTo().assertIsEnabled()
+
+            onNodeWithText("Use automatic discovery").performScrollTo().performClick()
+            onNodeWithText("Clear failed")
+                .performScrollTo()
+                .assertExists()
+                .assertTextColor(expectedErrorColor)
+        }
+
+    @Test
+    fun actualWorkspaceRouteRendersFailedTerminalLaunchInErrorColor() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            ports.launchWorkspaceResult = TerminalLaunchResult(false, "No supported terminal emulator found.")
+            val reference = ProjectWorkspaceReference("memory.sdkmanrc", "Memory workspace")
+            val candidate =
+                memoryLocalOnlyCandidate().copy(
+                    installedVersions = listOf(CandidateVersion("9.0", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "9.0",
+                )
+            var expectedErrorColor = Color.Unspecified
+            setContent {
+                MemoryRouteHost(ports) {
+                    expectedErrorColor = MaterialTheme.colorScheme.error
+                    ProjectWorkspacesScreen(
+                        memoryReady(listOf(candidate)),
+                        {},
+                        AppSettings(projectWorkspaces = listOf(reference)),
+                        {},
+                    )
+                }
+            }
+            onNodeWithText("Open scoped terminal").performClick()
+            onNodeWithText("No supported terminal emulator found.")
+                .assertExists()
+                .assertTextColor(expectedErrorColor)
+        }
+
+    @Test
+    fun actualToolchainProfilesHandlesEmptyProfileWithoutThrowing() =
+        runDesktopComposeUiTest(width = 1100, height = 900) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        ToolchainProfilesScreen(
+                            state = memoryReady(),
+                            viewModel = viewModel,
+                            settings = AppSettings(toolchainProfiles = listOf(ToolchainProfile("Empty", emptyList()))),
+                            onSettingsChange = {},
+                        )
+                    }
+                }
+                onNodeWithText("Empty").assertExists()
+                onNodeWithText("Use as desired").assertIsNotEnabled()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    private fun idleViewModel(): ZephyrViewModel {
+        val repository =
+            Proxy.newProxyInstance(
+                SdkmanRepository::class.java.classLoader,
+                arrayOf(SdkmanRepository::class.java),
+            ) { _, method, _ ->
+                if (method.name == "detect") {
+                    SdkmanStatus(true, "memory-home")
+                } else {
+                    error("Unexpected repository call: ${method.name}")
+                }
+            } as SdkmanRepository
+        return ZephyrViewModel(repository, StandardTestDispatcher())
+    }
+
+    private fun SemanticsNodeInteraction.assertTextColor(expected: Color) {
+        val layouts = mutableListOf<TextLayoutResult>()
+        performSemanticsAction(SemanticsActions.GetTextLayoutResult) { action ->
+            assertTrue(action(layouts))
+        }
+        assertTrue(layouts.isNotEmpty(), "Expected text layout result")
+        val layout = layouts.first()
+        assertEquals(expected, layout.layoutInput.style.color)
+    }
 }
 
 @Composable

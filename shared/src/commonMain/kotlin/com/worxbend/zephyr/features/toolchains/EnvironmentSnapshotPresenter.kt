@@ -28,10 +28,21 @@ data class EnvironmentSnapshotState(
 class EnvironmentSnapshotPresenter(
     private val service: EnvironmentSnapshotService,
     parentScope: CoroutineScope,
+    initialCandidates: List<Candidate> = emptyList(),
     private val clock: () -> Long = ::currentEpochMillis,
 ) {
     private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
-    private val mutableState = MutableStateFlow(EnvironmentSnapshotState())
+    private val mutableState =
+        MutableStateFlow(
+            EnvironmentSnapshotState(
+                current =
+                    if (initialCandidates.isEmpty()) {
+                        EnvironmentSnapshot(capturedAtEpochMillis = 0, candidates = emptyList())
+                    } else {
+                        captureEnvironmentSnapshot(initialCandidates, clock())
+                    },
+            ),
+        )
     val state = mutableState.asStateFlow()
 
     fun updateCandidates(candidates: List<Candidate>) {
@@ -58,24 +69,31 @@ class EnvironmentSnapshotPresenter(
             }
         }
 
-    fun export() {
-        val snapshot = state.value.current
-        work(exporting = true) {
-            service.chooseAndWrite(snapshot)?.let { result ->
+    fun export() =
+        work(exporting = true) { admitted ->
+            service.chooseAndWrite(admitted.current)?.let { result ->
                 mutableState.update { it.copy(message = "Exported ${result.versionCount} version(s) to ${result.fileName}.") }
             }
         }
-    }
 
     private fun work(
         exporting: Boolean,
-        action: suspend () -> Unit,
+        action: suspend (EnvironmentSnapshotState) -> Unit,
     ) {
-        if (state.value.choosing || state.value.exporting) return
-        mutableState.update { it.copy(choosing = !exporting, exporting = exporting, error = null, message = null) }
+        var admitted: EnvironmentSnapshotState? = null
+        mutableState.update { current ->
+            admitted = null
+            if (current.choosing || current.exporting) {
+                current
+            } else {
+                admitted = current
+                current.copy(choosing = !exporting, exporting = exporting, error = null, message = null)
+            }
+        }
+        val snapshotState = admitted ?: return
         scope.launch {
             try {
-                action()
+                action(snapshotState)
             } catch (
                 cancelled: CancellationException,
             ) {

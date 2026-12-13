@@ -25,6 +25,7 @@ internal class UserDocumentFiles(
     private val move: (Path, Path) -> Unit = { temporary, destination ->
         Files.move(temporary, destination, ATOMIC_MOVE, REPLACE_EXISTING)
     },
+    private val deleteTemporary: (Path) -> Boolean = Files::deleteIfExists,
 ) {
     init {
         require(maxBytes > 0)
@@ -55,8 +56,9 @@ internal class UserDocumentFiles(
         val bytes = content.toByteArray(UTF_8)
         check(bytes.size <= maxBytes) { "The exported document exceeds the $maxBytes byte safety limit." }
         val temporary = Files.createTempFile(directory, ".zephyr-export-", ".tmp")
+        var primaryFailure: Throwable? = null
         try {
-            FileChannel.open(temporary, StandardOpenOption.WRITE, NOFOLLOW_LINKS).use { channel ->
+            FileChannel.open(temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, NOFOLLOW_LINKS).use { channel ->
                 val buffer = ByteBuffer.wrap(bytes)
                 while (buffer.hasRemaining()) channel.write(buffer)
                 channel.force(true)
@@ -66,10 +68,13 @@ internal class UserDocumentFiles(
             currentCoroutineContext().ensureActive()
             // Unsupported atomic moves fail; never fall back to truncating the old file.
             move(temporary, destination)
-            runCatching { FileChannel.open(directory, StandardOpenOption.READ).use { it.force(true) } }
+            syncDirectoryBestEffort(directory)
             return true
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
         } finally {
-            Files.deleteIfExists(temporary)
+            deleteTemporaryFileSafely(temporary, primaryFailure, deleteTemporary)
         }
     }
 
@@ -99,12 +104,15 @@ internal fun readBoundedUtf8(
     require(maxBytes > 0)
     val bytes = ByteArrayOutputStream()
     val buffer = ByteBuffer.allocate(8_192)
+    val backing = buffer.array()
+    val offset = buffer.arrayOffset()
     while (channel.read(buffer) >= 0) {
         buffer.flip()
-        check(bytes.size().toLong() + buffer.remaining() <= maxBytes) { "Document is too large." }
-        val chunk = ByteArray(buffer.remaining())
-        buffer.get(chunk)
-        bytes.write(chunk)
+        val remaining = buffer.remaining()
+        check(bytes.size().toLong() + remaining <= maxBytes) { "Document is too large." }
+        if (remaining > 0) {
+            bytes.write(backing, offset + buffer.position(), remaining)
+        }
         buffer.clear()
     }
     return UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes.toByteArray())).toString()

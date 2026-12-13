@@ -81,13 +81,10 @@ sealed interface SdkmanTransaction {
                     it.action == SdkmanCommandAction.Install || it.action == SdkmanCommandAction.SetDefault
                 },
             ) { "Snapshot restore supports only install and default steps." }
-            commands.forEach {
-                requireValidTarget(
-                    requireNotNull(it.candidate) { "Snapshot restore candidate is required." },
-                    requireNotNull(it.version) { "Snapshot restore version is required." },
-                )
-            }
             require(commands.distinct().size == commands.size) { "Snapshot restore steps must be unique." }
+            require(hasInstallBeforeDefaultOrder(commands)) {
+                "Snapshot restore must run every install before changing defaults."
+            }
         }
 
         override val title = "Restore ${commands.size} snapshot step(s)?"
@@ -109,18 +106,10 @@ sealed interface SdkmanTransaction {
                     it.action == SdkmanCommandAction.Install || it.action == SdkmanCommandAction.SetDefault
                 },
             ) { "Toolchain activation supports only install and default steps." }
-            commands.forEach {
-                requireValidTarget(
-                    requireNotNull(it.candidate) { "Toolchain activation candidate is required." },
-                    requireNotNull(it.version) { "Toolchain activation version is required." },
-                )
-            }
             require(commands.distinct().size == commands.size) { "Toolchain activation steps must be unique." }
-            val firstDefault = commands.indexOfFirst { it.action == SdkmanCommandAction.SetDefault }
-            require(
-                firstDefault < 0 ||
-                    commands.drop(firstDefault).all { it.action == SdkmanCommandAction.SetDefault },
-            ) { "Toolchain activation must run every install before changing defaults." }
+            require(hasInstallBeforeDefaultOrder(commands)) {
+                "Toolchain activation must run every install before changing defaults."
+            }
         }
 
         override val title = "Activate “${profileName.trim()}”?"
@@ -268,6 +257,19 @@ data class UninstallTarget(
     val candidate: String,
     val version: String,
 )
+
+internal fun hasInstallBeforeDefaultOrder(commands: List<PlannedSdkmanCommand>): Boolean {
+    val firstDefault = commands.indexOfFirst { it.action == SdkmanCommandAction.SetDefault }
+    return firstDefault < 0 || commands.drop(firstDefault).all { it.action == SdkmanCommandAction.SetDefault }
+}
+
+internal fun isValidInstallThenDefaultPlan(commands: List<PlannedSdkmanCommand>): Boolean =
+    commands.isNotEmpty() &&
+        commands.all {
+            it.action == SdkmanCommandAction.Install || it.action == SdkmanCommandAction.SetDefault
+        } &&
+        commands.distinct().size == commands.size &&
+        hasInstallBeforeDefaultOrder(commands)
 
 private fun requireValidTarget(
     candidate: String,

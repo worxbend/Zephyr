@@ -1,11 +1,15 @@
+import contextlib
 import copy
+import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
-from build_site import build, release_values, render
+from build_site import build, main, release_values, render
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -150,6 +154,70 @@ class SiteBuildTest(unittest.TestCase):
                 with self.subTest(output=output), self.assertRaises(ValueError):
                     build(root, output, self.release)
             self.assertTrue((root / "site/index.html").is_file())
+
+    def test_symlinked_workspace_ancestor_builds_while_rejecting_symlinked_build_children(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            real_parent = Path(tmp) / "real-parent"
+            repo = real_parent / "repo"
+            self.make_source(repo)
+            linked_parent = Path(tmp) / "linked-parent"
+            linked_parent.symlink_to(real_parent, target_is_directory=True)
+            linked_root = linked_parent / "repo"
+            output = linked_root / "build/site"
+
+            build(linked_root, output, self.release, "ancestor-sha")
+
+            self.assertTrue((output / "index.html").is_file())
+            self.assertEqual(json.loads((output / "build-meta.json").read_text())["source_sha"], "ancestor-sha")
+
+            alias = linked_root / "build/alias"
+            alias.symlink_to(output, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                build(linked_root, alias, self.release)
+
+            cyclic = linked_root / "build/loop"
+            cyclic.symlink_to(repo, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                build(linked_root, cyclic / "build/site", self.release)
+
+    def test_non_dict_release_payload_raises_value_error(self):
+        for payload in ([], None, "v1.0.0", 42, True):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                release_values(payload)
+
+    def test_cli_reports_clean_stderr_and_exits_non_zero_on_error(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            tmp_path = Path(tmp)
+            missing = tmp_path / "missing-release.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = main(["--release-json", str(missing), "--output", str(ROOT / "build/site-cli-test")])
+            self.assertEqual(code, 2)
+            self.assertIn("Site build failed:", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+
+            non_dict = tmp_path / "release.json"
+            non_dict.write_text("[]", encoding="utf-8")
+            command = [
+                sys.executable,
+                str(Path(__file__).with_name("build_site.py")),
+                "--release-json",
+                str(non_dict),
+                "--output",
+                str(ROOT / "build/site-cli-test"),
+            ]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Site build failed:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+            bad_output = ROOT / "build"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = main(["--release-json", str(ROOT / "site/release.json"), "--output", str(bad_output)])
+            self.assertEqual(code, 2)
+            self.assertIn("Site build failed:", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -50,4 +50,24 @@ class ProjectToolchainTest {
             projectWorkspaceStatus(diff.filter { it.status == ProjectTargetStatus.Current }),
         )
     }
+
+    @Test
+    fun danglingDefaultStillRequiresInstall() {
+        val candidate =
+            Candidate(
+                name = "java",
+                displayName = "Java",
+                kind = CandidateKind.Jdk,
+                installedVersions = listOf(CandidateVersion("17-tem", true, false, true)),
+                defaultVersion = "21-tem",
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+
+        val diff = compareProjectToolchain(listOf(InstallTarget("java", "21-tem")), listOf(candidate))
+
+        assertEquals(listOf(ProjectTargetStatus.Install), diff.map { it.status })
+        assertEquals(ProjectWorkspaceStatus.Missing, projectWorkspaceStatus(diff))
+    }
 }

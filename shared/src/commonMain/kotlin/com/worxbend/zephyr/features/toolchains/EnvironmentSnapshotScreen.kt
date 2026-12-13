@@ -17,7 +17,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -25,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.diffEnvironmentSnapshots
 import com.worxbend.zephyr.data.planSnapshotRestore
 import com.worxbend.zephyr.domain.BatchItemStatus
+import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.features.toolchains.EnvironmentSnapshotPresenter
@@ -34,14 +34,21 @@ import com.worxbend.zephyr.viewmodel.ZephyrUiState
 @Composable
 internal fun EnvironmentSnapshotScreen(
     state: ZephyrUiState.Ready,
-    onReviewRestore: (List<com.worxbend.zephyr.domain.PlannedSdkmanCommand>) -> Unit,
+    onReviewRestore: (List<PlannedSdkmanCommand>) -> Unit,
     onBrowse: () -> Unit,
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
 ) {
     val metrics = LocalZephyrMetrics.current
     val services = LocalAppServices.current
     val scope = rememberCoroutineScope()
-    val presenter = remember(services) { EnvironmentSnapshotPresenter(services.environmentSnapshotService, scope) }
+    val presenter =
+        remember(services) {
+            EnvironmentSnapshotPresenter(
+                service = services.environmentSnapshotService,
+                parentScope = scope,
+                initialCandidates = state.candidates,
+            )
+        }
     DisposableEffect(presenter) { onDispose(presenter::close) }
     LaunchedEffect(state.candidates) { presenter.updateCandidates(state.candidates) }
     val workflow by presenter.state.collectAsState()
@@ -52,25 +59,30 @@ internal fun EnvironmentSnapshotScreen(
     val exporting = workflow.exporting
     val message = workflow.message
     val error = workflow.error
-    val changes = baseline?.let { diffEnvironmentSnapshots(it, current) }.orEmpty()
-    val restorePlan = restoreSnapshot?.let { planSnapshotRestore(it, state.candidates) }.orEmpty()
-    val versionCount = current.candidates.sumOf { it.installedVersions.size }
+    val changes =
+        remember(baseline, current) {
+            baseline?.let { diffEnvironmentSnapshots(it, current) }.orEmpty()
+        }
+    val changesByCandidate = remember(changes) { changes.associateBy { it.candidate } }
+    val restorePlan =
+        remember(restoreSnapshot, state.candidates) {
+            restoreSnapshot?.let { planSnapshotRestore(it, state.candidates) }.orEmpty()
+        }
+    val versionCount = remember(current.candidates) { current.candidates.sumOf { it.installedVersions.size } }
 
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
     ) {
-        Row(
+        ZephyrRecordLayout(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
+            content = {
                 PageTitle(
                     "Environment Snapshot",
                     "Capture installed SDKMAN versions and persisted defaults in a deterministic, portable file.",
                 )
-            }
+            },
+        ) {
             ZephyrToolbarButton(
                 label = if (choosingSnapshot) "Choosing…" else "Import restore…",
                 onClick = { presenter.importRestore() },
@@ -204,26 +216,28 @@ internal fun EnvironmentSnapshotScreen(
             )
         }
         ZephyrPanel(Modifier.fillMaxWidth()) {
-            Row(
+            ZephyrRecordLayout(
                 modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                content = {
+                    Column {
+                        Text("Desired-state baseline", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Persist this snapshot’s candidate/version identifiers without retaining a source file path.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Desired-state baseline", fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "Persist this snapshot’s candidate/version identifiers without retaining a source file path.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
                 ZephyrToolbarButton(
                     "Use current as desired",
                     onClick = {
-                        onSettingsChange {
-                            it.copy(desiredToolchainState = desiredStateFromSnapshot(current))
+                        desiredStateFromSnapshotOrNull(current)?.let { desired ->
+                            onSettingsChange {
+                                it.copy(desiredToolchainState = desired)
+                            }
+                            presenter.message("Current environment is now the desired state.")
                         }
-                        presenter.message("Current environment is now the desired state.")
                     },
                 )
             }
@@ -233,25 +247,25 @@ internal fun EnvironmentSnapshotScreen(
             verticalArrangement = Arrangement.spacedBy(metrics.spacing),
         ) {
             items(current.candidates, key = { it.candidate }) { candidate ->
-                val change = changes.firstOrNull { it.candidate == candidate.candidate }
+                val change = changesByCandidate[candidate.candidate]
                 ZephyrPanel(Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
+                        ZephyrRecordLayout(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            content = {
+                                Column {
+                                    Text(displayNameFor(candidate.candidate), fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        candidate.candidate,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(displayNameFor(candidate.candidate), fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    candidate.candidate,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
                             candidate.defaultVersion?.let { Badge("Default $it", BadgeTone.Primary) }
                             Badge("${candidate.installedVersions.size} installed", BadgeTone.Success)
                         }

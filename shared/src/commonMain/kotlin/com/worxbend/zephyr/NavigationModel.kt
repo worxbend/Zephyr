@@ -64,5 +64,20 @@ internal fun navigationActivationDepth(route: ZephyrRoute): Int =
         is ZephyrRoute.SdkDetail,
         -> 1
 
-        else -> 2
+        ZephyrRoute.InstalledJdk,
+        ZephyrRoute.InstalledSdks,
+        ZephyrRoute.BrowseJdks,
+        ZephyrRoute.BrowseSdks,
+        ZephyrRoute.LocalOnly,
+        ZephyrRoute.Storage,
+        ZephyrRoute.BatchUninstall,
+        ZephyrRoute.Profiles,
+        ZephyrRoute.ProjectWorkspaces,
+        ZephyrRoute.ProjectImport,
+        ZephyrRoute.ProjectExport,
+        ZephyrRoute.EnvironmentSnapshot,
+        ZephyrRoute.Comparison,
+        ZephyrRoute.Diagnostics,
+        ZephyrRoute.History,
+        -> 2
     }

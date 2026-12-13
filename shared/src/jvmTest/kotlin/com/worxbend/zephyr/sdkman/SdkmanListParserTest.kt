@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.RemoteAvailability
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -151,5 +152,139 @@ class SdkmanListParserTest {
             VersionParseConfidence.Degraded,
             SdkmanListParser.parseVersionsReport(complete, outputTruncated = true).confidence,
         )
+    }
+
+    @Test
+    fun looseRowResetsMarkersOnInvalidTokensAndDegradesConfidence() {
+        val markerBleedOutput =
+            """
+            ================================================================================
+            Available Scala Versions
+            ================================================================================
+             > * invalid-token       3.3.1               2.13.6
+             + invalid-local         2.12.4
+            ================================================================================
+            + - local version
+            * - installed
+            > - currently in use
+            ================================================================================
+            """.trimIndent()
+
+        val bleedReport = SdkmanListParser.parseVersionsReport(markerBleedOutput)
+        val scala331 = bleedReport.versions.first { it.version == "3.3.1" }
+        val scala2124 = bleedReport.versions.first { it.version == "2.12.4" }
+
+        assertEquals(VersionParseConfidence.Degraded, bleedReport.confidence)
+        assertEquals(2, bleedReport.rejectedRows.size)
+        assertFalse(scala331.isInstalled, "Marker before invalid token must not bleed to next version")
+        assertFalse(scala331.isDefault, "Default marker before invalid token must not bleed to next version")
+        assertFalse(scala2124.isInstalled, "Local marker before invalid token must not bleed to next version")
+        assertEquals(RemoteAvailability.Available, scala2124.remoteAvailability)
+
+        val unrecognizedDigitOutput =
+            """
+            ================================================================================
+            Available Scala Versions
+            ================================================================================
+             3.8.3               v3.3.1              2.13.6
+            ================================================================================
+            + - local version
+            * - installed
+            > - currently in use
+            ================================================================================
+            """.trimIndent()
+        val digitReport = SdkmanListParser.parseVersionsReport(unrecognizedDigitOutput)
+        assertEquals(VersionParseConfidence.Degraded, digitReport.confidence)
+        assertEquals(1, digitReport.rejectedRows.size)
+        assertEquals(listOf("3.8.3", "2.13.6"), digitReport.versions.map { it.version })
+
+        val trailingMarkerOutput =
+            """
+            ================================================================================
+            Available Scala Versions
+            ================================================================================
+             3.8.3               3.3.1               *
+            ================================================================================
+            + - local version
+            * - installed
+            > - currently in use
+            ================================================================================
+            """.trimIndent()
+        val trailingReport = SdkmanListParser.parseVersionsReport(trailingMarkerOutput)
+        assertEquals(VersionParseConfidence.Degraded, trailingReport.confidence)
+        assertEquals(1, trailingReport.rejectedRows.size)
+        assertEquals(listOf("3.8.3", "3.3.1"), trailingReport.versions.map { it.version })
+    }
+
+    @Test
+    fun pipeRowValidatesIdentifierPositionallyWithoutFallingBackToVersionColumn() {
+        val malformedIdentifierOutput =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor        | Use | Version      | Dist    | Status     | Identifier
+            --------------------------------------------------------------------------------
+             Temurin       |     | 25.0.3       | tem     |            | 25.0.3-tem
+             Temurin       |     | 21.0.5       | tem     |            | invalid identifier!
+             Temurin       |     | 17.0.9       | tem     |            |
+            ================================================================================
+            """.trimIndent()
+
+        val report = SdkmanListParser.parseVersionsReport(malformedIdentifierOutput)
+
+        assertEquals(listOf("25.0.3-tem"), report.versions.map { it.version })
+        assertEquals(VersionParseConfidence.Degraded, report.confidence)
+        assertEquals(2, report.rejectedRows.size)
+
+        val reorderedHeaderOutput =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor        | Identifier   | Version      | Status
+            --------------------------------------------------------------------------------
+             Temurin       | 21.0.5-tem   | 21.0.5       | installed
+            ================================================================================
+            """.trimIndent()
+
+        val reorderedReport = SdkmanListParser.parseVersionsReport(reorderedHeaderOutput)
+        assertEquals(VersionParseConfidence.Trusted, reorderedReport.confidence)
+        assertEquals(listOf("21.0.5-tem"), reorderedReport.versions.map { it.version })
+        assertTrue(reorderedReport.versions.single().isInstalled)
+    }
+
+    @Test
+    fun pipeRowDoesNotForgeStatusFlagsFromIdentifierText() {
+        val output =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor        | Use | Version      | Dist    | Status     | Identifier
+            --------------------------------------------------------------------------------
+             Temurin       |     | 21.0.5       | tem     |            | 21.0.5-local
+             Temurin       |     | 21.0.4       | tem     |            | 21.0.4-current
+             Temurin       | >>> | 21.0.3       | tem     | installed  | 21.0.3-tem
+             Temurin       |     | 17.0.1       | tem     | local only | 17.0.1-tem
+            ================================================================================
+            """.trimIndent()
+
+        val report = SdkmanListParser.parseVersionsReport(output)
+        val localNamed = report.versions.first { it.version == "21.0.5-local" }
+        val currentNamed = report.versions.first { it.version == "21.0.4-current" }
+        val installedDefault = report.versions.first { it.version == "21.0.3-tem" }
+        val localOnly = report.versions.first { it.version == "17.0.1-tem" }
+
+        assertEquals(VersionParseConfidence.Trusted, report.confidence)
+        assertFalse(localNamed.isInstalled, "Identifier containing 'local' must not forge installed flag")
+        assertFalse(localNamed.isDefault)
+        assertEquals(RemoteAvailability.Available, localNamed.remoteAvailability)
+        assertFalse(currentNamed.isInstalled)
+        assertFalse(currentNamed.isDefault, "Identifier containing 'current' must not forge default flag")
+        assertTrue(installedDefault.isInstalled)
+        assertTrue(installedDefault.isDefault)
+        assertTrue(localOnly.isInstalled)
+        assertEquals(RemoteAvailability.LocalOnly, localOnly.remoteAvailability)
     }
 }

@@ -5,9 +5,11 @@ import com.worxbend.zephyr.data.SdkmanRepository
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus
 import com.worxbend.zephyr.domain.OperationStepStatus
+import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.resumeTransaction
+import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -15,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -85,6 +88,7 @@ class OperationCoordinator(
     private var nextId = 1L
     private var readable = false
     private var externalStepInFlight = false
+    private val unpersistedChanges = MutableStateFlow(false)
 
     /** Hydrate once, never replace a live session with a fresh disk snapshot. */
     suspend fun initialize(): OperationCoordinatorState =
@@ -96,7 +100,7 @@ class OperationCoordinator(
                 nextId = (loaded.maxOfOrNull(OperationJournalEntry::id) ?: 0L) + 1L
                 val reconciled =
                     loaded.map { entry ->
-                        if (entry.status == OperationStatus.Running) recovery.reconcile(entry, includeFailed = false) else entry
+                        if (entry.status == OperationStatus.Running) recovery.reconcileAfterRestart(entry) else entry
                     }
                 _state.update { it.copy(entries = reconciled, initialized = true) }
                 if (loaded != reconciled) persist()
@@ -104,6 +108,7 @@ class OperationCoordinator(
                 throw cancelled
             } catch (failure: Exception) {
                 readable = false
+                ZephyrLogger.warn("Task ledger could not be loaded.", failure)
                 _state.update {
                     it.copy(
                         initialized = true,
@@ -132,46 +137,48 @@ class OperationCoordinator(
                         return@withLock
                     }
                     val id = nextId++
-                    val entry = OperationJournalEntry(id, transaction, clock())
-                    _state.update { it.copy(entries = listOf(entry) + it.entries, liveOperationIds = setOf(id)) }
+                    var admitted = false
                     try {
-                        if (!persist()) {
-                            _state.update { it.copy(entries = it.entries.filterNot { item -> item.id == id }) }
-                            admission.complete(
-                                OperationAdmission.Rejected("The task ledger could not be saved, so the operation was not started."),
-                            )
-                            return@withLock
-                        }
+                        if (!admitEntry(id, transaction, admission)) return@withLock
+                        admitted = true
                         admission.complete(OperationAdmission.Accepted(id))
                         execute(id, transaction)
                     } catch (cancelled: CancellationException) {
-                        withContext(NonCancellable) {
-                            if (entry(id).status == OperationStatus.Running) {
-                                interrupt(
-                                    id,
-                                    "Task execution was interrupted; any in-flight outcome must be verified.",
-                                    beforeDispatch = !externalStepInFlight,
-                                )
-                            }
-                            persistBounded()
+                        if (admitted) {
+                            interruptAndPersist(
+                                id = id,
+                                message = "Task execution was interrupted; any in-flight outcome must be verified.",
+                                activeStepStatus = activeStepStatusForInterruption(),
+                            )
+                        } else {
+                            rollbackUnadmitted(id)
                         }
                         throw cancelled
                     } catch (failure: Exception) {
-                        withContext(NonCancellable) {
-                            if (entry(id).status == OperationStatus.Running) {
-                                interrupt(
-                                    id,
-                                    "Task execution stopped: ${failure.message ?: "unexpected failure"}.",
-                                    beforeDispatch = !externalStepInFlight,
+                        ZephyrLogger.warn("Operation #$id stopped due to an unexpected failure.", failure)
+                        if (admitted) {
+                            interruptAndPersist(
+                                id = id,
+                                message = "Task execution stopped: ${failure.message ?: "unexpected failure"}.",
+                                activeStepStatus = activeStepStatusForInterruption(),
+                            )
+                        } else {
+                            rollbackUnadmitted(id)
+                            if (!admission.isCompleted) {
+                                admission.complete(
+                                    OperationAdmission.Rejected(
+                                        "Task admission failed: ${failure.message ?: "unexpected failure"}.",
+                                    ),
                                 )
                             }
-                            persistBounded()
                         }
                     } finally {
                         externalStepInFlight = false
                         _state.update { it.copy(liveOperationIds = emptySet()) }
-                        val completed = _state.value.entries.firstOrNull { it.id == id && it.status != OperationStatus.Running }
-                        if (completed != null) onCompletion(completed)
+                        if (admitted) {
+                            val completed = _state.value.entries.firstOrNull { it.id == id && it.status != OperationStatus.Running }
+                            if (completed != null) onCompletion(completed)
+                        }
                     }
                 }
             }
@@ -181,39 +188,81 @@ class OperationCoordinator(
         return admission
     }
 
+    private suspend fun admitEntry(
+        id: Long,
+        transaction: SdkmanTransaction,
+        admission: CompletableDeferred<OperationAdmission>,
+    ): Boolean {
+        val entry = OperationJournalEntry(id, transaction, clock())
+        _state.update { it.copy(entries = listOf(entry) + it.entries, liveOperationIds = setOf(id)) }
+        if (!persist(markUnpersistedOnFailure = false)) {
+            rollbackUnadmitted(id)
+            admission.complete(
+                OperationAdmission.Rejected("The task ledger could not be saved, so the operation was not started."),
+            )
+            return false
+        }
+        return true
+    }
+
+    private fun rollbackUnadmitted(id: Long) {
+        _state.update { it.copy(entries = it.entries.filterNot { item -> item.id == id }) }
+    }
+
+    private fun activeStepStatusForInterruption(): OperationStepStatus =
+        if (externalStepInFlight) OperationStepStatus.Indeterminate else OperationStepStatus.Interrupted
+
     private suspend fun execute(
         id: Long,
         transaction: SdkmanTransaction,
     ) {
         val failedInstalls = mutableSetOf<Pair<String?, String?>>()
-        transaction.commands.forEachIndexed { index, command ->
-            if (command.action == SdkmanCommandAction.SetDefault && (command.candidate to command.version) in failedInstalls) {
-                updateStep(id, index, OperationStepStatus.Skipped, "Skipped because the required install did not succeed.")
-                if (!persist()) {
-                    stopForLedgerFailure(id, index)
-                    return
-                }
-                return@forEachIndexed
-            }
-            updateStep(id, index, OperationStepStatus.Running, null)
-            if (!persist()) {
-                stopForLedgerFailure(id, index)
-                return
-            }
-            currentCoroutineContext().ensureActive()
-            externalStepInFlight = true
-            val outcome = execution.execute(transaction, command)
-            externalStepInFlight = false
-            val stepStatus = outcome.operationStepStatus()
-            updateStep(id, index, stepStatus, outcome.message)
-            if (command.action == SdkmanCommandAction.Install && stepStatus != OperationStepStatus.Succeeded) {
-                failedInstalls += command.candidate to command.version
-            }
-            if (!persist()) {
-                stopForLedgerFailure(id, index)
-                return
-            }
+        for ((index, command) in transaction.commands.withIndex()) {
+            if (!executeStep(id, transaction, index, command, failedInstalls)) return
         }
+        finalizeEntry(id, transaction)
+    }
+
+    private suspend fun executeStep(
+        id: Long,
+        transaction: SdkmanTransaction,
+        index: Int,
+        command: PlannedSdkmanCommand,
+        failedInstalls: MutableSet<Pair<String?, String?>>,
+    ): Boolean {
+        if (command.action == SdkmanCommandAction.SetDefault && (command.candidate to command.version) in failedInstalls) {
+            updateStep(id, index, OperationStepStatus.Skipped, "Skipped because the required install did not succeed.")
+            if (!persist()) {
+                stopForLedgerFailure(id, index)
+                return false
+            }
+            return true
+        }
+        updateStep(id, index, OperationStepStatus.Running, null)
+        if (!persist()) {
+            stopForLedgerFailure(id, index)
+            return false
+        }
+        currentCoroutineContext().ensureActive()
+        externalStepInFlight = true
+        val outcome = execution.execute(transaction, command)
+        externalStepInFlight = false
+        val stepStatus = outcome.operationStepStatus()
+        updateStep(id, index, stepStatus, outcome.message)
+        if (command.action == SdkmanCommandAction.Install && stepStatus != OperationStepStatus.Succeeded) {
+            failedInstalls += command.candidate to command.version
+        }
+        if (!persist()) {
+            stopForLedgerFailure(id, index)
+            return false
+        }
+        return true
+    }
+
+    private suspend fun finalizeEntry(
+        id: Long,
+        transaction: SdkmanTransaction,
+    ) {
         val entry = entry(id)
         val succeeded = entry.steps.count { it.status == OperationStepStatus.Succeeded }
         val summary =
@@ -240,14 +289,30 @@ class OperationCoordinator(
         index: Int,
     ) {
         // Preserve known receipts in memory even if their durability could not be acknowledged.
-        interrupt(id, "Task ledger could not record step ${index + 1}; execution stopped before any later mutation.", beforeDispatch = true)
-        persistBounded()
+        interruptAndPersist(
+            id = id,
+            message = "Task ledger could not record step ${index + 1}; execution stopped before any later mutation.",
+            activeStepStatus = OperationStepStatus.Interrupted,
+        )
+    }
+
+    private suspend fun interruptAndPersist(
+        id: Long,
+        message: String,
+        activeStepStatus: OperationStepStatus,
+    ) {
+        withContext(NonCancellable) {
+            if (entry(id).status == OperationStatus.Running) {
+                interrupt(id, message, activeStepStatus)
+            }
+            persistBounded()
+        }
     }
 
     private fun interrupt(
         id: Long,
         message: String,
-        beforeDispatch: Boolean = false,
+        activeStepStatus: OperationStepStatus,
     ) {
         val entry = entry(id)
         val completedAt = clock()
@@ -260,7 +325,7 @@ class OperationCoordinator(
                     entry.steps.map { step ->
                         if (step.status == OperationStepStatus.Running) {
                             step.copy(
-                                status = if (beforeDispatch) OperationStepStatus.Interrupted else OperationStepStatus.Indeterminate,
+                                status = activeStepStatus,
                                 outcome = message,
                                 completedAtEpochMillis = completedAt,
                             )
@@ -314,7 +379,7 @@ class OperationCoordinator(
             val current =
                 _state.value.entries.firstOrNull { it.id == id }
                     ?: return@withLock OperationReview.Rejected("Task not found.")
-            val reconciled = recovery.reconcile(current, includeFailed = true)
+            val reconciled = recovery.reconcileForReview(current)
             replace(reconciled)
             if (!persist()) return@withLock OperationReview.Rejected("Task reconciliation could not be saved.")
             OperationReview.Reviewed(reconciled, reconciled.resumeTransaction())
@@ -324,14 +389,17 @@ class OperationCoordinator(
     /** Retry retained revisions only. An unreadable ledger is never overwritten through this API. */
     suspend fun retryPersistence(): Boolean = lifecycle.withLock { readable && persist() }
 
-    private suspend fun persist(): Boolean =
+    private suspend fun persist(markUnpersistedOnFailure: Boolean = true): Boolean =
         try {
             store.save(_state.value.entries)
+            unpersistedChanges.value = false
             _state.update { it.copy(ledgerFailure = null) }
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
+            if (markUnpersistedOnFailure) unpersistedChanges.value = true
+            ZephyrLogger.warn("Task ledger could not be saved.", failure)
             _state.update { it.copy(ledgerFailure = "Task ledger could not be saved: ${failure.message ?: "storage unavailable"}.") }
             false
         }
@@ -339,7 +407,9 @@ class OperationCoordinator(
     private suspend fun persistBounded(): Boolean =
         try {
             withTimeout(receiptTimeoutMillis) { persist() }
-        } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+        } catch (timeout: TimeoutCancellationException) {
+            unpersistedChanges.value = true
+            ZephyrLogger.warn("Task ledger receipt persistence timed out.", timeout)
             _state.update { it.copy(ledgerFailure = "Task ledger receipt persistence timed out.") }
             false
         }
@@ -358,7 +428,7 @@ class OperationCoordinator(
                 job.cancelAndJoin()
                 true
             } ?: false
-        return joined && _state.value.ledgerFailure == null
+        return joined && !unpersistedChanges.value
     }
 }
 

@@ -4,10 +4,8 @@ import com.worxbend.zephyr.domain.JournalExportResult
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -16,6 +14,7 @@ internal class JvmOperationJournalExporter(
     private val outputDirectory: () -> Path = ::defaultExportDirectory,
     private val clock: () -> Long = System::currentTimeMillis,
     private val sensitivePaths: () -> List<String> = ::defaultSensitivePaths,
+    private val writeFile: (Path, String) -> Unit = ::createNewUtf8ExportFile,
 ) : OperationJournalExporter {
     override suspend fun export(entries: List<OperationJournalEntry>): JournalExportResult =
         withContext(Dispatchers.IO) {
@@ -23,14 +22,15 @@ internal class JvmOperationJournalExporter(
             val directory = outputDirectory().toAbsolutePath().normalize()
             Files.createDirectories(directory)
             val timestamp = FILE_TIMESTAMP_FORMAT.format(Instant.ofEpochMilli(clock()).atZone(ZoneId.systemDefault()))
-            val destination = uniqueDestination(directory, "zephyr-operation-journal-$timestamp", ".csv")
-            Files.writeString(
-                destination,
-                entries.toCsv(sensitivePaths()),
-                StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE,
-            )
+            val content = entries.toCsv(sensitivePaths())
+            val destination =
+                writeUniqueExportFile(
+                    directory = directory,
+                    stem = "zephyr-operation-journal-$timestamp",
+                    extension = ".csv",
+                    content = content,
+                    writeFile = writeFile,
+                )
             JournalExportResult(destination.toString(), entries.size)
         }
 }
@@ -49,20 +49,6 @@ private fun defaultExportDirectory(): Path {
 }
 
 private fun defaultSensitivePaths(): List<String> = defaultSensitiveExportPaths()
-
-private fun uniqueDestination(
-    directory: Path,
-    stem: String,
-    extension: String,
-): Path {
-    var destination = directory.resolve("$stem$extension")
-    var suffix = 2
-    while (Files.exists(destination)) {
-        destination = directory.resolve("$stem-$suffix$extension")
-        suffix += 1
-    }
-    return destination
-}
 
 private fun List<OperationJournalEntry>.toCsv(sensitivePaths: List<String>): String =
     buildString {
@@ -86,7 +72,16 @@ private fun List<OperationJournalEntry>.toCsv(sensitivePaths: List<String>): Str
         }
     }
 
-private fun String.csvField(): String = "\"${replace("\"", "\"\"")}\""
+private fun String.csvField(): String {
+    val neutralized =
+        if (isNotEmpty() && first() in CSV_FORMULA_PREFIXES) {
+            "'$this"
+        } else {
+            this
+        }
+    return "\"${neutralized.replace("\"", "\"\"")}\""
+}
 
+private val CSV_FORMULA_PREFIXES = setOf('=', '+', '-', '@', '\t', '\r')
 private val FILE_TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
 private val DISPLAY_TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")

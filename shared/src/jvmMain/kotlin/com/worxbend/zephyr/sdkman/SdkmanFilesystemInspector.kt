@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.sdkman
 
+import kotlinx.coroutines.CancellationException
 import okio.FileSystem
 import okio.Path
 
@@ -13,19 +14,27 @@ internal class SdkmanFilesystemInspector(
     private val home: Path,
 ) {
     fun safeRoot(): Boolean =
-        runCatching {
+        try {
             fileSystem.canonicalize(home) == home && ordinaryDirectory(home / "candidates")
-        }.getOrDefault(false)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            false
+        }
 
     fun safeCandidate(candidate: String): Boolean =
-        runCatching {
+        try {
             if (!safeRoot()) return false
             val metadata = fileSystem.metadataOrNull(home / "candidates" / candidate)
             metadata == null || (metadata.isDirectory && metadata.symlinkTarget == null)
-        }.getOrDefault(false)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            false
+        }
 
     fun versionState(path: Path): PathPostcondition =
-        runCatching {
+        try {
             val candidatePath = path.parent ?: return PathPostcondition.Indeterminate
             if (candidatePath.parent != home / "candidates" || !safeCandidate(candidatePath.name)) {
                 return PathPostcondition.Indeterminate
@@ -36,7 +45,11 @@ internal class SdkmanFilesystemInspector(
             } else {
                 PathPostcondition.Indeterminate
             }
-        }.getOrDefault(PathPostcondition.Indeterminate)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            PathPostcondition.Indeterminate
+        }
 
     private fun ordinaryDirectory(path: Path): Boolean =
         fileSystem.metadataOrNull(path)?.let {

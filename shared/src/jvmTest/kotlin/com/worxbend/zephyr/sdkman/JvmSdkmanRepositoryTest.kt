@@ -7,22 +7,29 @@ import com.worxbend.zephyr.domain.ConnectivityRouteKind
 import com.worxbend.zephyr.domain.ConnectivityState
 import com.worxbend.zephyr.domain.DiskImpactKind
 import com.worxbend.zephyr.domain.EstimateConfidence
+import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.IntegrityCheckId
 import com.worxbend.zephyr.domain.IntegrityStatus
 import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageCleanupDisposition
 import com.worxbend.zephyr.domain.StorageMeasurement
 import com.worxbend.zephyr.domain.StorageUnknownReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import okio.FileMetadata
 import okio.FileSystem
+import okio.ForwardingFileSystem
 import okio.Path
 import okio.Path.Companion.toPath
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -534,6 +541,235 @@ class JvmSdkmanRepositoryTest {
                 assertEquals(CommandOutcomeStatus.Applied, changedDefault.status)
                 assertEquals(CommandOutcomeStatus.Applied, removedPrevious.status)
                 assertFalse(FileSystem.SYSTEM.exists(home / "candidates" / "java" / "21.0.5-tem"))
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun timedOutMutationsAndMetadataRefreshReturnIndeterminate() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-timeout-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val partialRunner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult {
+                            if (command is SdkmanCommand.Install && command.version == "25.0.1-tem") {
+                                // Simulate partial directory creation before timeout.
+                                FileSystem.SYSTEM.createDirectories(home / "candidates" / command.candidate / command.version)
+                            }
+                            return SdkmanCommandResult(
+                                exitCode = 124,
+                                stdout = "",
+                                stderr = "timed out",
+                                timedOut = true,
+                            )
+                        }
+                    }
+                val repository = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { partialRunner }
+
+                val partialInstall = repository.install("java", "25.0.1-tem")
+                val absentInstall = repository.install("java", "26.0.1-tem")
+                val refresh = repository.refreshCandidateMetadata()
+
+                assertFalse(partialInstall.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, partialInstall.status)
+                assertFalse(absentInstall.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, absentInstall.status)
+                assertFalse(refresh.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, refresh.status)
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun redactsSensitivePathsAndCredentialsInCatalogSelfUpdateAndToOutcome() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-redact-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val secretLeak =
+                    "Error under /home/customer-private/secret/sdkman; home=$home/candidates/java; Authorization: Bearer super-secret-token"
+                val leakingRunner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            when (command) {
+                                SdkmanCommand.ListCandidates -> {
+                                    SdkmanCommandResult(exitCode = 1, stdout = "", stderr = secretLeak)
+                                }
+
+                                SdkmanCommand.SelfUpdate -> {
+                                    SdkmanCommandResult(exitCode = 1, stdout = "", stderr = secretLeak)
+                                }
+
+                                SdkmanCommand.UpdateCandidateMetadata -> {
+                                    SdkmanCommandResult(exitCode = 1, stdout = "", stderr = secretLeak)
+                                }
+
+                                else -> {
+                                    SdkmanCommandResult(exitCode = 0, stdout = "", stderr = "")
+                                }
+                            }
+                    }
+                val repository = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { leakingRunner }
+                repository.detect()
+
+                val catalogFailure = assertFailsWith<IllegalStateException> { repository.catalog(refreshMetadata = false) }
+                val selfUpdateResult = assertIs<SdkmanSelfUpdateStatus.Failed>(repository.selfUpdate())
+                val metadataResult = repository.refreshCandidateMetadata()
+
+                for (message in listOf(catalogFailure.message.orEmpty(), selfUpdateResult.message, metadataResult.message)) {
+                    assertFalse("customer-private" in message, message)
+                    assertFalse("super-secret-token" in message, message)
+                    assertFalse(home.toString() in message, message)
+                    assertTrue("<redacted-path>" in message, message)
+                    assertTrue("<redacted-credentials>" in message, message)
+                }
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun detectRejectsSymlinkedInitScript() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-init-link-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val outside = home / "outside-init.sh"
+                FileSystem.SYSTEM.write(outside) { writeUtf8("# external script") }
+                FileSystem.SYSTEM.delete(home / "bin" / "sdkman-init.sh")
+                FileSystem.SYSTEM.createSymlink(home / "bin" / "sdkman-init.sh", outside)
+                val repository = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { RecordingRunner() }
+
+                val status = repository.detect()
+
+                assertFalse(status.isInstalled)
+                assertTrue(status.reason.orEmpty().contains("Unsafe SDKMAN init script"))
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun measureStorageDirectoryReportsUnreadableOnIoException() {
+        val root = sdkmanTestDirectory("zephyr-storage-io-").toString().toPath()
+        try {
+            FileSystem.SYSTEM.write(root / "file.bin") { writeByte(1) }
+            val failingRootFs =
+                object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                    override fun metadataOrNull(path: Path): FileMetadata? {
+                        if (path == root) throw IOException("permission denied")
+                        return super.metadataOrNull(path)
+                    }
+                }
+            val failingChildFs =
+                object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                    override fun metadataOrNull(path: Path): FileMetadata? {
+                        if (path == root / "file.bin") throw IOException("permission denied")
+                        return super.metadataOrNull(path)
+                    }
+                }
+
+            assertEquals(
+                StorageMeasurement.Unknown(StorageUnknownReason.Unreadable),
+                measureStorageDirectory(failingRootFs, root),
+            )
+            assertEquals(
+                StorageMeasurement.Unknown(StorageUnknownReason.Unreadable),
+                measureStorageDirectory(failingChildFs, root),
+            )
+        } finally {
+            FileSystem.SYSTEM.deleteRecursively(root, mustExist = false)
+        }
+    }
+
+    @Test
+    fun preferencesProtectedVersionStoreSkipsBlankLinesAndRejectsCorruptEntries() {
+        val preferences = SdkmanMemoryPreferences()
+        preferences.put(
+            "protected-versions",
+            "\n  \njava\t21.0.5-tem\ncorrupt-without-tab\ngradle\t8.14\textra\n../bad\t1.0\ngradle\t9.0.0\n",
+        )
+        assertEquals(
+            setOf(
+                ProtectedVersion("java", "21.0.5-tem"),
+                ProtectedVersion("gradle", "9.0.0"),
+            ),
+            PreferencesProtectedVersionStore(preferences).load(),
+        )
+    }
+
+    @Test
+    fun setVersionProtectedHandlesLoadFailureAndRethrowsCancellation() =
+        runBlocking {
+            val failingLoadStore =
+                object : ProtectedVersionStore {
+                    override fun load(): Set<ProtectedVersion> = throw IllegalStateException("backing store unavailable")
+
+                    override fun save(versions: Set<ProtectedVersion>) = Unit
+                }
+            val cancellingStore =
+                object : ProtectedVersionStore {
+                    override fun load(): Set<ProtectedVersion> = throw CancellationException("cancelled")
+
+                    override fun save(versions: Set<ProtectedVersion>) = Unit
+                }
+
+            val failedOutcome =
+                JvmSdkmanRepository(FileSystem.SYSTEM, protectedVersionStore = failingLoadStore) { RecordingRunner() }
+                    .setVersionProtected("java", "21.0.5-tem", true)
+            assertFalse(failedOutcome.success)
+
+            assertFailsWith<CancellationException> {
+                JvmSdkmanRepository(FileSystem.SYSTEM, protectedVersionStore = cancellingStore) { RecordingRunner() }
+                    .setVersionProtected("java", "21.0.5-tem", true)
+            }
+            Unit
+        }
+
+    @Test
+    fun batchInstallEstimateMemoizesPerCandidateSiblingScans() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-memo-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                FileSystem.SYSTEM.write(home / "candidates" / "java" / "17.0.1-tem" / "runtime.bin") { write(ByteArray(1_024)) }
+                FileSystem.SYSTEM.write(home / "candidates" / "java" / "21.0.5-tem" / "runtime.bin") { write(ByteArray(3_072)) }
+                val versionListCalls = AtomicInteger(0)
+                val countingFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun list(dir: Path): List<Path> {
+                            if (dir == home / "candidates" / "java" / "17.0.1-tem") {
+                                versionListCalls.incrementAndGet()
+                            }
+                            return super.list(dir)
+                        }
+                    }
+                val repository = JvmSdkmanRepository(countingFs, { home }) { RecordingRunner() }
+
+                val estimate =
+                    repository.estimateDiskImpact(
+                        SdkmanTransaction.BatchInstall(
+                            listOf(
+                                InstallTarget("java", "25.0.1-tem"),
+                                InstallTarget("java", "25.0.2-tem"),
+                                InstallTarget("java", "25.0.3-tem"),
+                            ),
+                        ),
+                    )
+
+                assertEquals(DiskImpactKind.Required, estimate.kind)
+                assertEquals(6_144L, estimate.bytes)
+                assertEquals(1, versionListCalls.get())
             } finally {
                 FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
             }

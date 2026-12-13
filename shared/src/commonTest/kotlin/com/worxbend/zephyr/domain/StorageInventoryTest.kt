@@ -2,6 +2,7 @@ package com.worxbend.zephyr.domain
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -71,6 +72,22 @@ class StorageInventoryTest {
         assertFalse(default.cleanupDisposition.eligible)
         assertTrue(localOnly.cleanupDisposition.eligible)
         assertTrue(optional.cleanupDisposition.eligible)
+
+        val defaultAndProtected =
+            entry(
+                candidate = "java",
+                version = "21-tem",
+                measurement = StorageMeasurement.Exact(1),
+                isDefault = true,
+                isProtected = true,
+            )
+        assertEquals(StorageCleanupDisposition.BlockedDefault, defaultAndProtected.cleanupDisposition)
+    }
+
+    @Test
+    fun rejectsNegativeStorageTotals() {
+        assertFailsWith<IllegalArgumentException> { StorageTotal(knownBytes = -1, unknownEntries = 0) }
+        assertFailsWith<IllegalArgumentException> { StorageTotal(knownBytes = 0, unknownEntries = -1) }
     }
 
     private fun entry(

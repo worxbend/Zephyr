@@ -1,6 +1,8 @@
 package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.logging.ZephyrLogger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.prefs.Preferences
 
 interface ProtectedVersionStore {
@@ -12,27 +14,44 @@ interface ProtectedVersionStore {
 internal class InMemoryProtectedVersionStore(
     initial: Set<ProtectedVersion> = emptySet(),
 ) : ProtectedVersionStore {
-    private var versions = initial
+    private val versions = AtomicReference(initial.toSet())
 
-    override fun load(): Set<ProtectedVersion> = versions
+    override fun load(): Set<ProtectedVersion> = versions.get()
 
     override fun save(versions: Set<ProtectedVersion>) {
-        this.versions = versions
+        this.versions.set(versions.toSet())
     }
 }
 
 internal class PreferencesProtectedVersionStore(
     private val preferences: Preferences = Preferences.userNodeForPackage(PreferencesProtectedVersionStore::class.java),
 ) : ProtectedVersionStore {
-    override fun load(): Set<ProtectedVersion> =
-        preferences
-            .get(PROTECTED_VERSIONS_KEY, "")
-            .lineSequence()
-            .mapNotNull { line ->
-                val candidate = line.substringBefore('\t', missingDelimiterValue = "")
-                val version = line.substringAfter('\t', missingDelimiterValue = "")
-                runCatching { ProtectedVersion(candidate, version) }.getOrNull()
-            }.toSet()
+    override fun load(): Set<ProtectedVersion> {
+        var ignoredCount = 0
+        val loaded =
+            preferences
+                .get(PROTECTED_VERSIONS_KEY, "")
+                .lineSequence()
+                .filter(String::isNotBlank)
+                .mapNotNull { line ->
+                    val fields = line.split('\t')
+                    if (fields.size != 2) {
+                        ignoredCount += 1
+                        return@mapNotNull null
+                    }
+                    try {
+                        ProtectedVersion(fields[0], fields[1])
+                    } catch (_: IllegalArgumentException) {
+                        ignoredCount += 1
+                        null
+                    }
+                }.toSet()
+        if (ignoredCount > 0) {
+            val noun = if (ignoredCount == 1) "entry" else "entries"
+            ZephyrLogger.warn("Ignored $ignoredCount corrupt protected version $noun in preferences.")
+        }
+        return loaded
+    }
 
     override fun save(versions: Set<ProtectedVersion>) {
         val serialized =

@@ -1,21 +1,15 @@
 package com.worxbend.zephyr
 
-import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -28,13 +22,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.data.TerminalLaunchResult
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.RemoteEvidenceState
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.domain.toJavaVersion
@@ -53,6 +48,10 @@ internal fun CandidateDetailScreen(
 ) {
     val candidate =
         state.selectedCandidate?.takeIf { it.name == candidateName } ?: state.candidates.firstOrNull { it.name == candidateName }
+    val cleanupVersions =
+        remember(state.localOnlyScanProgress, state.protectedVersions, candidate) {
+            candidate?.let { trustedCleanupVersions(state, it).toSet() }.orEmpty()
+        }
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle(
             candidate?.displayName ?: displayNameFor(candidateName),
@@ -73,7 +72,7 @@ internal fun CandidateDetailScreen(
                     candidate?.let {
                         Badge(
                             it.remoteEvidence.label,
-                            if (it.remoteEvidence == com.worxbend.zephyr.domain.RemoteEvidenceState.LiveComplete) {
+                            if (it.remoteEvidence == RemoteEvidenceState.LiveComplete) {
                                 BadgeTone.Success
                             } else {
                                 BadgeTone.Warning
@@ -86,7 +85,7 @@ internal fun CandidateDetailScreen(
                 }
             }
         }
-        if (candidate == null || (state.detailLoadingCandidate == candidateName && state.selectedCandidate == null)) {
+        if (candidate == null || (state.detailLoadingCandidate == candidateName && state.selectedCandidate?.name != candidateName)) {
             ZephyrProgressIndicator()
         } else if (jdk) {
             JdkDetailVersions(
@@ -96,7 +95,7 @@ internal fun CandidateDetailScreen(
                 actions,
                 onClean,
                 onUninstall,
-                trustedCleanupVersions(state, candidate).toSet(),
+                cleanupVersions,
             )
         } else {
             VersionList(
@@ -106,7 +105,7 @@ internal fun CandidateDetailScreen(
                 actions,
                 onClean,
                 onUninstall,
-                trustedCleanupVersions(state, candidate).toSet(),
+                cleanupVersions,
             )
         }
     }
@@ -124,11 +123,14 @@ private fun JdkDetailVersions(
 ) {
     var grouping by remember { mutableStateOf(JavaVersionGrouping.FeatureVersion) }
     var query by remember { mutableStateOf("") }
+    val allJavaVersions =
+        remember(candidate.installedVersions) {
+            candidate.installedVersions.map { it.toJavaVersion() }
+        }
     val groups =
-        candidate.installedVersions
-            .map { it.toJavaVersion() }
-            .filterByQuery(query)
-            .groupBy(grouping)
+        remember(allJavaVersions, query, grouping) {
+            allJavaVersions.filterByQuery(query).groupBy(grouping)
+        }
     val updateTargets = remember(candidate.installedVersions) { candidate.installedVersions.updateTargets() }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (candidate.installedVersions.size > 3) {
@@ -159,40 +161,31 @@ private fun JdkDetailVersions(
         )
         return
     }
-    val listState = rememberLazyListState()
-    Box(Modifier.fillMaxSize()) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().padding(end = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            groups.forEach { (title, group) ->
-                item { ZephyrSectionHeading(title) }
-                items(group) { java ->
-                    VersionRow(
-                        candidateName = candidate.name,
-                        version =
-                            CandidateVersion(
-                                java.identifier,
-                                java.isInstalled,
-                                java.isDefault,
-                                java.remoteAvailability,
-                            ),
-                        updateTargets = updateTargets,
-                        actions = actions,
-                        sdkmanHome = sdkmanHome,
-                        isProtected = ProtectedVersion(candidate.name, java.identifier) in protectedVersions,
-                        cleanupEligible = java.identifier in cleanupVersions,
-                        onClean = onClean,
-                        onUninstall = onUninstall,
-                    )
-                }
+    ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
+        groups.forEach { (title, group) ->
+            if (title.isNotBlank()) {
+                item(key = "header:$title") { ZephyrSectionHeading(title) }
+            }
+            items(group, key = { it.identifier }) { java ->
+                VersionRow(
+                    candidateName = candidate.name,
+                    version =
+                        CandidateVersion(
+                            java.identifier,
+                            java.isInstalled,
+                            java.isDefault,
+                            java.remoteAvailability,
+                        ),
+                    updateTargets = updateTargets,
+                    actions = actions,
+                    sdkmanHome = sdkmanHome,
+                    isProtected = ProtectedVersion(candidate.name, java.identifier) in protectedVersions,
+                    cleanupEligible = java.identifier in cleanupVersions,
+                    onClean = onClean,
+                    onUninstall = onUninstall,
+                )
             }
         }
-        VerticalScrollbar(
-            adapter = rememberScrollbarAdapter(listState),
-            modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
-        )
     }
 }
 
@@ -208,8 +201,12 @@ private fun VersionList(
 ) {
     var query by remember { mutableStateOf("") }
     val versions =
-        candidate.installedVersions.filter { version ->
-            query.isBlank() || version.version.contains(query, ignoreCase = true) || statusText(version).contains(query, ignoreCase = true)
+        remember(candidate.installedVersions, query) {
+            candidate.installedVersions.filter { version ->
+                query.isBlank() ||
+                    version.version.contains(query, ignoreCase = true) ||
+                    statusText(version).contains(query, ignoreCase = true)
+            }
         }
     val updateTargets = remember(candidate.installedVersions) { candidate.installedVersions.updateTargets() }
     if (candidate.installedVersions.size > 3) {
@@ -233,31 +230,20 @@ private fun VersionList(
         )
         return
     }
-    val listState = rememberLazyListState()
-    Box(Modifier.fillMaxSize()) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize().padding(end = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            items(versions, key = { it.version }) { version ->
-                VersionRow(
-                    candidateName = candidate.name,
-                    version = version,
-                    updateTargets = updateTargets,
-                    actions = actions,
-                    sdkmanHome = sdkmanHome,
-                    isProtected = ProtectedVersion(candidate.name, version.version) in protectedVersions,
-                    onClean = onClean,
-                    onUninstall = onUninstall,
-                    cleanupEligible = version.version in cleanupVersions,
-                )
-            }
+    ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
+        items(versions, key = { it.version }) { version ->
+            VersionRow(
+                candidateName = candidate.name,
+                version = version,
+                updateTargets = updateTargets,
+                actions = actions,
+                sdkmanHome = sdkmanHome,
+                isProtected = ProtectedVersion(candidate.name, version.version) in protectedVersions,
+                onClean = onClean,
+                onUninstall = onUninstall,
+                cleanupEligible = version.version in cleanupVersions,
+            )
         }
-        VerticalScrollbar(
-            adapter = rememberScrollbarAdapter(listState),
-            modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
-        )
     }
 }
 
@@ -274,62 +260,66 @@ internal fun VersionRow(
     cleanupEligible: Boolean,
 ) {
     var updateMenuOpen by remember { mutableStateOf(false) }
-    var terminalMessage by remember(candidateName, version.version) { mutableStateOf<String?>(null) }
+    var terminalResult by remember(candidateName, version.version) { mutableStateOf<TerminalLaunchResult?>(null) }
     val clipboard = LocalAppServices.current.clipboardService
     val terminalLauncher = LocalAppServices.current.terminalLauncher
+    val policy =
+        remember(version, updateTargets, sdkmanHome, isProtected, cleanupEligible) {
+            versionActionPolicy(version, updateTargets, sdkmanHome, isProtected, cleanupEligible)
+        }
     val openTerminal = {
-        terminalMessage =
+        terminalResult =
             if (sdkmanHome.isNullOrBlank()) {
-                "SDKMAN home is unavailable."
+                TerminalLaunchResult(launched = false, message = "SDKMAN home is unavailable.")
             } else {
-                terminalLauncher.launch(sdkmanHome, candidateName, version.version).message
+                terminalLauncher.launch(sdkmanHome, candidateName, version.version)
             }
     }
     ContextActionArea(
         actions =
             buildList {
                 add(ContextAction("Copy version") { clipboard.copy(version.version) })
-                if (!version.isInstalled && version.isRemoteAvailable) {
+                if (policy.canInstall) {
                     add(
                         ContextAction("Install") {
                             actions.review(SdkmanTransaction.Install(candidateName, version.version))
                         },
                     )
                 }
-                if (version.isInstalled && !version.isDefault) {
+                if (policy.canMakeDefault) {
                     add(
                         ContextAction("Make default") {
                             actions.review(SdkmanTransaction.SetDefault(candidateName, version.version))
                         },
                     )
-                    if (!version.isConfirmedLocalOnly && !isProtected) {
-                        add(ContextAction("Uninstall") { onUninstall(candidateName, version.version) })
-                    }
                 }
-                if (version.isInstalled) {
+                if (policy.canUninstall) {
+                    add(ContextAction("Uninstall") { onUninstall(candidateName, version.version) })
+                }
+                if (policy.canOpenTerminal) {
                     add(
                         ContextAction(
                             label = "Open activated terminal",
-                            enabled = !sdkmanHome.isNullOrBlank(),
+                            enabled = policy.terminalEnabled,
                             onClick = openTerminal,
                         ),
                     )
+                }
+                if (policy.canToggleProtection) {
                     add(
-                        ContextAction(if (isProtected) "Unpin" else "Protect") {
+                        ContextAction(policy.protectLabel) {
                             actions.protect(candidateName, version.version, !isProtected)
                         },
                     )
                 }
-                if (version.isInstalled && version.isConfirmedLocalOnly) {
-                    updateTargets.forEach { target ->
-                        add(
-                            ContextAction("Install update ${target.version}") {
-                                actions.review(SdkmanTransaction.Install(candidateName, target.version))
-                            },
-                        )
-                    }
+                policy.availableUpdates.forEach { target ->
+                    add(
+                        ContextAction("Install update ${target.version}") {
+                            actions.review(SdkmanTransaction.Install(candidateName, target.version))
+                        },
+                    )
                 }
-                if (cleanupEligible) {
+                if (policy.canClean) {
                     add(ContextAction("Clean") { onClean(candidateName, listOf(version.version)) })
                 }
             },
@@ -351,27 +341,32 @@ internal fun VersionRow(
                             }
                             if (isProtected) Badge("Protected", BadgeTone.Primary)
                         }
-                        terminalMessage?.let {
+                        terminalResult?.let { result ->
                             Text(
-                                it,
+                                result.message,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color =
+                                    if (result.launched) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    },
                             )
                         }
                     }
                 },
             ) {
                 CopyTextButton(version.version, "Copy version")
-                if (version.isInstalled) {
+                if (policy.canOpenTerminal) {
                     TextButton(
                         onClick = openTerminal,
-                        enabled = !sdkmanHome.isNullOrBlank(),
+                        enabled = policy.terminalEnabled,
                         modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight),
                     ) {
                         Text("Terminal")
                     }
                 }
-                if (!version.isInstalled && version.isRemoteAvailable) {
+                if (policy.canInstall) {
                     FilledTonalButton(
                         onClick = { actions.review(SdkmanTransaction.Install(candidateName, version.version)) },
                         modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight),
@@ -379,7 +374,7 @@ internal fun VersionRow(
                         Text("Install")
                     }
                 }
-                if (version.isInstalled && !version.isDefault) {
+                if (policy.canMakeDefault) {
                     FilledTonalButton(
                         onClick = { actions.review(SdkmanTransaction.SetDefault(candidateName, version.version)) },
                         modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight),
@@ -387,42 +382,40 @@ internal fun VersionRow(
                         Text("Make default")
                     }
                 }
-                if (version.isInstalled) {
+                if (policy.canToggleProtection) {
                     TextButton(
                         onClick = { actions.protect(candidateName, version.version, !isProtected) },
                         modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight),
                     ) {
-                        Text(if (isProtected) "Unpin" else "Protect")
+                        Text(policy.protectLabel)
                     }
                 }
-                if (version.isInstalled && version.isConfirmedLocalOnly) {
-                    if (updateTargets.isNotEmpty()) {
-                        Box {
-                            OutlinedButton(onClick = {
-                                updateMenuOpen = true
-                            }, modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight)) { Text("Update") }
-                            DropdownMenu(expanded = updateMenuOpen, onDismissRequest = { updateMenuOpen = false }) {
-                                updateTargets.forEach { target ->
-                                    DropdownMenuItem(
-                                        text = { Text(target.version) },
-                                        onClick = {
-                                            updateMenuOpen = false
-                                            actions.review(SdkmanTransaction.Install(candidateName, target.version))
-                                        },
-                                    )
-                                }
+                if (policy.availableUpdates.isNotEmpty()) {
+                    Box {
+                        OutlinedButton(onClick = {
+                            updateMenuOpen = true
+                        }, modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight)) { Text("Update") }
+                        DropdownMenu(expanded = updateMenuOpen, onDismissRequest = { updateMenuOpen = false }) {
+                            policy.availableUpdates.forEach { target ->
+                                DropdownMenuItem(
+                                    text = { Text(target.version) },
+                                    onClick = {
+                                        updateMenuOpen = false
+                                        actions.review(SdkmanTransaction.Install(candidateName, target.version))
+                                    },
+                                )
                             }
                         }
                     }
                 }
-                if (version.isInstalled && !version.isDefault && !version.isConfirmedLocalOnly && !isProtected) {
+                if (policy.canUninstall) {
                     OutlinedButton(onClick = {
                         onUninstall(candidateName, version.version)
                     }, modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight)) {
                         Text("Uninstall")
                     }
                 }
-                if (cleanupEligible) {
+                if (policy.canClean) {
                     ZephyrDestructiveButton(
                         label = "Clean",
                         onClick = { onClean(candidateName, listOf(version.version)) },
@@ -433,3 +426,34 @@ internal fun VersionRow(
         }
     }
 }
+
+private data class VersionActionPolicy(
+    val canInstall: Boolean,
+    val canMakeDefault: Boolean,
+    val canOpenTerminal: Boolean,
+    val terminalEnabled: Boolean,
+    val canToggleProtection: Boolean,
+    val protectLabel: String,
+    val availableUpdates: List<CandidateVersion>,
+    val canUninstall: Boolean,
+    val canClean: Boolean,
+)
+
+private fun versionActionPolicy(
+    version: CandidateVersion,
+    updateTargets: List<CandidateVersion>,
+    sdkmanHome: String?,
+    isProtected: Boolean,
+    cleanupEligible: Boolean,
+): VersionActionPolicy =
+    VersionActionPolicy(
+        canInstall = !version.isInstalled && version.isRemoteAvailable,
+        canMakeDefault = version.isInstalled && !version.isDefault,
+        canOpenTerminal = version.isInstalled,
+        terminalEnabled = !sdkmanHome.isNullOrBlank(),
+        canToggleProtection = version.isInstalled,
+        protectLabel = if (isProtected) "Unpin" else "Protect",
+        availableUpdates = if (version.isInstalled && version.isConfirmedLocalOnly) updateTargets else emptyList(),
+        canUninstall = version.isInstalled && !version.isDefault && !version.isConfirmedLocalOnly && !isProtected,
+        canClean = cleanupEligible,
+    )

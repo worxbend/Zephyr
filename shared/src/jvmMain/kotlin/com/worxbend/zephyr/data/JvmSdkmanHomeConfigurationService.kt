@@ -3,6 +3,8 @@ package com.worxbend.zephyr.data
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
 import java.util.prefs.Preferences
@@ -36,16 +38,19 @@ internal class JvmSdkmanHomeConfigurationService(
             SdkmanHomeSelectionResult(true, message = "Custom SDKMAN home cleared. Restart Zephyr to use automatic discovery.")
         }
 
-    internal fun resolveHome(): Path =
+    internal fun resolveHome(
+        environmentSdkmanDir: String? = System.getenv("SDKMAN_DIR"),
+        userHome: String = System.getProperty("user.home"),
+    ): Path =
         configuredHome()
-            ?: System.getenv("SDKMAN_DIR")?.takeIf(String::isNotBlank)?.let(Path::of)
-            ?: Path.of(System.getProperty("user.home"), ".sdkman")
+            ?: environmentSdkmanDir?.takeIf(String::isNotBlank)?.let(::parsePathOrNull)
+            ?: Path.of(userHome, ".sdkman")
 
     private fun configuredHome(): Path? =
         preferences
             .get(HOME_KEY, "")
             .takeIf(String::isNotBlank)
-            ?.let(Path::of)
+            ?.let(::parsePathOrNull)
             ?.toAbsolutePath()
             ?.normalize()
 
@@ -54,17 +59,43 @@ internal class JvmSdkmanHomeConfigurationService(
     }
 }
 
-internal fun validateSdkmanHome(path: Path): String? =
-    when {
+private fun parsePathOrNull(raw: String): Path? =
+    try {
+        Path.of(raw)
+    } catch (_: InvalidPathException) {
+        null
+    }
+
+internal fun validateSdkmanHome(path: Path): String? {
+    val bin = path.resolve("bin")
+    val initScript = bin.resolve("sdkman-init.sh")
+    val candidates = path.resolve("candidates")
+    return when {
         !Files.isDirectory(path) -> {
             "The selected path is not a directory."
         }
 
-        !Files.isRegularFile(path.resolve("bin").resolve("sdkman-init.sh")) -> {
+        Files.isSymbolicLink(bin) -> {
+            "The selected SDKMAN bin directory must not be a symbolic link."
+        }
+
+        !Files.isDirectory(bin, LinkOption.NOFOLLOW_LINKS) -> {
             "The selected directory does not contain bin/sdkman-init.sh."
         }
 
-        !Files.isDirectory(path.resolve("candidates")) -> {
+        Files.isSymbolicLink(initScript) -> {
+            "The selected bin/sdkman-init.sh must not be a symbolic link."
+        }
+
+        !Files.isRegularFile(initScript, LinkOption.NOFOLLOW_LINKS) -> {
+            "The selected directory does not contain bin/sdkman-init.sh."
+        }
+
+        Files.isSymbolicLink(candidates) -> {
+            "The selected SDKMAN candidates directory must not be a symbolic link."
+        }
+
+        !Files.isDirectory(candidates, LinkOption.NOFOLLOW_LINKS) -> {
             "The selected directory does not contain a candidates directory."
         }
 
@@ -72,6 +103,7 @@ internal fun validateSdkmanHome(path: Path): String? =
             null
         }
     }
+}
 
 private fun chooseSdkmanDirectory(): Path? =
     sdkmanHomeOnEdt {

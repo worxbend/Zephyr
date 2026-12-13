@@ -5,7 +5,9 @@ import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -156,5 +158,67 @@ class JvmActivityStoreTest {
                 parseActivityLedger("ZEPHYR_ACTIVITY_CENTER\t99\n")
             }.exceptionOrNull()
         assertTrue(failure is IllegalArgumentException)
+    }
+
+    @Test
+    fun rejectsMalformedRowsInsteadOfSilentlyDroppingThemAndPreservesOriginalOnSave() =
+        runBlocking {
+            val directory = Files.createTempDirectory("zephyr-activity-corrupt-")
+            try {
+                val destination = directory.resolve("activity.ledger")
+                val valid =
+                    renderActivityLedger(
+                        listOf(ActivityEvent(1, 100, ActivitySeverity.Info, "Installed Java")),
+                    )
+                val damaged = valid + "2\t200\tUNKNOWN_SEVERITY\tfalse\t\tZm9v\n"
+                Files.writeString(destination, damaged)
+
+                val store = JvmActivityStore(destination, sensitivePaths = { emptyList() })
+                assertFailsWith<IllegalArgumentException> { store.load() }
+                assertFailsWith<IllegalArgumentException> { store.save(emptyList()) }
+                assertEquals(damaged, Files.readString(destination))
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun unsupportedAndUnreadableLedgersBlockFreshSaveAndStayPoisoned() =
+        runBlocking {
+            val directory = Files.createTempDirectory("zephyr-activity-preserve-")
+            try {
+                val futurePath = directory.resolve("future.ledger")
+                val futureContent = "ZEPHYR_ACTIVITY_CENTER\t99\n"
+                Files.writeString(futurePath, futureContent)
+                assertFailsWith<IllegalArgumentException> {
+                    JvmActivityStore(futurePath, sensitivePaths = { emptyList() }).save(emptyList())
+                }
+                assertEquals(futureContent, Files.readString(futurePath))
+
+                val invalidUtf8Path = directory.resolve("bad-utf8.ledger")
+                val badBytes = byteArrayOf(0xc3.toByte(), 0x28)
+                Files.write(invalidUtf8Path, badBytes)
+                val poisoned = JvmActivityStore(invalidUtf8Path, sensitivePaths = { emptyList() })
+                assertFailsWith<Exception> { poisoned.load() }
+                assertFailsWith<Exception> { poisoned.save(emptyList()) }
+                assertContentEquals(badBytes, Files.readAllBytes(invalidUtf8Path))
+                Files.delete(invalidUtf8Path)
+                assertFailsWith<Exception> { poisoned.save(emptyList()) }
+                assertFalse(Files.exists(invalidUtf8Path))
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun defaultActivityStorePathFallsBackForRelativeOrInvalidXdgStateHome() {
+        val fallback = Path.of("/home/tester", ".local", "state", "zephyr", "activity-center-v1.ledger")
+        assertEquals(fallback, defaultActivityStorePath(xdgStateHome = "relative/state", userHome = "/home/tester"))
+        assertEquals(fallback, defaultActivityStorePath(xdgStateHome = "bad\u0000state", userHome = "/home/tester"))
+        assertEquals(fallback, defaultActivityStorePath(xdgStateHome = "   ", userHome = "/home/tester"))
+        assertEquals(
+            Path.of("/var/tmp/xdg-state/zephyr/activity-center-v1.ledger"),
+            defaultActivityStorePath(xdgStateHome = "/var/tmp/xdg-state", userHome = "/home/tester"),
+        )
     }
 }

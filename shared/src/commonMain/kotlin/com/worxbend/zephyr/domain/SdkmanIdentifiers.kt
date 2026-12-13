@@ -7,3 +7,7 @@ private const val MAX_VERSION_LENGTH = 256
 internal fun isValidSdkmanCandidateName(value: String): Boolean = value.matches(CANDIDATE_NAME_PATTERN)
 
 internal fun isValidSdkmanVersion(value: String): Boolean = value.length <= MAX_VERSION_LENGTH && value.matches(VERSION_PATTERN)
+
+internal fun Char.isControlCharacter(): Boolean = code < 0x20 || code == 0x7F
+
+internal fun String.containsControlCharacters(): Boolean = any(Char::isControlCharacter)

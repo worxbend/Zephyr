@@ -4,6 +4,7 @@ import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
 import okio.Path.Companion.toPath
 import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.io.path.deleteIfExists
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -123,5 +124,16 @@ class JvmCandidateMetadataCacheStoreTest {
             path.deleteIfExists()
             Files.delete(root)
         }
+    }
+
+    @Test
+    fun defaultCandidateCachePathFallsBackForRelativeOrInvalidXdgCacheHome() {
+        val fallback = Path.of("/home/tester", ".cache", "zephyr", "candidate-catalog-v1.cache")
+        assertEquals(fallback, defaultCandidateCachePath(xdgCacheHome = "relative/cache", userHome = "/home/tester"))
+        assertEquals(fallback, defaultCandidateCachePath(xdgCacheHome = "bad\u0000cache", userHome = "/home/tester"))
+        assertEquals(
+            Path.of("/var/tmp/xdg-cache/zephyr/candidate-catalog-v1.cache"),
+            defaultCandidateCachePath(xdgCacheHome = "/var/tmp/xdg-cache", userHome = "/home/tester"),
+        )
     }
 }

@@ -1,26 +1,21 @@
 package com.worxbend.zephyr
 
-import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -45,6 +40,7 @@ import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.jdkVendorKnowledge
 import com.worxbend.zephyr.domain.toJavaVersion
+import com.worxbend.zephyr.features.catalog.CatalogActions
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersions
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.CollectionViewMode
@@ -68,24 +64,26 @@ internal fun BrowseScreen(
     var query by remember { mutableStateOf("") }
     var catalogFilter by remember { mutableStateOf(CatalogFilter.All) }
     val filtered =
-        items
-            .filter { item ->
-                val matchesQuery =
-                    query.isBlank() ||
-                        item.displayName.contains(query, ignoreCase = true) ||
-                        item.name.contains(query, ignoreCase = true) ||
-                        item.description.orEmpty().contains(query, ignoreCase = true)
-                val matchesFilter =
-                    when (catalogFilter) {
-                        CatalogFilter.All -> true
-                        CatalogFilter.Installed -> item.isInstalled
-                        CatalogFilter.Available -> !item.isInstalled
-                    }
-                matchesQuery && matchesFilter
-            }.sortedWith(
-                compareByDescending<CandidateCatalogItem> { it.name in favoriteCandidates }
-                    .thenBy { it.displayName.lowercase() },
-            )
+        remember(items, query, catalogFilter, favoriteCandidates) {
+            items
+                .filter { item ->
+                    val matchesQuery =
+                        query.isBlank() ||
+                            item.displayName.contains(query, ignoreCase = true) ||
+                            item.name.contains(query, ignoreCase = true) ||
+                            item.description.orEmpty().contains(query, ignoreCase = true)
+                    val matchesFilter =
+                        when (catalogFilter) {
+                            CatalogFilter.All -> true
+                            CatalogFilter.Installed -> item.isInstalled
+                            CatalogFilter.Available -> !item.isInstalled
+                        }
+                    matchesQuery && matchesFilter
+                }.sortedWith(
+                    compareByDescending<CandidateCatalogItem> { it.name in favoriteCandidates }
+                        .thenBy { it.displayName.lowercase() },
+                )
+        }
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle(title, "$subtitle Explore ${items.size} SDKMAN package(s), then inspect available versions.")
         FlowRow(
@@ -170,7 +168,8 @@ internal fun BrowseScreen(
     onClean: (String, List<String>) -> Unit,
     onUninstall: (String, String) -> Unit,
 ) {
-    val jdkPackage = state.selectedCandidate ?: state.candidates.firstOrNull { it.name == "java" }
+    val javaCandidate = remember(state.candidates) { state.candidates.firstOrNull { it.name == "java" } }
+    val jdkPackage = state.selectedCandidate?.takeIf { it.name == "java" } ?: javaCandidate
     var query by remember { mutableStateOf("") }
     var grouping by remember { mutableStateOf(JavaVersionGrouping.FeatureVersion) }
     var statusFilter by remember { mutableStateOf(JavaVersionStatusFilter.All) }
@@ -181,7 +180,52 @@ internal fun BrowseScreen(
     var collapsedGroups by remember(grouping, query, statusFilter, providerFilter, versionSort) {
         mutableStateOf(emptySet<String>())
     }
-    val allJavaVersions = jdkPackage?.installedVersions.orEmpty().map { it.toJavaVersion() }
+    val allJavaVersions =
+        remember(jdkPackage?.installedVersions) {
+            jdkPackage?.installedVersions.orEmpty().map { it.toJavaVersion() }
+        }
+    val providers =
+        remember(allJavaVersions) {
+            allJavaVersions
+                .mapNotNull { version ->
+                    version.providerCode?.let { code -> code to (version.providerName ?: code) }
+                }.distinctBy { it.first }
+                .sortedBy { it.second }
+        }
+    val filteredVersions =
+        remember(allJavaVersions, query, statusFilter, providerFilter, versionSort) {
+            allJavaVersions.filterAndSort(
+                query = query,
+                status = statusFilter,
+                providerCode = providerFilter,
+                sort = versionSort,
+            )
+        }
+    val orderedGroups =
+        remember(filteredVersions, grouping, settings.favoriteJdkVendors) {
+            val groups = filteredVersions.groupBy(grouping)
+            if (grouping == JavaVersionGrouping.Provider) {
+                groups.entries.sortedWith(
+                    compareByDescending<Map.Entry<String, List<JavaVersion>>> { entry ->
+                        entry.value.firstOrNull()?.providerCode in settings.favoriteJdkVendors
+                    }.thenBy { it.key },
+                )
+            } else {
+                groups.entries.toList()
+            }
+        }
+    val updateTargets = remember(jdkPackage?.installedVersions) { jdkPackage?.installedVersions.orEmpty().updateTargets() }
+    val cleanupVersions =
+        remember(state.localOnlyScanProgress, state.protectedVersions, javaCandidate) {
+            javaCandidate?.let { trustedCleanupVersions(state, it).toSet() }.orEmpty()
+        }
+    val catalogActions =
+        remember(viewModel) {
+            CatalogActions(
+                viewModel::requestTransaction,
+                viewModel::setVersionProtected,
+            )
+        }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Expanded filters remain reachable without pushing the version list out of the window.
@@ -216,12 +260,6 @@ internal fun BrowseScreen(
                         onClick = { grouping = JavaVersionGrouping.Provider },
                     )
                 }
-                val providers =
-                    allJavaVersions
-                        .mapNotNull { version ->
-                            version.providerCode?.let { code -> code to (version.providerName ?: code) }
-                        }.distinctBy { it.first }
-                        .sortedBy { it.second }
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -271,7 +309,7 @@ internal fun BrowseScreen(
                         onSelected = { versionSort = it },
                     )
                     Text(
-                        "${allJavaVersions.filterAndSort(query, statusFilter, providerFilter, versionSort).size} shown",
+                        "${filteredVersions.size} shown",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -427,13 +465,6 @@ internal fun BrowseScreen(
                 return@Column
             }
 
-            val filteredVersions =
-                allJavaVersions.filterAndSort(
-                    query = query,
-                    status = statusFilter,
-                    providerCode = providerFilter,
-                    sort = versionSort,
-                )
             if (filteredVersions.isEmpty()) {
                 EmptyState(
                     "No matching JDKs",
@@ -447,98 +478,68 @@ internal fun BrowseScreen(
                 }
                 return@Column
             }
-            val groups = filteredVersions.groupBy(grouping)
-            val orderedGroups =
-                if (grouping == JavaVersionGrouping.Provider) {
-                    groups.entries.sortedWith(
-                        compareByDescending<Map.Entry<String, List<JavaVersion>>> { entry ->
-                            entry.value.firstOrNull()?.providerCode in settings.favoriteJdkVendors
-                        }.thenBy { it.key },
-                    )
-                } else {
-                    groups.entries.toList()
-                }
-            val updateTargets = remember(jdkPackage.installedVersions) { jdkPackage.installedVersions.updateTargets() }
 
-            val listState = rememberLazyListState()
-            Box(Modifier.fillMaxSize()) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize().padding(end = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    orderedGroups.forEach { (title, groupVersions) ->
-                        if (title.isNotBlank()) {
-                            item {
-                                val providerCode =
-                                    groupVersions
-                                        .firstOrNull()
-                                        ?.providerCode
-                                        .takeIf { grouping == JavaVersionGrouping.Provider }
-                                val favorite = providerCode in settings.favoriteJdkVendors
-                                AccordionHeader(
-                                    title = title,
-                                    count = groupVersions.size,
-                                    collapsed = title in collapsedGroups,
-                                    onClick = {
-                                        collapsedGroups =
-                                            if (title in collapsedGroups) {
-                                                collapsedGroups - title
-                                            } else {
-                                                collapsedGroups + title
-                                            }
+            ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
+                orderedGroups.forEach { (title, groupVersions) ->
+                    if (title.isNotBlank()) {
+                        item(key = "header:$title") {
+                            val providerCode =
+                                groupVersions
+                                    .firstOrNull()
+                                    ?.providerCode
+                                    .takeIf { grouping == JavaVersionGrouping.Provider }
+                            val favorite = providerCode in settings.favoriteJdkVendors
+                            AccordionHeader(
+                                title = title,
+                                count = groupVersions.size,
+                                collapsed = title in collapsedGroups,
+                                onClick = {
+                                    collapsedGroups =
+                                        if (title in collapsedGroups) {
+                                            collapsedGroups - title
+                                        } else {
+                                            collapsedGroups + title
+                                        }
+                                },
+                                actionLabel =
+                                    providerCode?.let {
+                                        if (favorite) "★ Favorite" else "☆ Favorite"
                                     },
-                                    actionLabel =
-                                        providerCode?.let {
-                                            if (favorite) "★ Favorite" else "☆ Favorite"
-                                        },
-                                    onAction =
-                                        providerCode?.let { code ->
-                                            {
-                                                onSettingsChange {
-                                                    it.copy(
-                                                        favoriteJdkVendors = it.favoriteJdkVendors.updated(code, !favorite),
-                                                    )
-                                                }
+                                onAction =
+                                    providerCode?.let { code ->
+                                        {
+                                            onSettingsChange {
+                                                it.copy(
+                                                    favoriteJdkVendors = it.favoriteJdkVendors.updated(code, !favorite),
+                                                )
                                             }
-                                        },
-                                )
-                            }
+                                        }
+                                    },
+                            )
                         }
-                        if (title.isBlank() || title !in collapsedGroups) {
-                            items(groupVersions, key = { it.identifier }) { java ->
-                                VersionRow(
-                                    candidateName = "java",
-                                    version =
-                                        CandidateVersion(
-                                            java.identifier,
-                                            java.isInstalled,
-                                            java.isDefault,
-                                            java.remoteAvailability,
-                                        ),
-                                    updateTargets = updateTargets,
-                                    actions =
-                                        com.worxbend.zephyr.features.catalog.CatalogActions(
-                                            viewModel::requestTransaction,
-                                            viewModel::setVersionProtected,
-                                        ),
-                                    sdkmanHome = state.sdkmanStatus.home,
-                                    isProtected = ProtectedVersion("java", java.identifier) in state.protectedVersions,
-                                    onClean = onClean,
-                                    onUninstall = onUninstall,
-                                    cleanupEligible =
-                                        state.candidates.firstOrNull { it.name == "java" }?.let {
-                                            java.identifier in trustedCleanupVersions(state, it)
-                                        } == true,
-                                )
-                            }
+                    }
+                    if (title.isBlank() || title !in collapsedGroups) {
+                        items(groupVersions, key = { it.identifier }) { java ->
+                            VersionRow(
+                                candidateName = "java",
+                                version =
+                                    CandidateVersion(
+                                        java.identifier,
+                                        java.isInstalled,
+                                        java.isDefault,
+                                        java.remoteAvailability,
+                                    ),
+                                updateTargets = updateTargets,
+                                actions = catalogActions,
+                                sdkmanHome = state.sdkmanStatus.home,
+                                isProtected = ProtectedVersion("java", java.identifier) in state.protectedVersions,
+                                onClean = onClean,
+                                onUninstall = onUninstall,
+                                cleanupEligible = java.identifier in cleanupVersions,
+                            )
                         }
                     }
                 }
-                VerticalScrollbar(
-                    adapter = rememberScrollbarAdapter(listState),
-                    modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
-                )
             }
         }
     }

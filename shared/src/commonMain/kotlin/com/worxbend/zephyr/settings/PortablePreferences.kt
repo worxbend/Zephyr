@@ -1,6 +1,8 @@
 package com.worxbend.zephyr.settings
 
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
+import com.worxbend.zephyr.domain.isValidSdkmanVersion
 
 data class PortablePreferences(
     val themePreference: ThemePreference,
@@ -104,12 +106,54 @@ fun parsePortablePreferences(content: String): PortablePreferences {
         }
 
     fun scalar(key: String) = requireNotNull(scalars[key]) { "Missing $key preference." }
-    val records = lines.drop(1).filter { '\t' in it }.map { it.split('\t').map(String::unescaped) }
-    val profiles =
-        records
-            .filter { it.first() == "profile" }
-            .groupBy { it[1] }
-            .map { (name, rows) -> ToolchainProfile(name, rows.map { InstallTarget(it[2], it[3]) }) }
+    val favoriteCandidates = linkedSetOf<String>()
+    val favoriteJdkVendors = linkedSetOf<String>()
+    val recentCandidates = mutableListOf<String>()
+    val profileTargets = linkedMapOf<String, MutableList<InstallTarget>>()
+    val savedJdkFilters = mutableListOf<SavedJdkFilter>()
+
+    for (line in lines.drop(1).filter { '\t' in it }) {
+        val rawFields = line.split('\t')
+        when (val tag = rawFields.first()) {
+            "favorite-candidate" -> {
+                require(rawFields.size == 2) { "Malformed favorite-candidate record." }
+                favoriteCandidates += rawFields[1].unescaped()
+            }
+
+            "favorite-vendor" -> {
+                require(rawFields.size == 2) { "Malformed favorite-vendor record." }
+                favoriteJdkVendors += rawFields[1].unescaped()
+            }
+
+            "recent" -> {
+                require(rawFields.size == 2) { "Malformed recent record." }
+                recentCandidates += rawFields[1].unescaped()
+            }
+
+            "profile" -> {
+                val (profileName, target) = parseProfileTarget(rawFields)
+                profileTargets.getOrPut(profileName) { mutableListOf() } += target
+            }
+
+            "filter" -> {
+                require(rawFields.size == 6) { "Malformed filter record." }
+                savedJdkFilters +=
+                    SavedJdkFilter(
+                        rawFields[1].unescaped(),
+                        rawFields[2].unescaped(),
+                        rawFields[3].unescaped(),
+                        rawFields[4].unescaped().ifBlank { null },
+                        rawFields[5].unescaped(),
+                    )
+            }
+
+            else -> {
+                throw IllegalArgumentException("Unsupported portable preferences record: $tag.")
+            }
+        }
+    }
+
+    val profiles = profileTargets.map { (name, targets) -> ToolchainProfile(name, targets) }
     return PortablePreferences(
         enumValueOf(scalar("theme")),
         enumValueOf(scalar("density")),
@@ -120,20 +164,36 @@ fun parsePortablePreferences(content: String): PortablePreferences {
         enumValueOf(scalar("operation-notifications")),
         enumValueOf(scalar("cleanup-grace")),
         scalar("show-sdkman-home").toBooleanStrict(),
-        records.filter { it.first() == "favorite-candidate" }.map { it[1] }.toSet(),
-        records.filter { it.first() == "favorite-vendor" }.map { it[1] }.toSet(),
-        records.filter { it.first() == "recent" }.map { it[1] },
+        favoriteCandidates,
+        favoriteJdkVendors,
+        recentCandidates,
         profiles,
         scalar("navigation-width").toInt().normalizedNavigationWidth(),
         enumValueOf(scalar("installed-view")),
         enumValueOf(scalar("catalog-view")),
-        records.filter { it.first() == "filter" }.map {
-            SavedJdkFilter(it[1], it[2], it[3], it[4].ifBlank { null }, it[5])
-        },
+        savedJdkFilters,
     )
 }
 
-private fun String.escaped(): String = replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+private fun parseProfileTarget(rawFields: List<String>): Pair<String, InstallTarget> {
+    require(rawFields.size == 4) { "Malformed profile record." }
+    val name = rawFields[1].unescaped()
+    val candidate = rawFields[2].unescaped()
+    val version = rawFields[3].unescaped()
+    require(name.isNotBlank()) { "Profile name must not be blank." }
+    require(name.none(::isControlCharacter)) { "Profile name cannot contain control characters." }
+    require(isValidSdkmanCandidateName(candidate)) { "Invalid profile candidate name." }
+    require(isValidSdkmanVersion(version)) { "Invalid profile version identifier." }
+    return name to InstallTarget(candidate, version)
+}
+
+private fun isControlCharacter(character: Char): Boolean = character.code < 32 || character.code == 127
+
+private fun String.escaped(): String =
+    replace("\\", "\\\\")
+        .replace("\t", "\\t")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
 
 private fun String.unescaped(): String {
     val result = StringBuilder()
@@ -144,6 +204,7 @@ private fun String.unescaped(): String {
                 when (character) {
                     't' -> '\t'
                     'n' -> '\n'
+                    'r' -> '\r'
                     else -> character
                 },
             )

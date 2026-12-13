@@ -1,0 +1,289 @@
+package com.worxbend.zephyr.application.operation
+
+import com.worxbend.zephyr.data.CommandSatisfaction
+import com.worxbend.zephyr.domain.OperationJournalEntry
+import com.worxbend.zephyr.domain.OperationStatus
+import com.worxbend.zephyr.domain.OperationStep
+import com.worxbend.zephyr.domain.OperationStepStatus
+import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.UpdateActivationTarget
+import com.worxbend.zephyr.domain.resumeTransaction
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+
+class OperationRecoveryTest {
+    @Test
+    fun reviewPreservesFailedStepAndEntryWhenUnsatisfiedOrIndeterminate() =
+        runTest {
+            val transaction = SdkmanTransaction.Install("java", "21.0.5-tem")
+            val failedEntry =
+                OperationJournalEntry(
+                    id = 1L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = 150L,
+                    status = OperationStatus.Failed,
+                    outcome = "Archive checksum verification failed.",
+                    steps =
+                        listOf(
+                            OperationStep(
+                                index = 0,
+                                command = transaction.commands.single(),
+                                status = OperationStepStatus.Failed,
+                                outcome = "Archive checksum verification failed.",
+                                completedAtEpochMillis = 150L,
+                            ),
+                        ),
+                )
+
+            listOf(CommandSatisfaction.Unsatisfied, CommandSatisfaction.Indeterminate).forEach { satisfaction ->
+                val recovery =
+                    OperationRecovery(
+                        repository = StubOperationRepository(satisfaction = mapOf(transaction.commands.single() to satisfaction)),
+                        clock = { 500L },
+                    )
+                val reviewed = recovery.reconcileForReview(failedEntry)
+                assertEquals(failedEntry, reviewed)
+                assertEquals(transaction, reviewed.resumeTransaction())
+            }
+        }
+
+    @Test
+    fun reviewPreservesFailedUnverifiableActionsWithoutDowngradingToIndeterminate() =
+        runTest {
+            listOf(SdkmanTransaction.RefreshMetadata, SdkmanTransaction.SelfUpdate).forEachIndexed { offset, transaction ->
+                val failedEntry =
+                    OperationJournalEntry(
+                        id = offset + 1L,
+                        transaction = transaction,
+                        startedAtEpochMillis = 100L,
+                        completedAtEpochMillis = 140L,
+                        status = OperationStatus.Failed,
+                        outcome = "Original failure reason",
+                        steps =
+                            listOf(
+                                OperationStep(
+                                    index = 0,
+                                    command = transaction.commands.single(),
+                                    status = OperationStepStatus.Failed,
+                                    outcome = "Original failure reason",
+                                    completedAtEpochMillis = 140L,
+                                ),
+                            ),
+                    )
+                val repository = StubOperationRepository(satisfactionReader = { CommandSatisfaction.Satisfied })
+                val recovery = OperationRecovery(repository = repository, clock = { 900L })
+
+                val reviewed = recovery.reconcileForReview(failedEntry)
+                assertEquals(failedEntry, reviewed)
+                assertEquals(0, repository.commandSatisfactionCalls)
+                assertEquals(transaction, reviewed.resumeTransaction())
+            }
+        }
+
+    @Test
+    fun reviewEvaluatesSkippedStepsAndTransitionsExternallySatisfiedStepsToSucceeded() =
+        runTest {
+            val transaction =
+                SdkmanTransaction.UpdateActivation(
+                    listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = true)),
+                )
+            val installCommand = transaction.commands[0]
+            val defaultCommand = transaction.commands[1]
+            val failedWithSkipped =
+                OperationJournalEntry(
+                    id = 2L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = 130L,
+                    status = OperationStatus.Failed,
+                    outcome = "0 of 2 stable update steps succeeded.",
+                    steps =
+                        listOf(
+                            OperationStep(0, installCommand, OperationStepStatus.Failed, "Download failed.", 120L),
+                            OperationStep(
+                                1,
+                                defaultCommand,
+                                OperationStepStatus.Skipped,
+                                "Skipped because the required install did not succeed.",
+                                125L,
+                            ),
+                        ),
+                )
+
+            val allSatisfied =
+                OperationRecovery(
+                    repository =
+                        StubOperationRepository(
+                            satisfaction =
+                                mapOf(
+                                    installCommand to CommandSatisfaction.Satisfied,
+                                    defaultCommand to CommandSatisfaction.Satisfied,
+                                ),
+                        ),
+                    clock = { 300L },
+                ).reconcileForReview(failedWithSkipped)
+
+            assertEquals(OperationStatus.Succeeded, allSatisfied.status)
+            assertEquals(listOf(OperationStepStatus.Succeeded, OperationStepStatus.Succeeded), allSatisfied.steps.map { it.status })
+            assertNull(allSatisfied.resumeTransaction())
+
+            val onlyInstallSatisfied =
+                OperationRecovery(
+                    repository =
+                        StubOperationRepository(
+                            satisfaction =
+                                mapOf(
+                                    installCommand to CommandSatisfaction.Satisfied,
+                                    defaultCommand to CommandSatisfaction.Unsatisfied,
+                                ),
+                        ),
+                    clock = { 300L },
+                ).reconcileForReview(failedWithSkipped)
+
+            assertEquals(OperationStatus.Failed, onlyInstallSatisfied.status)
+            assertEquals(listOf(OperationStepStatus.Succeeded, OperationStepStatus.Skipped), onlyInstallSatisfied.steps.map { it.status })
+            assertEquals(
+                "Skipped because the required install did not succeed.",
+                onlyInstallSatisfied.steps[1].outcome,
+            )
+            assertEquals(125L, onlyInstallSatisfied.steps[1].completedAtEpochMillis)
+            assertEquals(
+                SdkmanTransaction.UpdateActivation(listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = false))),
+                onlyInstallSatisfied.resumeTransaction(),
+            )
+        }
+
+    @Test
+    fun reconciliationPreservesAndDerivesIndeterminateStatusWhenNoStepsAreInterrupted() =
+        runTest {
+            val transaction = SdkmanTransaction.Install("kotlin", "2.2.0")
+            val command = transaction.commands.single()
+            val indeterminateEntry =
+                OperationJournalEntry(
+                    id = 3L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = 180L,
+                    status = OperationStatus.Indeterminate,
+                    outcome = "Install timed out.",
+                    steps =
+                        listOf(
+                            OperationStep(0, command, OperationStepStatus.Indeterminate, "Install timed out.", 180L),
+                        ),
+                )
+            val recovery =
+                OperationRecovery(
+                    repository = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Indeterminate)),
+                    clock = { 400L },
+                )
+
+            val reviewed = recovery.reconcileForReview(indeterminateEntry)
+            assertEquals(OperationStatus.Indeterminate, reviewed.status)
+            assertEquals(OperationStepStatus.Indeterminate, reviewed.steps.single().status)
+            assertEquals("Install timed out.", reviewed.outcome)
+            assertEquals(180L, reviewed.completedAtEpochMillis)
+
+            val crashedEntry =
+                OperationJournalEntry(
+                    id = 4L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Running,
+                    steps = listOf(OperationStep(0, command, OperationStepStatus.Running)),
+                )
+            val reconciledCrash = recovery.reconcileAfterRestart(crashedEntry)
+            assertEquals(OperationStatus.Indeterminate, reconciledCrash.status)
+            assertEquals(OperationStepStatus.Indeterminate, reconciledCrash.steps.single().status)
+            assertEquals(400L, reconciledCrash.completedAtEpochMillis)
+        }
+
+    @Test
+    fun restartStampsCompletedAtAndLeavesFailedAndSkippedStepsUntouched() =
+        runTest {
+            val transaction =
+                SdkmanTransaction.UpdateActivation(
+                    listOf(
+                        UpdateActivationTarget("java", "21.0.5-tem", requiresInstall = true),
+                        UpdateActivationTarget("gradle", "8.14", requiresInstall = false),
+                    ),
+                )
+            val installJava = transaction.commands[0]
+            val defaultJava = transaction.commands[1]
+            val defaultGradle = transaction.commands[2]
+            val crashed =
+                OperationJournalEntry(
+                    id = 5L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Running,
+                    steps =
+                        listOf(
+                            OperationStep(0, installJava, OperationStepStatus.Failed, "Download failed", 110L),
+                            OperationStep(1, defaultJava, OperationStepStatus.Skipped, "Skipped", 115L),
+                            OperationStep(2, defaultGradle, OperationStepStatus.Running),
+                        ),
+                )
+            val repository =
+                StubOperationRepository(
+                    satisfaction = mapOf(defaultGradle to CommandSatisfaction.Unsatisfied),
+                )
+            val recovery = OperationRecovery(repository = repository, clock = { 250L })
+
+            val reconciled = recovery.reconcileAfterRestart(crashed)
+            assertEquals(1, repository.commandSatisfactionCalls)
+            assertEquals(OperationStatus.Interrupted, reconciled.status)
+            assertEquals(250L, reconciled.completedAtEpochMillis)
+            assertEquals(
+                listOf(OperationStepStatus.Failed, OperationStepStatus.Skipped, OperationStepStatus.Interrupted),
+                reconciled.steps.map { it.status },
+            )
+            assertEquals("Download failed", reconciled.steps[0].outcome)
+            assertEquals("Skipped", reconciled.steps[1].outcome)
+        }
+
+    @Test
+    fun commandSatisfactionExceptionFallsBackToIndeterminateWithoutWipingFailedStep() =
+        runTest {
+            val transaction = SdkmanTransaction.Install("gradle", "8.14")
+            val command = transaction.commands.single()
+            val repository =
+                StubOperationRepository(
+                    satisfactionReader = { error("filesystem unavailable") },
+                )
+            val recovery = OperationRecovery(repository = repository, clock = { 320L })
+
+            val running =
+                OperationJournalEntry(
+                    id = 6L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    status = OperationStatus.Running,
+                    steps = listOf(OperationStep(0, command, OperationStepStatus.Running)),
+                )
+            val reconciledRunning = recovery.reconcileAfterRestart(running)
+            assertEquals(OperationStatus.Indeterminate, reconciledRunning.status)
+            assertEquals(OperationStepStatus.Indeterminate, reconciledRunning.steps.single().status)
+            assertEquals(320L, reconciledRunning.completedAtEpochMillis)
+
+            val failed =
+                OperationJournalEntry(
+                    id = 7L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = 120L,
+                    status = OperationStatus.Failed,
+                    outcome = "Original install error.",
+                    steps =
+                        listOf(
+                            OperationStep(0, command, OperationStepStatus.Failed, "Original install error.", 120L),
+                        ),
+                )
+            val reconciledFailed = recovery.reconcileForReview(failed)
+            assertEquals(failed, reconciledFailed)
+        }
+}

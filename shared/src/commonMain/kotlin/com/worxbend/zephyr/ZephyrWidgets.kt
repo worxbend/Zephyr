@@ -13,7 +13,6 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -46,12 +45,16 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 
 internal enum class StatusTone {
@@ -322,29 +325,50 @@ internal fun ZephyrSettingsRow(
     control: @Composable RowScope.() -> Unit,
 ) {
     val metrics = LocalZephyrMetrics.current
-    BoxWithConstraints(modifier.fillMaxWidth()) {
-        if (maxWidth < 580.dp * zephyrContentScale()) {
-            Column(
-                Modifier.fillMaxWidth().padding(vertical = metrics.spacing),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                    Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val contentScale = zephyrContentScale()
+    Layout(
+        modifier = modifier.fillMaxWidth().padding(vertical = metrics.spacing),
+        content = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, content = control)
+        },
+    ) { measurables, constraints ->
+        val maxWidth = constraints.maxWidth
+        val breakpointPx = (580.dp * contentScale).roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        if (!constraints.hasBoundedWidth || maxWidth < breakpointPx) {
+            val labelPlaceable = measurables[0].measure(loose)
+            val controlPlaceable =
+                measurables[1].measure(
+                    if (constraints.hasBoundedWidth) loose.copy(minWidth = maxWidth, maxWidth = maxWidth) else loose,
+                )
+            val gapPx = 12.dp.roundToPx()
+            val width =
+                if (constraints.hasBoundedWidth) {
+                    maxWidth
+                } else {
+                    constraints.constrainWidth(maxOf(labelPlaceable.width, controlPlaceable.width))
                 }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, content = control)
+            val height = constraints.constrainHeight(labelPlaceable.height + gapPx + controlPlaceable.height)
+            layout(width, height) {
+                labelPlaceable.placeRelative(0, 0)
+                controlPlaceable.placeRelative(0, labelPlaceable.height + gapPx)
             }
         } else {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = metrics.spacing),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                    Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                control()
+            val gapPx = 24.dp.roundToPx()
+            val controlPlaceable = measurables[1].measure(loose.copy(maxWidth = (maxWidth - gapPx).coerceAtLeast(0)))
+            val labelWidth = (maxWidth - controlPlaceable.width - gapPx).coerceAtLeast(0)
+            val labelPlaceable = measurables[0].measure(loose.copy(minWidth = labelWidth, maxWidth = labelWidth))
+            val height = constraints.constrainHeight(maxOf(labelPlaceable.height, controlPlaceable.height))
+            layout(maxWidth, height) {
+                labelPlaceable.placeRelative(0, (height - labelPlaceable.height) / 2)
+                controlPlaceable.placeRelative(
+                    (maxWidth - controlPlaceable.width).coerceAtLeast(0),
+                    (height - controlPlaceable.height) / 2,
+                )
             }
         }
     }
@@ -444,6 +468,7 @@ internal fun StatusDot(
     ) {
         Text(
             text = statusSymbol(tone),
+            modifier = Modifier.clearAndSetSemantics {},
             color = color,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,

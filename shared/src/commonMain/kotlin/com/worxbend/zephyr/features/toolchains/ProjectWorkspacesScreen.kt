@@ -3,7 +3,6 @@ package com.worxbend.zephyr
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -18,20 +17,19 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.features.toolchains.ProjectWorkspacesPresenter
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
-import kotlinx.coroutines.launch
 
 @Composable
 internal fun ProjectWorkspacesScreen(
     state: ZephyrUiState.Ready,
-    onReviewMissing: (List<com.worxbend.zephyr.domain.InstallTarget>) -> Unit,
+    onReviewMissing: (List<InstallTarget>) -> Unit,
     settings: AppSettings,
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
 ) {
@@ -44,6 +42,7 @@ internal fun ProjectWorkspacesScreen(
     val documents = workflow.documents
     val errors = workflow.errors
     val launchMessages = workflow.launchMessages
+    val failedLaunchKeys = workflow.failedLaunchKeys
     val loading = workflow.loading
     val pinning = workflow.pinning
     LaunchedEffect(settings.projectWorkspaces) { presenter.refresh(settings.projectWorkspaces) }
@@ -51,17 +50,15 @@ internal fun ProjectWorkspacesScreen(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
     ) {
-        Row(
+        ZephyrRecordLayout(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
+            content = {
                 PageTitle(
                     "Project Workspaces",
                     "Pin local .sdkmanrc projects and open terminals scoped to their directory and complete toolchain.",
                 )
-            }
+            },
+        ) {
             ZephyrToolbarButton(
                 label = if (loading) "Refreshing…" else "Refresh",
                 onClick = { presenter.refresh(settings.projectWorkspaces) },
@@ -102,47 +99,47 @@ internal fun ProjectWorkspacesScreen(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
                         verticalArrangement = Arrangement.spacedBy(9.dp),
                     ) {
-                        Row(
+                        ZephyrRecordLayout(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            content = {
+                                Column {
+                                    Text(
+                                        document?.reference?.displayName ?: reference.displayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        when {
+                                            error != null -> {
+                                                "Workspace unavailable"
+                                            }
+
+                                            document == null -> {
+                                                "Loading local .sdkmanrc"
+                                            }
+
+                                            document.targets.isEmpty() -> {
+                                                "No valid targets"
+                                            }
+
+                                            status == ProjectWorkspaceStatus.DefaultsDiffer -> {
+                                                "All versions are installed; global defaults differ and will remain unchanged."
+                                            }
+
+                                            status == ProjectWorkspaceStatus.Ready -> {
+                                                "Every target is installed and already matches the persisted defaults."
+                                            }
+
+                                            else -> {
+                                                "${missing.size} target(s) must be installed before launch."
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    document?.reference?.displayName ?: reference.displayName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    when {
-                                        error != null -> {
-                                            "Workspace unavailable"
-                                        }
-
-                                        document == null -> {
-                                            "Loading local .sdkmanrc"
-                                        }
-
-                                        document.targets.isEmpty() -> {
-                                            "No valid targets"
-                                        }
-
-                                        status == ProjectWorkspaceStatus.DefaultsDiffer -> {
-                                            "All versions are installed; global defaults differ and will remain unchanged."
-                                        }
-
-                                        status == ProjectWorkspaceStatus.Ready -> {
-                                            "Every target is installed and already matches the persisted defaults."
-                                        }
-
-                                        else -> {
-                                            "${missing.size} target(s) must be installed before launch."
-                                        }
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
                             if (document != null && document.targets.isNotEmpty()) {
                                 Badge(
                                     status.label,
@@ -191,10 +188,11 @@ internal fun ProjectWorkspacesScreen(
                                     )
                                 }
                             }
-                            Row(
+                            FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (missing.isNotEmpty()) {
                                     ZephyrToolbarButton(
@@ -216,7 +214,12 @@ internal fun ProjectWorkspacesScreen(
                                     Text(
                                         message,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color =
+                                            if (reference.sdkmanRcPath in failedLaunchKeys) {
+                                                MaterialTheme.colorScheme.error
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
                                     )
                                 }
                             }

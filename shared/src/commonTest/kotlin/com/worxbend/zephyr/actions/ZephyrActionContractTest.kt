@@ -2,6 +2,7 @@ package com.worxbend.zephyr.actions
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 class ZephyrActionContractTest {
     @Test
@@ -26,6 +27,25 @@ class ZephyrActionContractTest {
         assertEquals(
             "Action contains unsupported parameters.",
             ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED, parameters = mapOf("path" to "/tmp")).validationError(),
+        )
+    }
+
+    @Test
+    fun typedActionsMapOneToOneAndResolveOnlyValidRequests() {
+        assertEquals(ZEPHYR_ACTIONS.map(ZephyrActionDescriptor::id), ZephyrAction.entries.map(ZephyrAction::id))
+        for (action in ZephyrAction.entries) {
+            assertEquals(action, ZephyrAction.fromId(action.id))
+            assertEquals(action, ZephyrActionRequest(action.id).resolveAction())
+        }
+        assertNull(ZephyrAction.fromId("plugin.unknown"))
+        assertNull(ZephyrActionRequest("plugin.unknown").resolveAction())
+        assertNull(
+            ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED, contractVersion = ZEPHYR_ACTION_CONTRACT_VERSION + 1)
+                .resolveAction(),
+        )
+        assertNull(
+            ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED, parameters = mapOf("extra" to "x\u007F"))
+                .resolveAction(),
         )
     }
 }

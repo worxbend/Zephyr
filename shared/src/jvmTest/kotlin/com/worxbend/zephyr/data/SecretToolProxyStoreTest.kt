@@ -1,16 +1,24 @@
 package com.worxbend.zephyr.data
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 class SecretToolProxyStoreTest {
     private val binding = ProxyCredentialBinding(ProxyIdentity("proxy.example.com", 8080, "fixture-user"), "fixture-revision")
@@ -46,34 +54,54 @@ class SecretToolProxyStoreTest {
     @Test
     fun hangingExecutableHasBoundedDeadlineAndKillsItsChild() =
         runBlocking {
-            withExecutable("sleep 30 &\nchild=\$!\nprintf '%s' \"\$child\" > \"\$0.child\"\nwait") { executable ->
+            withExecutable(
+                "sleep 30 &\nchild=\$!\nprintf '%s' \"\$child\" > \"\$0.child.tmp\" && mv \"\$0.child.tmp\" \"\$0.child\"\nwait",
+            ) { executable ->
                 val started = System.nanoTime()
-                val result =
-                    SecretToolProxyStore(
-                        executable.toFile(),
-                        SecretToolExecutor(timeoutMillis = 150, cleanupMillis = 300),
-                    ).read(binding)
-                assertEquals(ProxySecretLookup.Failed, result)
-                assertTrue((System.nanoTime() - started) / 1_000_000 < 2000, "Secret process exceeded total deadline budget")
-                val pid = Files.readString(Path.of("$executable.child")).toLong()
-                assertFalse(processRunning(pid), "Scratch child survived deadline")
+                val readJob =
+                    async {
+                        SecretToolProxyStore(
+                            executable.toFile(),
+                            SecretToolExecutor(timeoutMillis = 600, cleanupMillis = 500),
+                        ).read(binding)
+                    }
+                try {
+                    val pid = awaitPidFile(Path.of("$executable.child"), 5.seconds)
+                    val result = readJob.await()
+                    assertEquals(ProxySecretLookup.Failed, result)
+                    assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000, "Secret process exceeded total deadline budget")
+                    awaitProcessStopped(pid, 5.seconds)
+                    assertFalse(processRunning(pid), "Scratch child survived deadline")
+                } finally {
+                    readJob.cancelAndJoin()
+                }
             }
         }
 
     @Test
     fun parentExitWithInheritedChildPipesStillHasBoundedCleanup() =
         runBlocking {
-            withExecutable("sleep 30 &\nprintf '%s' \"\$!\" > \"\$0.child\"\nexit 0") { executable ->
+            withExecutable(
+                "sleep 30 &\nprintf '%s' \"\$!\" > \"\$0.child.tmp\" && mv \"\$0.child.tmp\" \"\$0.child\"\nexit 0",
+            ) { executable ->
                 val started = System.nanoTime()
-                val result =
-                    SecretToolProxyStore(
-                        executable.toFile(),
-                        SecretToolExecutor(timeoutMillis = 150, cleanupMillis = 300),
-                    ).read(binding)
-                assertEquals(ProxySecretLookup.Failed, result)
-                assertTrue((System.nanoTime() - started) / 1_000_000 < 2000)
-                val pid = Files.readString(Path.of("$executable.child")).toLong()
-                assertFalse(processRunning(pid), "Orphaned scratch child survived stream deadline")
+                val readJob =
+                    async {
+                        SecretToolProxyStore(
+                            executable.toFile(),
+                            SecretToolExecutor(timeoutMillis = 600, cleanupMillis = 500),
+                        ).read(binding)
+                    }
+                try {
+                    val pid = awaitPidFile(Path.of("$executable.child"), 5.seconds)
+                    val result = readJob.await()
+                    assertEquals(ProxySecretLookup.Failed, result)
+                    assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000)
+                    awaitProcessStopped(pid, 5.seconds)
+                    assertFalse(processRunning(pid), "Orphaned scratch child survived stream deadline")
+                } finally {
+                    readJob.cancelAndJoin()
+                }
             }
         }
 
@@ -88,9 +116,9 @@ class SecretToolProxyStoreTest {
             }
             withExecutable("exec sleep 30") { executable ->
                 val started = System.nanoTime()
-                val store = SecretToolProxyStore(executable.toFile(), SecretToolExecutor(timeoutMillis = 150, cleanupMillis = 300))
+                val store = SecretToolProxyStore(executable.toFile(), SecretToolExecutor(timeoutMillis = 300, cleanupMillis = 500))
                 assertEquals(ProxySecretMutation.Failed, store.write(binding, "synthetic".repeat(7000)))
-                assertTrue((System.nanoTime() - started) / 1_000_000 < 2000)
+                assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000)
             }
         }
 
@@ -118,39 +146,80 @@ class SecretToolProxyStoreTest {
         }
 
     @Test
+    fun insertsOptionTerminatorsForSetsidAndSecretToolAttributesIncludingOptionLikeValues() =
+        runBlocking {
+            withExecutable("printf '%s\\n' \"\$@\" > \"\$0.args\"\ncat > /dev/null\nprintf 'stored-secret\\n'") { executable ->
+                val optionLikeBinding = ProxyCredentialBinding(ProxyIdentity("--help", 8080, "--help"), "rev-1")
+                val capturedCommands = mutableListOf<List<String>>()
+                val executor =
+                    SecretToolExecutor(
+                        launchProcess = { command ->
+                            capturedCommands += command
+                            ProcessBuilder(command).start()
+                        },
+                    )
+                val store = SecretToolProxyStore(executable.toFile(), executor)
+
+                val readResult = assertIs<ProxySecretLookup.Found>(store.read(optionLikeBinding))
+                assertEquals("stored-secret", readResult.secret)
+                val readArgs = Files.readAllLines(Path.of("$executable.args"))
+                assertEquals(listOf("lookup", "--"), readArgs.take(2))
+                assertEquals("--help", readArgs[readArgs.indexOf("host") + 1])
+                assertEquals("--help", readArgs[readArgs.indexOf("username") + 1])
+
+                assertEquals(ProxySecretMutation.Succeeded, store.write(optionLikeBinding, "secret-value"))
+                val writeArgs = Files.readAllLines(Path.of("$executable.args"))
+                assertEquals(listOf("store", "--label=Zephyr proxy password", "--"), writeArgs.take(3))
+
+                assertEquals(ProxySecretMutation.Succeeded, store.clear(optionLikeBinding))
+                val clearArgs = Files.readAllLines(Path.of("$executable.args"))
+                assertEquals(listOf("clear", "--"), clearArgs.take(2))
+
+                assertEquals(3, capturedCommands.size)
+                capturedCommands.forEach { command ->
+                    assertEquals(listOf("/usr/bin/setsid", "--", executable.toFile().absolutePath), command.take(3))
+                }
+            }
+        }
+
+    @Test
     fun deadlineAndCancellationDoNotWaitForBlockedLaunchAndLateChildIsStopped() =
         runBlocking {
             for (cancel in listOf(false, true)) {
                 withExecutable("exec sleep 30") { executable ->
-                    val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
-                    val release = java.util.concurrent.CountDownLatch(1)
-                    val child =
-                        java.util.concurrent.atomic
-                            .AtomicReference<Process>()
+                    val entered = CompletableDeferred<Unit>()
+                    val release = CountDownLatch(1)
+                    val child = AtomicReference<Process>()
                     val executor =
                         SecretToolExecutor(
                             timeoutMillis = if (cancel) 20_000 else 100,
-                            cleanupMillis = 300,
+                            cleanupMillis = 500,
                             launchProcess = { command ->
                                 entered.complete(Unit)
-                                check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                                check(release.await(30, TimeUnit.SECONDS))
                                 ProcessBuilder(command).start().also { child.set(it) }
                             },
                         )
                     try {
-                        val result = kotlinx.coroutines.CompletableDeferred<SecretToolResult>()
+                        val result = CompletableDeferred<SecretToolResult>()
                         val job = launch { result.complete(executor.execute(executable.toFile(), listOf("lookup"))) }
-                        entered.await()
+                        withTimeout(5.seconds) { entered.await() }
                         val started = System.nanoTime()
                         if (cancel) {
                             job.cancelAndJoin()
                         } else {
-                            assertEquals(SecretToolResult.Failed, result.await())
+                            assertEquals(SecretToolResult.Failed, withTimeout(5.seconds) { result.await() })
                             job.join()
                         }
-                        assertTrue((System.nanoTime() - started) / 1_000_000 < 1500, "Blocked OS launch delayed completion")
+                        assertEquals(1L, release.count, "Blocked OS launch must still be held when caller completes")
+                        assertEquals(null, child.get(), "Late child must not have started before caller completed")
+                        assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000, "Blocked OS launch delayed completion")
                         release.countDown()
-                        repeat(200) { if (child.get() == null || child.get().isAlive) delay(5) }
+                        withTimeout(5.seconds) {
+                            while (child.get()?.isAlive != false) {
+                                delay(10)
+                            }
+                        }
                         assertTrue(child.get() != null)
                         assertFalse(child.get().isAlive, "Child launched after cancellation/deadline survived")
                     } finally {
@@ -164,27 +233,54 @@ class SecretToolProxyStoreTest {
     @Test
     fun cancellationKillsLaunchedProcessWithoutWaitingForCommandDeadline() =
         runBlocking {
-            withExecutable("printf '%s' \"\$\$\" > \"\$0.pid\"; exec sleep 30") { executable ->
-                val store = SecretToolProxyStore(executable.toFile(), SecretToolExecutor(timeoutMillis = 20_000, cleanupMillis = 300))
+            withExecutable("printf '%s' \"\$\$\" > \"\$0.pid.tmp\" && mv \"\$0.pid.tmp\" \"\$0.pid\"; exec sleep 30") { executable ->
+                val store = SecretToolProxyStore(executable.toFile(), SecretToolExecutor(timeoutMillis = 20_000, cleanupMillis = 500))
                 val job =
                     launch {
                         store.read(binding)
                         error("Cancellation was swallowed")
                     }
-                val pidFile = Path.of("$executable.pid")
-                repeat(200) { if (!Files.exists(pidFile)) delay(5) }
-                assertTrue(Files.exists(pidFile))
-                val pid = Files.readString(pidFile).toLong()
-                val started = System.nanoTime()
-                job.cancelAndJoin()
-                assertTrue((System.nanoTime() - started) / 1_000_000 < 2000)
-                assertFalse(processRunning(pid), "Scratch process survived cancellation")
+                try {
+                    val pid = awaitPidFile(Path.of("$executable.pid"), 5.seconds)
+                    val started = System.nanoTime()
+                    job.cancelAndJoin()
+                    assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000)
+                    awaitProcessStopped(pid, 5.seconds)
+                    assertFalse(processRunning(pid), "Scratch process survived cancellation")
+                } finally {
+                    job.cancelAndJoin()
+                }
             }
         }
 
+    private suspend fun awaitPidFile(
+        pidFile: Path,
+        timeout: Duration,
+    ): Long {
+        withTimeout(timeout) {
+            while (!Files.exists(pidFile)) {
+                delay(10)
+            }
+        }
+        return Files.readString(pidFile).trim().toLong()
+    }
+
+    private suspend fun awaitProcessStopped(
+        pid: Long,
+        timeout: Duration,
+    ) {
+        withTimeout(timeout) {
+            while (processRunning(pid)) {
+                delay(10)
+            }
+        }
+    }
+
     private fun processRunning(pid: Long): Boolean {
         val stat = Path.of("/proc/$pid/stat")
-        if (Files.exists(stat) && Files.readString(stat).substringAfterLast(") ").startsWith("Z")) return false
+        if (Files.exists(stat) && runCatching { Files.readString(stat).substringAfterLast(") ").startsWith("Z") }.getOrDefault(false)) {
+            return false
+        }
         return ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
     }
 

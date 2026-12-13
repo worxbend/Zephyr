@@ -25,7 +25,16 @@ data class LocalOnlyCandidateScanProgress(
     val status: LocalOnlyCandidateScanStatus,
     val finding: Candidate? = null,
     val failure: LocalOnlyScanFailure? = null,
-)
+) {
+    init {
+        require(status == LocalOnlyCandidateScanStatus.Completed || finding == null) {
+            "Only completed scan items may carry a candidate finding."
+        }
+        require(status == LocalOnlyCandidateScanStatus.Failed || failure == null) {
+            "Only failed scan items may carry a scan failure."
+        }
+    }
+}
 
 data class LocalOnlyScanProgress(
     val candidates: List<LocalOnlyCandidateScanProgress>,
@@ -41,7 +50,10 @@ data class LocalOnlyScanProgress(
     val activeCandidates: List<String>
         get() = candidates.filter { it.status == LocalOnlyCandidateScanStatus.Active }.map { it.candidate }
     val failures: List<LocalOnlyScanFailure>
-        get() = candidates.mapNotNull(LocalOnlyCandidateScanProgress::failure)
+        get() =
+            candidates.mapNotNull { item ->
+                item.failure?.takeIf { item.status == LocalOnlyCandidateScanStatus.Failed }
+            }
     val trustedFindings: List<Candidate>
         get() =
             candidates.mapNotNull { item ->

@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -26,6 +27,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Application-lifetime policy, independent of recomposition and route lifetime. */
 class AppPolicyCoordinator(
@@ -39,6 +41,13 @@ class AppPolicyCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
 
     init {
+        launchMetadataRefreshPolicy(refreshMetadataIfIdle)
+        launchOperationCompletionPolicy(states)
+        launchLocalOnlyObservationPolicy(states)
+        launchUpdateNotificationPolicy(states)
+    }
+
+    private fun launchMetadataRefreshPolicy(refreshMetadataIfIdle: () -> Unit) {
         scope.launch {
             settings.state.map { it.metadataRefreshSchedule }.distinctUntilChanged().collectLatest { schedule ->
                 val interval = schedule.intervalMillis ?: return@collectLatest
@@ -49,6 +58,9 @@ class AppPolicyCoordinator(
                 }
             }
         }
+    }
+
+    private fun launchOperationCompletionPolicy(states: StateFlow<ZephyrUiState>) {
         scope.launch {
             val tracker = OperationCompletionTracker()
             states
@@ -63,6 +75,9 @@ class AppPolicyCoordinator(
                     }
                 }
         }
+    }
+
+    private fun launchLocalOnlyObservationPolicy(states: StateFlow<ZephyrUiState>) {
         scope.launch {
             combine(
                 states
@@ -79,6 +94,9 @@ class AppPolicyCoordinator(
                 settings.update { it.reconcileLocalOnlyObservations(targets, clock(), verified) }
             }
         }
+    }
+
+    private fun launchUpdateNotificationPolicy(states: StateFlow<ZephyrUiState>) {
         scope.launch {
             var lastKey: String? = null
             combine(
@@ -88,12 +106,24 @@ class AppPolicyCoordinator(
                     }.distinctUntilChanged(),
                 settings.state.map { it.updateNotificationPolicy }.distinctUntilChanged(),
             ) { evidence, policy -> evidence to policy }.collect { (evidence, policy) ->
-                if (policy == UpdateNotificationPolicy.Off) {
-                    lastKey = null
-                } else if (evidence != null) {
-                    if (evidence.loading) {
+                when {
+                    policy == UpdateNotificationPolicy.Off -> {
+                        lastKey = null
+                    }
+
+                    evidence == null -> {
+                        return@collect
+                    }
+
+                    evidence.loading -> {
                         if (policy == UpdateNotificationPolicy.AllChecks) lastKey = null
-                    } else if (evidence.catalog.isNotEmpty()) {
+                    }
+
+                    evidence.catalog.isEmpty() -> {
+                        return@collect
+                    }
+
+                    else -> {
                         val notification = updateNotification(policy, evidence.candidates, evidence.catalog)
                         val key = "${policy.name}:${notification?.signature ?: "current"}"
                         if (key != lastKey) {
@@ -125,8 +155,8 @@ class AppPolicyCoordinator(
 
     suspend fun closeAndJoin(timeoutMillis: Long = 5_000L): Boolean {
         close()
-        return kotlinx.coroutines.withTimeoutOrNull(timeoutMillis) {
-            scope.coroutineContext[kotlinx.coroutines.Job]?.join()
+        return withTimeoutOrNull(timeoutMillis) {
+            scope.coroutineContext[Job]?.join()
             true
         } ?: false
     }

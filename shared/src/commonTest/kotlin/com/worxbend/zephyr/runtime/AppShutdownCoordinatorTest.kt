@@ -68,4 +68,29 @@ class AppShutdownCoordinatorTest {
             store.close()
             runCurrent()
         }
+
+    @Test
+    fun beforeQuiesceRunsSerializedBeforeQuiesceAndSkipsOnceClosed() =
+        runTest {
+            val store =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load() = AppSettings()
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    StandardTestDispatcher(testScheduler),
+                )
+            runCurrent()
+            val order = mutableListOf<String>()
+            val shutdown =
+                AppShutdownCoordinator(store) {
+                    order += "quiesce"
+                }
+
+            assertIs<SettingsCloseResult.Saved>(shutdown.requestClose(beforeQuiesce = { order += "before" }))
+            assertIs<SettingsCloseResult.Saved>(shutdown.requestClose(beforeQuiesce = { order += "before-again" }))
+            assertEquals(listOf("before", "quiesce"), order)
+            assertEquals(true, shutdown.isClosed)
+        }
 }

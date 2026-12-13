@@ -45,4 +45,24 @@ class ObservationEvidenceTest {
             next.localOnlyObservations,
         )
     }
+
+    @Test
+    fun reviewDueLocalOnlyFiltersInvalidObservationTargetsWithoutThrowing() {
+        val graceMillis = CleanupGracePeriod.SevenDays.graceMillis!!
+        val settings =
+            AppSettings(
+                cleanupGracePeriod = CleanupGracePeriod.SevenDays,
+                localOnlyObservations =
+                    listOf(
+                        LocalOnlyObservation("gradle", "7.6", 1_000L),
+                        LocalOnlyObservation("../java", "17-tem", 1_000L),
+                        LocalOnlyObservation("java", "17;bad", 1_000L),
+                    ),
+            )
+
+        assertEquals(
+            setOf(ProtectedVersion("gradle", "7.6")),
+            settings.reviewDueLocalOnly(1_000L + graceMillis),
+        )
+    }
 }

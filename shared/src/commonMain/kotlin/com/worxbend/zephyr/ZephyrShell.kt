@@ -4,8 +4,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -39,9 +41,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -55,19 +60,20 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.actions.ZephyrAction
 import com.worxbend.zephyr.actions.ZephyrActionHandler
 import com.worxbend.zephyr.actions.ZephyrActionIds
-import com.worxbend.zephyr.actions.validationError
+import com.worxbend.zephyr.actions.resolveAction
 import com.worxbend.zephyr.data.currentEpochMillis
 import com.worxbend.zephyr.data.formatLocalTimestamp
 import com.worxbend.zephyr.domain.ActivityAction
 import com.worxbend.zephyr.domain.ActivitySeverity
-import com.worxbend.zephyr.domain.BatchItemStatus
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.ConnectivityState
 import com.worxbend.zephyr.domain.DiskImpactEstimate
@@ -87,38 +93,18 @@ import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
 import kotlin.math.roundToInt
 
-private fun zephyrActionHandler(viewModel: ZephyrViewModel): ZephyrActionHandler =
+internal fun zephyrActionHandler(viewModel: ZephyrViewModel): ZephyrActionHandler =
     ZephyrActionHandler { request ->
-        if (request.validationError() != null) {
-            false
-        } else {
-            when (request.id) {
-                ZephyrActionIds.REFRESH_INSTALLED -> {
-                    viewModel.refreshInstalled()
-                }
-
-                ZephyrActionIds.SCAN_LOCAL_ONLY -> {
-                    viewModel.scanLocalOnly()
-                }
-
-                ZephyrActionIds.REFRESH_CONNECTIVITY -> {
-                    viewModel.refreshConnectivity()
-                }
-
-                ZephyrActionIds.RUN_DIAGNOSTICS -> {
-                    viewModel.refreshConnectivity()
-                }
-
-                ZephyrActionIds.REFRESH_METADATA -> {
-                    viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
-                }
-
-                ZephyrActionIds.CHECK_SDKMAN_UPDATES -> {
-                    viewModel.requestTransaction(SdkmanTransaction.SelfUpdate)
-                }
-            }
-            true
+        val action = request.resolveAction() ?: return@ZephyrActionHandler false
+        when (action) {
+            ZephyrAction.RefreshInstalled -> viewModel.refreshInstalled()
+            ZephyrAction.ScanLocalOnly -> viewModel.scanLocalOnly()
+            ZephyrAction.RefreshConnectivity -> viewModel.refreshConnectivity()
+            ZephyrAction.RunDiagnostics -> viewModel.refreshConnectivity()
+            ZephyrAction.RefreshMetadata -> viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
+            ZephyrAction.CheckSdkmanUpdates -> viewModel.requestTransaction(SdkmanTransaction.SelfUpdate)
         }
+        true
     }
 
 @Composable
@@ -134,18 +120,16 @@ internal fun ZephyrScreen(
 ) {
     val metrics = LocalZephyrMetrics.current
     val defaultNavigationWidth = metrics.navigationWidth.value
-    var navigationWidth by remember(settings.navigationWidthDp, defaultNavigationWidth) {
-        mutableFloatStateOf(
-            settings.navigationWidthDp.takeIf { it > 0 }?.toFloat() ?: defaultNavigationWidth,
-        )
+    val resolvedNavigationWidth = settings.navigationWidthDp.takeIf { it > 0 }?.toFloat() ?: defaultNavigationWidth
+    var navigationWidth by remember { mutableFloatStateOf(resolvedNavigationWidth) }
+    LaunchedEffect(settings.navigationWidthDp, defaultNavigationWidth) {
+        navigationWidth = resolvedNavigationWidth
     }
     val displayDensity = LocalDensity.current.density
-    var globalSearchOpen by remember { mutableStateOf(false) }
-    var commandPaletteOpen by remember { mutableStateOf(false) }
+    var activeSearchMode by remember { mutableStateOf<SearchOverlayMode?>(null) }
     var navigationOverlayOpen by remember { mutableStateOf(false) }
     val activateSearchTarget: (GlobalSearchTarget) -> Unit = { target ->
-        globalSearchOpen = false
-        commandPaletteOpen = false
+        activeSearchMode = null
         when (target) {
             is GlobalSearchTarget.Navigate -> viewModel.navigate(target.route)
             is GlobalSearchTarget.Execute -> zephyrActionHandler(viewModel).handle(target.request)
@@ -173,19 +157,13 @@ internal fun ZephyrScreen(
         )
     }
 
-    if (globalSearchOpen) {
+    activeSearchMode?.let { mode ->
         GlobalSearchDialog(
             state = state,
-            onDismiss = { globalSearchOpen = false },
+            mode = mode,
+            onDismiss = { activeSearchMode = null },
             onSelect = activateSearchTarget,
-        )
-    }
-    if (commandPaletteOpen) {
-        GlobalSearchDialog(
-            state = state,
-            mode = SearchOverlayMode.CommandPalette,
-            onDismiss = { commandPaletteOpen = false },
-            onSelect = activateSearchTarget,
+            onSwitchMode = { activeSearchMode = it },
         )
     }
 
@@ -194,9 +172,22 @@ internal fun ZephyrScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .onPreviewKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown && event.key == Key.Escape && navigationOverlayOpen) {
-                    navigationOverlayOpen = false
-                    true
+                if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                    when {
+                        state.activityCenterOpen -> {
+                            viewModel.toggleActivityCenter()
+                            true
+                        }
+
+                        navigationOverlayOpen -> {
+                            navigationOverlayOpen = false
+                            true
+                        }
+
+                        else -> {
+                            false
+                        }
+                    }
                 } else if (event.type != KeyEventType.KeyDown || (!event.isCtrlPressed && !event.isMetaPressed)) {
                     false
                 } else {
@@ -210,14 +201,12 @@ internal fun ZephyrScreen(
                         }
                     when {
                         event.key == Key.K && !event.isShiftPressed -> {
-                            commandPaletteOpen = false
-                            globalSearchOpen = true
+                            activeSearchMode = SearchOverlayMode.GlobalSearch
                             true
                         }
 
                         event.key == Key.P && event.isShiftPressed -> {
-                            globalSearchOpen = false
-                            commandPaletteOpen = true
+                            activeSearchMode = SearchOverlayMode.CommandPalette
                             true
                         }
 
@@ -253,7 +242,9 @@ internal fun ZephyrScreen(
                 }
             },
     ) {
-        val shellLayout = shellLayoutForWidth(maxWidth.value / zephyrContentScale())
+        val scaledWidthDp = maxWidth.value / zephyrContentScale()
+        val shellLayout = shellLayoutForWidth(scaledWidthDp)
+        val compactHeader = usesCompactHeader(scaledWidthDp)
         LaunchedEffect(shellLayout) {
             if (shellLayout.hasPersistentNavigation) navigationOverlayOpen = false
         }
@@ -261,11 +252,12 @@ internal fun ZephyrScreen(
             WorkbenchToolbar(
                 state = state,
                 layout = shellLayout,
+                compactHeader = compactHeader,
                 darkTheme = darkTheme,
                 showSdkmanHome = settings.showSdkmanHome,
                 onBack = viewModel::goBack,
                 onToggleNavigation = { navigationOverlayOpen = !navigationOverlayOpen },
-                onOpenSearch = { globalSearchOpen = true },
+                onOpenSearch = { activeSearchMode = SearchOverlayMode.GlobalSearch },
                 onToggleActivity = viewModel::toggleActivityCenter,
                 onToggleTheme = onToggleTheme,
                 onRefresh = viewModel::refreshInstalled,
@@ -522,6 +514,7 @@ private fun PlannedCommandRow(
 private fun WorkbenchToolbar(
     state: ZephyrUiState.Ready,
     layout: ShellLayout,
+    compactHeader: Boolean,
     darkTheme: Boolean,
     showSdkmanHome: Boolean,
     onBack: () -> Unit,
@@ -537,81 +530,79 @@ private fun WorkbenchToolbar(
 ) {
     val metrics = LocalZephyrMetrics.current
     val busy = state.busyLabel() != null
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val compactHeader = maxWidth < 600.dp * zephyrContentScale()
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            shadowElevation = 0.dp,
-        ) {
-            CenteredHeader(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = metrics.toolbarHeight)
-                        .padding(horizontal = if (compactHeader) 6.dp else metrics.panelPadding, vertical = 4.dp),
-                start = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (layout == ShellLayout.Narrow) {
-                            ZephyrHeaderButton("Open navigation", ZephyrIcon.Menu, onClick = onToggleNavigation)
-                        }
-                        if (state.previousRoute != null) {
-                            ZephyrHeaderButton("Back", ZephyrIcon.Back, onClick = onBack)
-                        }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shadowElevation = 0.dp,
+    ) {
+        CenteredHeader(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = metrics.toolbarHeight)
+                    .padding(horizontal = if (compactHeader) 6.dp else metrics.panelPadding, vertical = 4.dp),
+            start = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (layout == ShellLayout.Narrow) {
+                        ZephyrHeaderButton("Open navigation", ZephyrIcon.Menu, onClick = onToggleNavigation)
                     }
-                },
-                end = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        ZephyrHeaderButton("Search / commands (Ctrl/⌘ K)", ZephyrIcon.Search, onClick = onOpenSearch)
-                        val unreadActivity = state.activityEvents.count { !it.acknowledged }
-                        if (!compactHeader) {
-                            ZephyrHeaderButton(
-                                label = "Activity",
-                                icon = ZephyrIcon.Activity,
-                                badge = unreadActivity.takeIf { it > 0 }?.toString(),
-                                onClick = onToggleActivity,
-                            )
-                        }
-                        ToolbarOverflow(
-                            showActivity = compactHeader,
-                            onToggleActivity = onToggleActivity,
-                            darkTheme = darkTheme,
-                            networkLabel = state.connectivityStatus.state.label,
-                            metadataLabel = metadataShortLabel(state.sdkmanStatus.metadataStatus),
-                            updateLabel = selfUpdateShortLabel(state.sdkmanStatus.selfUpdateStatus),
-                            busy = busy,
-                            connectivityChecking = state.connectivityStatus.state == ConnectivityState.Checking,
-                            onToggleTheme = onToggleTheme,
-                            onRefresh = onRefresh,
-                            onRefreshConnectivity = onRefreshConnectivity,
-                            onRefreshMetadata = onRefreshMetadata,
-                            onScan = onScan,
-                            onCheckUpdates = onCheckUpdates,
+                    if (state.previousRoute != null) {
+                        ZephyrHeaderButton("Back", ZephyrIcon.Back, onClick = onBack)
+                    }
+                }
+            },
+            end = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ZephyrHeaderButton("Search / commands (Ctrl/⌘ K)", ZephyrIcon.Search, onClick = onOpenSearch)
+                    val unreadActivity = state.activityEvents.count { !it.acknowledged }
+                    if (!compactHeader) {
+                        ZephyrHeaderButton(
+                            label = "Activity",
+                            icon = ZephyrIcon.Activity,
+                            badge = unreadActivity.takeIf { it > 0 }?.toString(),
+                            onClick = onToggleActivity,
                         )
                     }
-                },
-                title = {
-                    Column(Modifier.padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    ToolbarOverflow(
+                        showActivity = compactHeader,
+                        unreadActivityCount = unreadActivity,
+                        onToggleActivity = onToggleActivity,
+                        darkTheme = darkTheme,
+                        networkLabel = state.connectivityStatus.state.label,
+                        metadataLabel = metadataShortLabel(state.sdkmanStatus.metadataStatus),
+                        updateLabel = selfUpdateShortLabel(state.sdkmanStatus.selfUpdateStatus),
+                        busy = busy,
+                        connectivityChecking = state.connectivityStatus.state == ConnectivityState.Checking,
+                        onToggleTheme = onToggleTheme,
+                        onRefresh = onRefresh,
+                        onRefreshConnectivity = onRefreshConnectivity,
+                        onRefreshMetadata = onRefreshMetadata,
+                        onScan = onScan,
+                        onCheckUpdates = onCheckUpdates,
+                    )
+                }
+            },
+            title = {
+                Column(Modifier.padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        headerTitle(state),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!compactHeader) {
                         Text(
-                            headerTitle(state),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
+                            if (showSdkmanHome) state.sdkmanStatus.home.orEmpty() else sdkmanVersionLabel(state),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            overflow = TextOverflow.MiddleEllipsis,
                         )
-                        if (!compactHeader) {
-                            Text(
-                                if (showSdkmanHome) state.sdkmanStatus.home.orEmpty() else sdkmanVersionLabel(state),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.MiddleEllipsis,
-                            )
-                        }
                     }
-                },
-            )
-        }
+                }
+            },
+        )
     }
     Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)))
 }
@@ -680,6 +671,7 @@ private fun CenteredHeader(
 @Composable
 private fun ToolbarOverflow(
     showActivity: Boolean,
+    unreadActivityCount: Int,
     onToggleActivity: () -> Unit,
     darkTheme: Boolean,
     networkLabel: String,
@@ -700,11 +692,18 @@ private fun ToolbarOverflow(
         action()
     }
     Box {
-        ZephyrHeaderButton("More actions", ZephyrIcon.More, onClick = { expanded = true })
+        ZephyrHeaderButton(
+            label = "More actions",
+            icon = ZephyrIcon.More,
+            badge = unreadActivityCount.takeIf { showActivity && it > 0 }?.toString(),
+            onClick = { expanded = true },
+        )
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             if (showActivity) {
                 DropdownMenuItem(
-                    text = { Text("Activity") },
+                    text = {
+                        Text(if (unreadActivityCount > 0) "Activity ($unreadActivityCount unread)" else "Activity")
+                    },
                     onClick = { runAndClose(onToggleActivity) },
                 )
             }
@@ -742,21 +741,50 @@ private fun ToolbarOverflow(
 }
 
 @Composable
-private fun ActivityCenterPanel(
+internal fun ActivityCenterPanel(
     state: ZephyrUiState.Ready,
     onDismissEvent: (Long) -> Unit,
     onAction: (ActivityAction) -> Unit,
     onClose: () -> Unit,
 ) {
     val metrics = LocalZephyrMetrics.current
-    Surface(
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+    Box(
         modifier =
             Modifier
                 .fillMaxSize()
-                .padding(top = metrics.toolbarHeight + 8.dp, start = 12.dp, end = 12.dp, bottom = metrics.statusBarHeight + 8.dp),
-        color = androidx.compose.ui.graphics.Color.Transparent,
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                        onClose()
+                        true
+                    } else {
+                        false
+                    }
+                }.focusRequester(focusRequester)
+                .focusable(),
     ) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopEnd) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.24f))
+                    .semantics { contentDescription = "Close activity panel" }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onClose,
+                    ),
+        )
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .padding(top = metrics.toolbarHeight + 8.dp, start = 12.dp, end = 12.dp, bottom = metrics.statusBarHeight + 8.dp),
+            contentAlignment = Alignment.TopEnd,
+        ) {
             Surface(
                 modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth().heightIn(max = 560.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -864,7 +892,10 @@ private fun WorkbenchSidebar(
     val metrics = LocalZephyrMetrics.current
     val installedSdks = state.candidates.count { it.kind == CandidateKind.Sdk }
     val localOnly = state.candidates.sumOf { it.localOnlyVersionCount }
-    val updates = availableCandidateUpdates(state.candidates, state.catalog).size
+    val updates =
+        remember(state.candidates, state.catalog) {
+            availableCandidateUpdates(state.candidates, state.catalog).size
+        }
     val activeTask = navigationTaskFor(state.route)
     var expandedTasks by remember { mutableStateOf(setOfNotNull(activeTask)) }
     LaunchedEffect(activeTask) {
@@ -1008,6 +1039,7 @@ private fun NavigationTaskGroup(
         label = task.label,
         selected = active,
         onClick = onToggle,
+        modifier = Modifier.semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
         badge = badge,
     )
     if (expanded) {
@@ -1041,18 +1073,21 @@ private fun NavigationResizeHandle(
     onDrag: (Float) -> Unit,
     onDragFinished: () -> Unit,
 ) {
+    val latestOnDrag by rememberUpdatedState(onDrag)
+    val latestOnDragFinished by rememberUpdatedState(onDragFinished)
     Box(
         modifier =
             Modifier
                 .width(7.dp)
                 .fillMaxHeight()
+                .semantics { contentDescription = "Resize navigation sidebar" }
                 .pointerInput(Unit) {
                     detectHorizontalDragGestures(
-                        onDragEnd = onDragFinished,
-                        onDragCancel = onDragFinished,
+                        onDragEnd = { latestOnDragFinished() },
+                        onDragCancel = { latestOnDragFinished() },
                     ) { change, dragAmount ->
                         change.consume()
-                        onDrag(dragAmount)
+                        latestOnDrag(dragAmount)
                     }
                 },
         contentAlignment = Alignment.Center,
@@ -1203,61 +1238,3 @@ private fun WorkbenchStatusBar(
         }
     }
 }
-
-private fun ZephyrUiState.Ready.busyLabel(): String? =
-    when {
-        batchUninstallProgress.any { it.status == BatchItemStatus.Running } -> {
-            val completed =
-                batchUninstallProgress.count {
-                    it.status == BatchItemStatus.Succeeded || it.status == BatchItemStatus.Failed
-                }
-            "Uninstalling ${completed + 1} of ${batchUninstallProgress.size}"
-        }
-
-        batchInstallProgress.any { it.status == BatchItemStatus.Running } -> {
-            val completed =
-                batchInstallProgress.count {
-                    it.status == BatchItemStatus.Succeeded || it.status == BatchItemStatus.Failed
-                }
-            "Installing ${completed + 1} of ${batchInstallProgress.size}"
-        }
-
-        localOnlyScanInProgress -> {
-            localOnlyScanProgress?.let {
-                "Scanning local-only ${it.completed}/${it.total}" +
-                    if (it.activeCandidates.isEmpty()) "" else " (${it.activeCandidates.joinToString()})"
-            } ?: "Scanning local-only versions"
-        }
-
-        storageScanInProgress -> {
-            "Measuring installed payloads"
-        }
-
-        isCatalogLoading -> {
-            "Loading SDKMAN catalog"
-        }
-
-        detailLoadingCandidate != null -> {
-            "Loading package details"
-        }
-
-        journalExportInProgress -> {
-            "Exporting operation journal"
-        }
-
-        diagnosticsExportInProgress -> {
-            "Exporting support bundle"
-        }
-
-        transactionPreviewLoading -> {
-            "Calculating disk impact"
-        }
-
-        isRefreshing -> {
-            "Refreshing SDKMAN state"
-        }
-
-        else -> {
-            null
-        }
-    }

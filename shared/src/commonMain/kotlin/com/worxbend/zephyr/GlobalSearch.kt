@@ -1,10 +1,12 @@
 package com.worxbend.zephyr
 
+import com.worxbend.zephyr.actions.ZEPHYR_ACTIONS
 import com.worxbend.zephyr.actions.ZephyrActionIds
 import com.worxbend.zephyr.actions.ZephyrActionRequest
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 
 internal enum class GlobalSearchKind(
@@ -80,9 +82,13 @@ internal fun buildGlobalSearchIndex(
                     buildList {
                         if (version.isDefault) add("Default")
                         if (version.isInstalled) add("Installed")
-                        if (version.isRemoteAvailable) add("Available")
-                        if (version.isConfirmedLocalOnly) add("Local-only")
-                        if (!version.isRemoteAvailable && !version.isConfirmedLocalOnly) add("Availability unknown")
+                        add(
+                            when (version.remoteAvailability) {
+                                RemoteAvailability.Available -> "Available"
+                                RemoteAvailability.LocalOnly -> "Local-only"
+                                RemoteAvailability.Unknown -> "Availability unknown"
+                            },
+                        )
                     }
                 add(
                     GlobalSearchItem(
@@ -172,60 +178,26 @@ private fun MutableList<GlobalSearchItem>.addSettingItems() {
     }
 }
 
+private val ACTION_SHORTCUTS: Map<String, String> =
+    mapOf(
+        ZephyrActionIds.REFRESH_INSTALLED to "Ctrl/⌘ Shift R",
+        ZephyrActionIds.SCAN_LOCAL_ONLY to "Ctrl/⌘ Shift L",
+    )
+
 private fun MutableList<GlobalSearchItem>.addActionItems() {
-    listOf(
-        CommandDefinition(
-            "Refresh local state",
-            "Reload installed SDKMAN candidates",
-            ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED),
-            "Ctrl/⌘ Shift R",
-        ),
-        CommandDefinition(
-            "Scan local-only versions",
-            "Audit installed versions against SDKMAN",
-            ZephyrActionRequest(ZephyrActionIds.SCAN_LOCAL_ONLY),
-            "Ctrl/⌘ Shift L",
-        ),
-        CommandDefinition(
-            "Check connectivity",
-            "Probe SDKMAN service reachability",
-            ZephyrActionRequest(ZephyrActionIds.REFRESH_CONNECTIVITY),
-        ),
-        CommandDefinition(
-            "Run connection diagnostics",
-            "Diagnose the active direct or proxy SDKMAN route",
-            ZephyrActionRequest(ZephyrActionIds.RUN_DIAGNOSTICS),
-        ),
-        CommandDefinition(
-            "Refresh SDKMAN metadata",
-            "Review a remote metadata refresh",
-            ZephyrActionRequest(ZephyrActionIds.REFRESH_METADATA),
-        ),
-        CommandDefinition(
-            "Check for SDKMAN updates",
-            "Review an SDKMAN self-update check",
-            ZephyrActionRequest(ZephyrActionIds.CHECK_SDKMAN_UPDATES),
-        ),
-    ).forEach { definition ->
+    ZEPHYR_ACTIONS.forEach { descriptor ->
         add(
             GlobalSearchItem(
-                id = "action:${definition.action.id}",
-                title = definition.title,
-                subtitle = definition.subtitle,
+                id = "action:${descriptor.id}",
+                title = descriptor.title,
+                subtitle = descriptor.description,
                 kind = GlobalSearchKind.Action,
-                target = GlobalSearchTarget.Execute(definition.action),
-                shortcut = definition.shortcut,
+                target = GlobalSearchTarget.Execute(ZephyrActionRequest(descriptor.id)),
+                shortcut = ACTION_SHORTCUTS[descriptor.id],
             ),
         )
     }
 }
-
-private data class CommandDefinition(
-    val title: String,
-    val subtitle: String,
-    val action: ZephyrActionRequest,
-    val shortcut: String? = null,
-)
 
 private fun GlobalSearchItem.matchScore(query: String): Int? {
     val normalizedTitle = title.lowercase()

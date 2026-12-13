@@ -133,4 +133,32 @@ class UserDocumentFilesTest {
                 root.toFile().deleteRecursively()
             }
         }
+
+    @Test
+    fun cleanupFailureDoesNotMaskPrimaryMoveExceptionOrCancellation() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-selected-cleanup-")
+            try {
+                val document = root.resolve("snapshot")
+                val moveFailureFiles =
+                    UserDocumentFiles(
+                        move = { _, _ -> throw java.io.IOException("primary move failure") },
+                        deleteTemporary = { throw java.io.IOException("cleanup failure") },
+                    )
+                val ioFailure = assertFailsWith<java.io.IOException> { moveFailureFiles.write(document, "new") { true } }
+                assertEquals("primary move failure", ioFailure.message)
+                assertEquals(listOf("cleanup failure"), ioFailure.suppressed.map { it.message })
+
+                val cancelFailureFiles =
+                    UserDocumentFiles(
+                        move = { _, _ -> throw CancellationException("cancelled move") },
+                        deleteTemporary = { throw java.io.IOException("cleanup failure") },
+                    )
+                val cancelFailure = assertFailsWith<CancellationException> { cancelFailureFiles.write(document, "new") { true } }
+                assertEquals("cancelled move", cancelFailure.message)
+                assertEquals(listOf("cleanup failure"), cancelFailure.suppressed.map { it.message })
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
 }

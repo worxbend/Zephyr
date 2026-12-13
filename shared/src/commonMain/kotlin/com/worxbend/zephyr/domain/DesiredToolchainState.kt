@@ -37,7 +37,7 @@ data class DesiredToolchainState(
     init {
         require(schemaVersion == CURRENT_DESIRED_STATE_SCHEMA) { "Unsupported desired-state schema." }
         require(sourceLabel.isNotBlank()) { "A desired-state source label is required." }
-        require(sourceLabel.none { it.code < 32 || it.code == 127 }) {
+        require(!sourceLabel.containsControlCharacters()) {
             "Desired-state source labels cannot contain control characters."
         }
         require(candidates.isNotEmpty()) { "A desired state requires at least one candidate." }

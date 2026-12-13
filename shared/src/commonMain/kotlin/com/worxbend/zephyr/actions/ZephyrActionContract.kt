@@ -1,5 +1,7 @@
 package com.worxbend.zephyr.actions
 
+import com.worxbend.zephyr.domain.containsControlCharacters
+
 const val ZEPHYR_ACTION_CONTRACT_VERSION = 1
 
 object ZephyrActionIds {
@@ -28,6 +30,24 @@ object ZephyrActionIds {
 
     @Suppress("ktlint:standard:property-naming")
     const val CheckSdkmanUpdates = CHECK_SDKMAN_UPDATES
+}
+
+enum class ZephyrAction(
+    val id: String,
+) {
+    RefreshInstalled(ZephyrActionIds.REFRESH_INSTALLED),
+    ScanLocalOnly(ZephyrActionIds.SCAN_LOCAL_ONLY),
+    RefreshConnectivity(ZephyrActionIds.REFRESH_CONNECTIVITY),
+    RunDiagnostics(ZephyrActionIds.RUN_DIAGNOSTICS),
+    RefreshMetadata(ZephyrActionIds.REFRESH_METADATA),
+    CheckSdkmanUpdates(ZephyrActionIds.CHECK_SDKMAN_UPDATES),
+    ;
+
+    companion object {
+        private val byId: Map<String, ZephyrAction> = entries.associateBy(ZephyrAction::id)
+
+        fun fromId(id: String): ZephyrAction? = byId[id]
+    }
 }
 
 data class ZephyrActionRequest(
@@ -68,11 +88,13 @@ fun ZephyrActionRequest.validationError(): String? {
     if (contractVersion != ZEPHYR_ACTION_CONTRACT_VERSION) return "Unsupported action contract version."
     val descriptor = ZEPHYR_ACTIONS.firstOrNull { it.id == id } ?: return "Unknown action ID."
     if (!parameters.keys.all { it in descriptor.allowedParameters }) return "Action contains unsupported parameters."
-    if (parameters.values.any { value -> value.length > 512 || value.any { it.code < 0x20 } }) {
+    if (parameters.values.any { value -> value.length > 512 || value.containsControlCharacters() }) {
         return "Action parameter contains invalid content."
     }
     return null
 }
+
+fun ZephyrActionRequest.resolveAction(): ZephyrAction? = if (validationError() != null) null else ZephyrAction.fromId(id)
 
 fun interface ZephyrActionHandler {
     fun handle(request: ZephyrActionRequest): Boolean

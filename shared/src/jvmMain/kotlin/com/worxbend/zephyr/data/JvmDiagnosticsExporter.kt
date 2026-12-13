@@ -4,10 +4,8 @@ import com.worxbend.zephyr.domain.DiagnosticsSnapshot
 import com.worxbend.zephyr.domain.SupportBundleExportResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -16,21 +14,24 @@ internal class JvmDiagnosticsExporter(
     private val outputDirectory: () -> Path = ::defaultDiagnosticsDirectory,
     private val clock: () -> Long = System::currentTimeMillis,
     private val sensitivePaths: () -> List<String> = ::defaultDiagnosticsSensitivePaths,
+    private val writeFile: (Path, String) -> Unit = ::createNewUtf8ExportFile,
 ) : DiagnosticsExporter {
     override suspend fun export(snapshot: DiagnosticsSnapshot): SupportBundleExportResult =
         withContext(Dispatchers.IO) {
             val directory = outputDirectory().toAbsolutePath().normalize()
             Files.createDirectories(directory)
             val timestamp = FILE_TIMESTAMP_FORMAT.format(Instant.ofEpochMilli(clock()).atZone(ZoneId.systemDefault()))
-            val destination = uniqueDiagnosticsDestination(directory, "zephyr-support-$timestamp", ".txt")
-            Files.writeString(
-                destination,
+            val content =
                 SensitiveTextRedactor(sensitivePaths() + listOfNotNull(snapshot.sdkmanStatus.home))
-                    .redact(snapshot.toSupportText()),
-                StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE,
-            )
+                    .redact(snapshot.toSupportText())
+            val destination =
+                writeUniqueExportFile(
+                    directory = directory,
+                    stem = "zephyr-support-$timestamp",
+                    extension = ".txt",
+                    content = content,
+                    writeFile = writeFile,
+                )
             SupportBundleExportResult(destination.toString())
         }
 }
@@ -90,19 +91,5 @@ private fun defaultDiagnosticsDirectory(): Path {
 }
 
 private fun defaultDiagnosticsSensitivePaths(): List<String> = defaultSensitiveExportPaths()
-
-private fun uniqueDiagnosticsDestination(
-    directory: Path,
-    stem: String,
-    extension: String,
-): Path {
-    var destination = directory.resolve("$stem$extension")
-    var suffix = 2
-    while (Files.exists(destination)) {
-        destination = directory.resolve("$stem-$suffix$extension")
-        suffix += 1
-    }
-    return destination
-}
 
 private val FILE_TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")

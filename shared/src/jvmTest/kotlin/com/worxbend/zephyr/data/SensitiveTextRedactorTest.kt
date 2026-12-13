@@ -140,4 +140,59 @@ class SensitiveTextRedactorTest {
         val text = "Install java 21-tem; SDKMAN 5.20; success 1/2."
         kotlin.test.assertEquals(text, SensitiveTextRedactor(emptyList()).redact(text))
     }
+
+    @Test
+    fun redactsUrlCredentialsAndAuthorizationHeadersWhilePreservingCredentialFreeUrls() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val withCredentials =
+            "Proxy http://build%20user:p%40ss%20word@proxy.example.com:8443/path and https://token@api.example.com/v1"
+        val redactedUrls = redactor.redact(withCredentials)
+        kotlin.test.assertEquals(
+            "Proxy http://<redacted-credentials>@proxy.example.com:8443/path and https://<redacted-credentials>@api.example.com/v1",
+            redactedUrls,
+        )
+        kotlin.test.assertEquals(redactedUrls, redactor.redact(redactedUrls))
+
+        val credentialFreeWithAtInPathAndQuery =
+            "See https://example.test/users/alice@example.com/profile?contact=bob@example.com#tag@1"
+        kotlin.test.assertEquals(
+            credentialFreeWithAtInPathAndQuery,
+            redactor.redact(credentialFreeWithAtInPathAndQuery),
+        )
+
+        val headers =
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret\n" +
+                "Proxy-Authorization: Basic dXNlcjpwYXNz\n" +
+                "Host: proxy.example.com"
+        val redactedHeaders = redactor.redact(headers)
+        kotlin.test.assertEquals(
+            "Authorization: <redacted-credentials>\n" +
+                "Proxy-Authorization: <redacted-credentials>\n" +
+                "Host: proxy.example.com",
+            redactedHeaders,
+        )
+        kotlin.test.assertEquals(redactedHeaders, redactor.redact(redactedHeaders))
+    }
+
+    @Test
+    fun handlesUnclosedQuotedApostropheInputsInLinearTime() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val adversarialInputs =
+            listOf(
+                "\"/srv/" + "O'Reilly/".repeat(200),
+                "'/srv/" + "O'Reilly/".repeat(200),
+                "'/srv/" + "a' ".repeat(200) + "unclosed",
+                "'/srv/" + "'/srv/".repeat(200),
+            )
+        // Warm up regex/scanner once before measuring.
+        redactor.redact("\"/srv/O'Reilly/warmup")
+        adversarialInputs.forEach { input ->
+            val started = System.nanoTime()
+            val redacted = redactor.redact(input)
+            val elapsedMillis = (System.nanoTime() - started) / 1_000_000
+            assertTrue(elapsedMillis < 10, "Redaction took ${elapsedMillis}ms for input length ${input.length}")
+            assertFalse(redacted.contains("Reilly"), redacted)
+            assertTrue(redacted.contains("<redacted-path>"), redacted)
+        }
+    }
 }

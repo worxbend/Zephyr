@@ -141,9 +141,8 @@ class AppSettingsStore(
                             } else {
                                 SettingsCloseResult.Saved(savedRevision)
                             }
-                        if (!request.acknowledgement.isCancelled && result is SettingsCloseResult.Saved) {
+                        if (result is SettingsCloseResult.Saved && request.acknowledgement.complete(result)) {
                             requests.close()
-                            request.acknowledgement.complete(result)
                             scope.cancel()
                             break
                         }
@@ -187,6 +186,7 @@ class AppSettingsStore(
             }
         if (result != null) return result
         acknowledgement.cancel()
+        if (acknowledgement.isCompleted && !acknowledgement.isCancelled) return acknowledgement.await()
         return SettingsCloseResult.TimedOut(_saveStatus.value)
     }
 

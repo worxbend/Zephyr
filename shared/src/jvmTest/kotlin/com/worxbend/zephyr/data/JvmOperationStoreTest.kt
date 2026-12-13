@@ -11,6 +11,7 @@ import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.UpdateActivationTarget
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -261,5 +262,16 @@ class JvmOperationStoreTest {
     fun rejectsUnknownLedgerVersions() {
         val failure = runCatching { parseOperationLedger("ZEPHYR_TASK_CENTER\t99\n") }.exceptionOrNull()
         assertTrue(failure is IllegalArgumentException)
+    }
+
+    @Test
+    fun defaultOperationStorePathFallsBackForRelativeOrInvalidXdgStateHome() {
+        val fallback = Path.of("/home/tester", ".local", "state", "zephyr", "task-center-v1.ledger")
+        assertEquals(fallback, defaultOperationStorePath(xdgStateHome = "relative/state", userHome = "/home/tester"))
+        assertEquals(fallback, defaultOperationStorePath(xdgStateHome = "bad\u0000state", userHome = "/home/tester"))
+        assertEquals(
+            Path.of("/var/tmp/xdg-state/zephyr/task-center-v1.ledger"),
+            defaultOperationStorePath(xdgStateHome = "/var/tmp/xdg-state", userHome = "/home/tester"),
+        )
     }
 }

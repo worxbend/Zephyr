@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.formatLocalTimestamp
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus
+import com.worxbend.zephyr.domain.OperationStepStatus
 import com.worxbend.zephyr.domain.RecoveryAction
 import com.worxbend.zephyr.domain.hasIndeterminateSteps
 import com.worxbend.zephyr.domain.recoveryGuidance
@@ -175,13 +176,11 @@ internal fun OperationJournalCard(
                     Badge(
                         step.status.label,
                         when (step.status) {
-                            com.worxbend.zephyr.domain.OperationStepStatus.Succeeded -> BadgeTone.Success
-
-                            com.worxbend.zephyr.domain.OperationStepStatus.Failed,
-                            com.worxbend.zephyr.domain.OperationStepStatus.Indeterminate,
-                            -> BadgeTone.Warning
-
-                            else -> BadgeTone.Neutral
+                            OperationStepStatus.Succeeded -> BadgeTone.Success
+                            OperationStepStatus.Failed -> BadgeTone.Error
+                            OperationStepStatus.Running -> BadgeTone.Primary
+                            OperationStepStatus.Interrupted, OperationStepStatus.Indeterminate -> BadgeTone.Warning
+                            OperationStepStatus.Pending, OperationStepStatus.Skipped -> BadgeTone.Neutral
                         },
                     )
                     step.outcome?.let {

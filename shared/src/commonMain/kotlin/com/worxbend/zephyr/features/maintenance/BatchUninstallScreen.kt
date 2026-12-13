@@ -13,7 +13,6 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -22,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.domain.BatchItemStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
@@ -33,13 +33,18 @@ internal fun BatchUninstallScreen(
     viewModel: ZephyrViewModel,
 ) {
     val metrics = LocalZephyrMetrics.current
-    val items = uninstallSelectionItems(state.candidates, state.protectedVersions)
-    val eligible = items.filter { it.blockedReason == null }
-    val eligibleIds = eligible.map { "${it.target.candidate}:${it.target.version}" }
+    val items =
+        remember(state.candidates, state.protectedVersions) {
+            uninstallSelectionItems(state.candidates, state.protectedVersions)
+        }
+    val eligible = remember(items) { items.filter { it.blockedReason == null } }
+    val eligibleIdSet =
+        remember(eligible) {
+            eligible.mapTo(linkedSetOf()) { "${it.target.candidate}:${it.target.version}" }
+        }
+    val groupedItems = remember(items) { items.groupBy { it.displayName } }
     var selected by remember { mutableStateOf(emptySet<String>()) }
-    LaunchedEffect(eligibleIds) {
-        selected = selected.intersect(eligibleIds.toSet())
-    }
+    val effectiveSelected = remember(selected, eligibleIdSet) { selected.intersect(eligibleIdSet) }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -66,34 +71,34 @@ internal fun BatchUninstallScreen(
         ) {
             ZephyrToolbarButton(
                 label =
-                    if (selected.size == eligible.size && eligible.isNotEmpty()) {
+                    if (effectiveSelected.size == eligible.size && eligible.isNotEmpty()) {
                         "Clear selection"
                     } else {
                         "Select all eligible"
                     },
                 onClick = {
-                    selected = if (selected.size == eligible.size) emptySet() else eligibleIds.toSet()
+                    selected = if (effectiveSelected.size == eligible.size) emptySet() else eligibleIdSet
                 },
                 enabled = eligible.isNotEmpty(),
             )
             Text(
-                "${selected.size} selected • ${items.size - eligible.size} excluded",
+                "${effectiveSelected.size} selected • ${items.size - eligible.size} excluded",
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             ZephyrDestructiveButton(
-                label = "Review uninstall (${selected.size})",
+                label = "Review uninstall (${effectiveSelected.size})",
                 onClick = {
                     val targets =
                         eligible
-                            .filter { "${it.target.candidate}:${it.target.version}" in selected }
+                            .filter { "${it.target.candidate}:${it.target.version}" in effectiveSelected }
                             .map { it.target }
                     if (targets.isNotEmpty()) {
                         viewModel.requestTransaction(SdkmanTransaction.BatchUninstall(targets))
                     }
                 },
-                enabled = selected.isNotEmpty(),
+                enabled = effectiveSelected.isNotEmpty(),
             )
         }
         if (state.batchUninstallProgress.isNotEmpty()) {
@@ -130,8 +135,8 @@ internal fun BatchUninstallScreen(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(metrics.spacing),
         ) {
-            items.groupBy { it.displayName }.forEach { (candidate, versions) ->
-                item {
+            groupedItems.forEach { (candidate, versions) ->
+                item(key = "header:$candidate") {
                     Text(candidate, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 }
                 items(versions, key = { "${it.target.candidate}:${it.target.version}" }) { item ->
@@ -144,10 +149,10 @@ internal fun BatchUninstallScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Checkbox(
-                                checked = id in selected,
+                                checked = id in effectiveSelected,
                                 enabled = enabled,
                                 onCheckedChange = { checked ->
-                                    selected = if (checked) selected + id else selected - id
+                                    selected = if (checked) effectiveSelected + id else effectiveSelected - id
                                 },
                             )
                             CandidateIcon(item.kind)
@@ -165,3 +170,12 @@ internal fun BatchUninstallScreen(
         }
     }
 }
+
+internal fun batchStatusTone(status: BatchItemStatus): BadgeTone =
+    when (status) {
+        BatchItemStatus.Succeeded -> BadgeTone.Success
+        BatchItemStatus.Failed -> BadgeTone.Error
+        BatchItemStatus.Skipped -> BadgeTone.Warning
+        BatchItemStatus.Running -> BadgeTone.Primary
+        BatchItemStatus.Pending -> BadgeTone.Neutral
+    }

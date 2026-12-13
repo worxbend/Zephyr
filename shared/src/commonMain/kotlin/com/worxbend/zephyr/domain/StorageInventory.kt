@@ -42,8 +42,8 @@ data class VersionStorage(
     val cleanupDisposition: StorageCleanupDisposition
         get() =
             when {
-                isProtected -> StorageCleanupDisposition.BlockedProtected
                 isDefault -> StorageCleanupDisposition.BlockedDefault
+                isProtected -> StorageCleanupDisposition.BlockedProtected
                 remoteAvailability == RemoteAvailability.LocalOnly -> StorageCleanupDisposition.VerifiedLocalOnly
                 else -> StorageCleanupDisposition.OptionalNonDefault
             }
@@ -63,6 +63,11 @@ data class StorageTotal(
     val knownBytes: Long,
     val unknownEntries: Int,
 ) {
+    init {
+        require(knownBytes >= 0) { "Known storage bytes cannot be negative." }
+        require(unknownEntries >= 0) { "Unknown storage entry count cannot be negative." }
+    }
+
     val exactBytes: Long?
         get() = knownBytes.takeIf { unknownEntries == 0 }
 
@@ -75,8 +80,7 @@ data class CandidateStorage(
     val displayName: String,
     val versions: List<VersionStorage>,
 ) {
-    val total: StorageTotal
-        get() = versions.storageTotal()
+    val total: StorageTotal = versions.storageTotal()
 }
 
 data class StorageInventory(

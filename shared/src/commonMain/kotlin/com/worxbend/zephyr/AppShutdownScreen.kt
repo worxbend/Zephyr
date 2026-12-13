@@ -11,7 +11,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.settings.TextScale
+import com.worxbend.zephyr.settings.UiDensity
 
 /** Replaces route content during shutdown so no feature can admit more work. */
 @Composable
@@ -19,8 +23,17 @@ fun AppShutdownScreen(
     failure: String?,
     onRetry: () -> Unit,
     onExitWithoutAcknowledgement: () -> Unit,
+    darkTheme: Boolean = false,
+    density: UiDensity = UiDensity.Compact,
+    textScale: TextScale = TextScale.Percent100,
+    reducedMotion: Boolean = false,
 ) {
-    ZephyrTheme(darkTheme = false) {
+    ZephyrTheme(
+        darkTheme = darkTheme,
+        density = density,
+        textScale = textScale,
+        reducedMotion = reducedMotion,
+    ) {
         Surface(Modifier.fillMaxSize()) {
             Column(
                 Modifier.fillMaxSize().padding(48.dp),
@@ -35,6 +48,7 @@ fun AppShutdownScreen(
                     } else {
                         "Shutdown needs attention"
                     },
+                    modifier = Modifier.semantics { heading() },
                     style = MaterialTheme.typography.headlineMedium,
                 )
                 if (failure == null) {

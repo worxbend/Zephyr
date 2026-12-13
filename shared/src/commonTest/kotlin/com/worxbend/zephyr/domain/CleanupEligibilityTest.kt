@@ -2,6 +2,7 @@ package com.worxbend.zephyr.domain
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class CleanupEligibilityTest {
@@ -23,10 +24,23 @@ class CleanupEligibilityTest {
 
     @Test
     fun defaultsAndProtectionAreExcludedWithoutRejectingOtherVersions() {
-        val result = cleanupEligibility(candidate, setOf(ProtectedVersion("gradle", "8.0")), true)
+        val result =
+            cleanupEligibility(
+                candidate,
+                setOf(ProtectedVersion("gradle", "8.0"), ProtectedVersion("gradle", "8.1")),
+                true,
+            )
         assertEquals(listOf("7.6"), result.eligibleVersions)
         assertEquals(CleanupBlockReason.Protected, result.blockedReasons["8.0"])
         assertEquals(CleanupBlockReason.Default, result.blockedReasons["8.1"])
+    }
+
+    @Test
+    fun containsTargetIgnoresInvalidIdentifiersWithoutThrowing() {
+        val protectedVersions = setOf(ProtectedVersion("gradle", "8.0"))
+        assertTrue(protectedVersions.containsTarget("gradle", "8.0"))
+        assertFalse(protectedVersions.containsTarget("../gradle", "8.0"))
+        assertFalse(protectedVersions.containsTarget("gradle", "8.0;bad"))
     }
 
     @Test

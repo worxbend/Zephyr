@@ -4,6 +4,7 @@ import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.UninstallTarget
+import com.worxbend.zephyr.domain.containsTarget
 
 internal data class UninstallSelectionItem(
     val target: UninstallTarget,
@@ -21,7 +22,7 @@ internal fun uninstallSelectionItems(
             candidate.installedVersions
                 .filter { it.isInstalled }
                 .map { version ->
-                    val protected = ProtectedVersion(candidate.name, version.version) in protectedVersions
+                    val protected = protectedVersions.containsTarget(candidate.name, version.version)
                     UninstallSelectionItem(
                         target = UninstallTarget(candidate.name, version.version),
                         displayName = candidate.displayName,
