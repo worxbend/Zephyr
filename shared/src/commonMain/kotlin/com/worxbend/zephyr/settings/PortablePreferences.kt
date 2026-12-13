@@ -118,51 +118,62 @@ fun parsePortablePreferences(content: String): PortablePreferences {
     val lines = content.lineSequence().filter(String::isNotBlank).toList()
     require(lines.firstOrNull() == "zephyr-portable-preferences=1") { "Unsupported portable preferences schema." }
     val scalars = linkedMapOf<String, String>()
-    for (line in lines.drop(1)) {
-        if ('\t' in line) continue
-        val separatorIndex = line.indexOf('=')
-        require(separatorIndex > 0) { "Malformed portable preference line." }
-        val key = line.substring(0, separatorIndex)
-        require(key in V1_SCALAR_KEYS) { "Unsupported portable preference key: $key." }
-        require(key !in scalars) { "Duplicate portable preference key: $key." }
-        scalars[key] = line.substring(separatorIndex + 1)
-    }
-
-    fun scalar(key: String) = requireNotNull(scalars[key]) { "Missing $key preference." }
     val favoriteCandidates = linkedSetOf<String>()
     val favoriteJdkVendors = linkedSetOf<String>()
     val recentCandidates = mutableListOf<String>()
     val profileTargets = linkedMapOf<String, MutableList<InstallTarget>>()
+    val profileCandidates = linkedMapOf<String, MutableSet<String>>()
     val savedJdkFilters = mutableListOf<SavedJdkFilter>()
 
-    for (line in lines.drop(1).filter { '\t' in it }) {
+    for (line in lines.drop(1)) {
+        if ('\t' !in line) {
+            val separatorIndex = line.indexOf('=')
+            require(separatorIndex > 0) { "Malformed portable preference line." }
+            val key = line.substring(0, separatorIndex)
+            require(key in V1_SCALAR_KEYS) { "Unsupported portable preference key: $key." }
+            require(key !in scalars) { "Duplicate portable preference key: $key." }
+            scalars[key] = line.substring(separatorIndex + 1)
+            continue
+        }
         val rawFields = line.split('\t')
         when (val tag = rawFields.first()) {
             "favorite-candidate" -> {
                 require(rawFields.size == 2) { "Malformed favorite-candidate record." }
-                favoriteCandidates += rawFields[1].unescaped()
+                val value = rawFields[1].unescaped()
+                require(value.isNotBlank()) { "Favorite candidate must not be blank." }
+                favoriteCandidates += value
             }
 
             "favorite-vendor" -> {
                 require(rawFields.size == 2) { "Malformed favorite-vendor record." }
-                favoriteJdkVendors += rawFields[1].unescaped()
+                val value = rawFields[1].unescaped()
+                require(value.isNotBlank()) { "Favorite vendor must not be blank." }
+                favoriteJdkVendors += value
             }
 
             "recent" -> {
                 require(rawFields.size == 2) { "Malformed recent record." }
-                recentCandidates += rawFields[1].unescaped()
+                val value = rawFields[1].unescaped()
+                require(value.isNotBlank()) { "Recent candidate must not be blank." }
+                recentCandidates += value
             }
 
             "profile" -> {
                 val (profileName, target) = parseProfileTarget(rawFields)
+                val seenCandidates = profileCandidates.getOrPut(profileName) { linkedSetOf() }
+                require(seenCandidates.add(target.candidate)) {
+                    "Duplicate candidate '${target.candidate}' in profile '$profileName'."
+                }
                 profileTargets.getOrPut(profileName) { mutableListOf() } += target
             }
 
             "filter" -> {
                 require(rawFields.size == 6) { "Malformed filter record." }
+                val name = rawFields[1].unescaped()
+                require(name.isNotBlank()) { "Saved filter name must not be blank." }
                 savedJdkFilters +=
                     SavedJdkFilter(
-                        rawFields[1].unescaped(),
+                        name,
                         rawFields[2].unescaped(),
                         rawFields[3].unescaped(),
                         rawFields[4].unescaped().ifBlank { null },
@@ -176,6 +187,7 @@ fun parsePortablePreferences(content: String): PortablePreferences {
         }
     }
 
+    fun scalar(key: String) = requireNotNull(scalars[key]) { "Missing $key preference." }
     val profiles = profileTargets.map { (name, targets) -> ToolchainProfile(name, targets.toList()) }
     return PortablePreferences(
         enumValueOf(scalar("theme")),
@@ -223,10 +235,11 @@ private fun String.unescaped(): String {
         if (escaped) {
             result.append(
                 when (character) {
+                    '\\' -> '\\'
                     't' -> '\t'
                     'n' -> '\n'
                     'r' -> '\r'
-                    else -> character
+                    else -> throw IllegalArgumentException("Unsupported escape sequence: \\$character.")
                 },
             )
             escaped = false
@@ -236,6 +249,6 @@ private fun String.unescaped(): String {
             result.append(character)
         }
     }
-    if (escaped) result.append('\\')
+    require(!escaped) { "Unterminated escape sequence in portable preferences." }
     return result.toString()
 }

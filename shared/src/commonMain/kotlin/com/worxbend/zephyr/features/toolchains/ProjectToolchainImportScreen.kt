@@ -59,7 +59,7 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
                 enabled = !loading,
             )
         }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        error?.let { InlineFeedbackText(message = it, isError = true) }
         val current = document
         if (current == null) {
             EmptyState(
@@ -126,11 +126,7 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
                         ) {
                             Badge(
                                 item.status.label,
-                                when (item.status) {
-                                    ProjectTargetStatus.Current -> BadgeTone.Success
-                                    ProjectTargetStatus.DefaultChange -> BadgeTone.Primary
-                                    ProjectTargetStatus.Install -> BadgeTone.Warning
-                                },
+                                item.status.badgeTone(),
                             )
                         }
                     }

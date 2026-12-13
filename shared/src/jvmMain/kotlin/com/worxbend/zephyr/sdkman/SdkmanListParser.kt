@@ -10,7 +10,7 @@ import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 
 object SdkmanListParser {
-    private val installLine = Regex("""sdk\s+install\s+([a-zA-Z0-9._-]+)""")
+    private val installLine = Regex("""^\s*\$\s+sdk\s+install\s+([a-zA-Z0-9._-]+)\s*$""")
     private val url = Regex("""https?://\S+""")
     private val parens = Regex("""\(([^)]+)\)""")
 
@@ -20,11 +20,19 @@ object SdkmanListParser {
     ): List<CandidateCatalogItem> {
         val lines = output.lines()
         val items = mutableListOf<CandidateCatalogItem>()
+        var blockStart = 0
         for (index in lines.indices) {
-            val match = installLine.find(lines[index]) ?: continue
+            val line = lines[index]
+            if (line.trim().startsWith("---")) {
+                blockStart = index + 1
+                continue
+            }
+            val match = installLine.matchEntire(line) ?: continue
+            val currentBlockStart = blockStart
+            blockStart = index + 1
             val name = match.groupValues[1]
             if (!isValidSdkmanCandidateName(name)) continue
-            val block = candidateBlock(lines, index)
+            val block = candidateBlock(lines, currentBlockStart, index)
             val header = block.firstOrNull()?.trim()
             val headerMatch = header?.let(::parseCandidateHeader)
             val title = headerMatch?.title ?: header
@@ -76,15 +84,11 @@ object SdkmanListParser {
 
     private fun candidateBlock(
         lines: List<String>,
+        startIndex: Int,
         installLineIndex: Int,
-    ): List<String> {
-        val start =
-            lines
-                .subList(0, installLineIndex)
-                .indexOfLast { it.trim().startsWith("---") }
-                .let { if (it < 0) 0 else it + 1 }
-        return lines
-            .subList(start, installLineIndex)
+    ): List<String> =
+        lines
+            .subList(startIndex, installLineIndex)
             .map { it.trimEnd() }
             .dropWhile { line ->
                 val trimmed = line.trim()
@@ -95,7 +99,6 @@ object SdkmanListParser {
                     trimmed.startsWith("j-") ||
                     trimmed.startsWith("k-")
             }.dropLastWhile { it.trim().isBlank() }
-    }
 
     fun parseVersions(output: String): List<CandidateVersion> = parseVersionsReport(output).versions
 
@@ -420,9 +423,38 @@ fun versionComparator(): Comparator<CandidateVersion> =
         .thenByDescending { semanticPrefix(it.version) }
         .thenBy { it.version }
 
-private fun semanticPrefix(version: String): String =
-    version
-        .substringBefore('-')
-        .split('.', '_')
-        .mapNotNull { it.toIntOrNull() }
-        .joinToString(".") { it.toString().padStart(4, '0') }
+private fun semanticPrefix(version: String): SemanticPrefix =
+    SemanticPrefix(
+        version
+            .substringBefore('-')
+            .split('.', '_')
+            .mapNotNull(::normalizeNumericSegment),
+    )
+
+private fun normalizeNumericSegment(segment: String): String? {
+    if (segment.isEmpty() || !segment.all { it in '0'..'9' }) return null
+    val normalized = segment.trimStart('0')
+    return normalized.ifEmpty { "0" }
+}
+
+private class SemanticPrefix(
+    private val segments: List<String>,
+) : Comparable<SemanticPrefix> {
+    override fun compareTo(other: SemanticPrefix): Int {
+        val sharedCount = minOf(segments.size, other.segments.size)
+        for (index in 0 until sharedCount) {
+            val comparison = compareNumericSegment(segments[index], other.segments[index])
+            if (comparison != 0) return comparison
+        }
+        return segments.size.compareTo(other.segments.size)
+    }
+}
+
+private fun compareNumericSegment(
+    left: String,
+    right: String,
+): Int {
+    val lengthComparison = left.length.compareTo(right.length)
+    if (lengthComparison != 0) return lengthComparison
+    return left.compareTo(right)
+}

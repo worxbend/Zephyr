@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -162,7 +161,10 @@ internal fun CandidateTable(
 ) {
     val spacing = LocalZephyrMetrics.current.spacing
     val clipboard = LocalAppServices.current.clipboardService
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(spacing)) {
+    ZephyrLazyScrollPane(
+        modifier = Modifier.fillMaxSize(),
+        spacing = spacing,
+    ) {
         items(candidates, key = Candidate::name) { candidate ->
             val trustedCleanupVersions = cleanupVersionsByCandidate[candidate.name]
             val cleanable =
@@ -246,7 +248,10 @@ internal fun PackageTable(
 ) {
     val spacing = LocalZephyrMetrics.current.spacing
     val clipboard = LocalAppServices.current.clipboardService
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(spacing)) {
+    ZephyrLazyScrollPane(
+        modifier = Modifier.fillMaxSize(),
+        spacing = spacing,
+    ) {
         items(packages, key = CandidateCatalogItem::name) { item ->
             val favorite = item.name in favoriteCandidates
             val contextActions =
@@ -492,15 +497,31 @@ internal fun JdkVersionCard(
     onClean: () -> Unit,
     onOpenTerminal: (() -> Unit)? = null,
     cleanupEligible: Boolean = false,
+    terminalLaunching: Boolean = false,
 ) {
     val metrics = LocalZephyrMetrics.current
     val clipboard = LocalAppServices.current.clipboardService
     val contextActions =
-        remember(version.identifier, isProtected, cleanupEligible, onOpenTerminal, onToggleProtected, onClean, clipboard) {
+        remember(
+            version.identifier,
+            isProtected,
+            cleanupEligible,
+            terminalLaunching,
+            onOpenTerminal,
+            onToggleProtected,
+            onClean,
+            clipboard,
+        ) {
             buildList {
                 add(ContextAction("Copy version") { clipboard.copy(version.identifier) })
                 onOpenTerminal?.let { open ->
-                    add(ContextAction("Open activated terminal") { open() })
+                    add(
+                        ContextAction(
+                            label = "Open activated terminal",
+                            enabled = !terminalLaunching,
+                            onClick = open,
+                        ),
+                    )
                 }
                 add(ContextAction(if (isProtected) "Unpin" else "Protect") { onToggleProtected() })
                 if (cleanupEligible) {
@@ -545,7 +566,11 @@ internal fun JdkVersionCard(
             ) {
                 CopyTextButton(version.identifier, "Copy version")
                 if (onOpenTerminal != null) {
-                    TextButton(onClick = onOpenTerminal) { Text("Terminal") }
+                    TerminalLaunchButton(
+                        launching = terminalLaunching,
+                        enabled = !terminalLaunching,
+                        onClick = onOpenTerminal,
+                    )
                 }
                 TextButton(onClick = onToggleProtected) { Text(if (isProtected) "Unpin" else "Protect") }
                 if (cleanupEligible) {

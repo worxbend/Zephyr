@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.logging.invalidateLogRedactor
+import com.worxbend.zephyr.sdkman.validateSdkmanHomeForSourcing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -12,10 +13,15 @@ import java.nio.file.Path
 import java.util.prefs.Preferences
 import javax.swing.JFileChooser
 
+fun interface SdkmanHomePathResolver {
+    fun resolveHome(): Path
+}
+
 internal class JvmSdkmanHomeConfigurationService(
     private val preferences: Preferences = Preferences.userNodeForPackage(JvmSdkmanHomeConfigurationService::class.java),
     private val chooseDirectory: () -> Path? = ::chooseSdkmanDirectory,
-) : SdkmanHomeConfigurationService {
+) : SdkmanHomeConfigurationService,
+    SdkmanHomePathResolver {
     override suspend fun configuredPath(): String? =
         withContext(Dispatchers.IO) {
             configuredHome()?.toString()
@@ -29,23 +35,41 @@ internal class JvmSdkmanHomeConfigurationService(
             validateSdkmanHome(selected)?.let {
                 return@withContext SdkmanHomeSelectionResult(false, message = it)
             }
+            val previous = preferences.get(HOME_KEY, null)
             preferences.put(HOME_KEY, selected.toString())
-            preferences.flush()
+            try {
+                preferences.flush()
+            } catch (primaryFailure: Throwable) {
+                preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
+                throw primaryFailure
+            }
             invalidateLogRedactor()
             SdkmanHomeSelectionResult(true, selected.toString(), "Custom SDKMAN home saved. Restart Zephyr to apply it.")
         }
 
     override suspend fun clear(): SdkmanHomeSelectionResult =
         withContext(Dispatchers.IO) {
+            val previous = preferences.get(HOME_KEY, null)
             preferences.remove(HOME_KEY)
-            preferences.flush()
+            try {
+                preferences.flush()
+            } catch (primaryFailure: Throwable) {
+                preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
+                throw primaryFailure
+            }
             invalidateLogRedactor()
             SdkmanHomeSelectionResult(true, message = "Custom SDKMAN home cleared. Restart Zephyr to use automatic discovery.")
         }
 
+    override fun resolveHome(): Path =
+        resolveHome(
+            environmentSdkmanDir = System.getenv("SDKMAN_DIR"),
+            userHome = System.getProperty("user.home"),
+        )
+
     internal fun resolveHome(
-        environmentSdkmanDir: String? = System.getenv("SDKMAN_DIR"),
-        userHome: String = System.getProperty("user.home"),
+        environmentSdkmanDir: String?,
+        userHome: String,
     ): Path =
         configuredHome()
             ?: environmentSdkmanDir?.takeIf(String::isNotBlank)?.let(::parsePathOrNull)
@@ -109,8 +133,12 @@ internal fun validateSdkmanHome(path: Path): String? {
             "The selected SDKMAN src directory must not be a symbolic link."
         }
 
+        Files.exists(src, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(src, LinkOption.NOFOLLOW_LINKS) -> {
+            "The selected SDKMAN src entry must be a directory."
+        }
+
         else -> {
-            null
+            validateSdkmanHomeForSourcing(path)
         }
     }
 }
@@ -125,5 +153,24 @@ private fun chooseSdkmanDirectory(): Path? =
             }
         if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) chooser.selectedFile.toPath() else null
     }
+
+internal fun Preferences.restoreKeyAfterFailure(
+    key: String,
+    priorValue: String?,
+    primaryFailure: Throwable,
+) {
+    try {
+        if (priorValue == null) {
+            remove(key)
+        } else {
+            put(key, priorValue)
+        }
+        flush()
+    } catch (rollbackFailure: Throwable) {
+        if (rollbackFailure !== primaryFailure) {
+            primaryFailure.addSuppressed(rollbackFailure)
+        }
+    }
+}
 
 actual fun createSdkmanHomeConfigurationService(): SdkmanHomeConfigurationService = JvmSdkmanHomeConfigurationService()

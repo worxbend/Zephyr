@@ -51,4 +51,49 @@ internal class GenerationJobSlot {
             }
         }
     }
+
+    /**
+     * Installs [job] for an externally coordinated monotonic [generation]. Refuses to overwrite
+     * any newer generation (`> generation`) and cancels [job] immediately when obsolete.
+     */
+    fun installForGeneration(
+        generation: Long,
+        job: Job,
+    ): Boolean {
+        while (true) {
+            val current = state.value
+            if (generation < current.generation) {
+                job.cancel()
+                return false
+            }
+            val next = SlotState(generation = generation, job = job)
+            if (state.compareAndSet(current, next)) {
+                if (current.job !== job) {
+                    current.job?.cancel()
+                }
+                job.invokeOnCompletion {
+                    state.compareAndSet(next, SlotState(generation = generation, job = null))
+                }
+                return true
+            }
+        }
+    }
+
+    /**
+     * Cancels any active job at or below [generation] and advances the slot fence to [generation].
+     * Refuses to cancel or rewind any newer generation (`> generation`).
+     */
+    fun cancelUpTo(generation: Long): Boolean {
+        while (true) {
+            val current = state.value
+            if (current.generation > generation) {
+                return false
+            }
+            val next = SlotState(generation = generation, job = null)
+            if (state.compareAndSet(current, next)) {
+                current.job?.cancel()
+                return true
+            }
+        }
+    }
 }

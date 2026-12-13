@@ -51,6 +51,7 @@ internal class UserDocumentFiles(
         val directory = requireNotNull(selected.parent).toRealPath()
         val destination = directory.resolve(selected.fileName)
         val original = attributes(destination)
+        currentCoroutineContext().ensureActive()
         if (original != null && !confirmOverwrite()) return false
         currentCoroutineContext().ensureActive()
         val bytes = content.toByteArray(UTF_8)

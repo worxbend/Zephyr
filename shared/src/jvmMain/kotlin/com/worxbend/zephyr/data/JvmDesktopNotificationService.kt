@@ -2,11 +2,20 @@ package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 internal class JvmDesktopNotificationService(
     private val executable: File = File("/usr/bin/notify-send"),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : DesktopNotificationService {
+    override suspend fun showAsync(
+        title: String,
+        message: String,
+    ): Boolean = withContext(ioDispatcher) { show(title, message) }
+
     override fun show(
         title: String,
         message: String,

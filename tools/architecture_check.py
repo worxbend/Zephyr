@@ -51,6 +51,7 @@ CORE_LAYER_ALLOWED = {
     "data": ("domain", "data", "settings"),
     "application": ("domain", "application", "data", "settings", "logging"),
 }
+NONVISUAL_LAYERS = ("runtime", "viewmodel")
 PROCESS_NAMES = {"Process", "ProcessBuilder", "ProcessHandle", "Runtime", "Thread", "GlobalScope"}
 SYSTEM_MEMBERS = {
     "getenv", "getProperty", "getProperties", "setProperty", "setProperties",
@@ -60,7 +61,7 @@ SYSTEM_MEMBERS = {
 }
 ADAPTER_NAMES = {
     "ApacheCommonsSdkmanCommandRunner", "SdkmanProcessSession",
-    "SdkmanFilesystemInspector", "SecretToolExecutor", "SecretToolProxyCredentialStore",
+    "SdkmanFilesystemInspector", "SecretToolExecutor", "SecretToolProxyStore",
     "AtomicDocumentStore", "SettingsSnapshotPersistence",
 }
 MODIFIERS = {"public", "internal", "private", "protected", "suspend", "inline", "expect"}
@@ -205,12 +206,37 @@ def expect_factory(tokens, index):
     return "expect" in modifiers
 
 
+def _is_identifier(text):
+    return bool(text) and (text[0].isalpha() or text[0] == "_")
+
+
+def _is_import_directive(tokens, index, brace_depth):
+    if brace_depth != 0 or tokens[index].text != "import":
+        return False
+    if index + 1 >= len(tokens):
+        return False
+    if index > 0:
+        prev = tokens[index - 1].text
+        if prev in {".", "fun", "val", "var", "::", "="}:
+            return False
+        if index >= 2 and tokens[index - 2].text == ":" and prev == ":":
+            return False
+    nxt = tokens[index + 1].text
+    return nxt not in {"(", "="} and _is_identifier(nxt)
+
+
 def check_source(path, source, factories=None):
     """Return violations for one commonMain file, using path AND package scopes."""
     path = Path(path)
     if COMMON not in path.parents:
         return []
-    tokens = tokenize(source)
+    return _check_tokens(path, source, tokenize(source), factories)
+
+
+def _check_tokens(path, source, tokens, factories=None):
+    path = Path(path)
+    if COMMON not in path.parents:
+        return []
     package = ""
     for i, token in enumerate(tokens[:-1]):
         if token.text == "package":
@@ -229,7 +255,11 @@ def check_source(path, source, factories=None):
     ]
     core = bool(matched_layers)
     presenter = (layer_root == "features" or inside(package, PACKAGE + ".features")) and path.name.endswith("Presenter.kt")
-    isolated = core or presenter
+    nonvisual = any(
+        layer_root == layer or inside(package, PACKAGE + "." + layer)
+        for layer in NONVISUAL_LAYERS
+    )
+    isolated = core or presenter or nonvisual
     allowed_core = (
         tuple(
             PACKAGE + "." + target
@@ -247,8 +277,15 @@ def check_source(path, source, factories=None):
         violations.add(Violation(path.as_posix(), source.count("\n", 0, token.offset) + 1, rule, detail))
 
     imports = set()
-    for i, token in enumerate(tokens[:-1]):
-        if token.text != "import":
+    brace_depth = 0
+    for i, token in enumerate(tokens):
+        if token.text == "{":
+            brace_depth += 1
+            continue
+        if token.text == "}":
+            brace_depth = max(0, brace_depth - 1)
+            continue
+        if not _is_import_directive(tokens, i, brace_depth):
             continue
         name, end = qualified(tokens, i + 1)
         imports.update(range(i, end))
@@ -276,6 +313,8 @@ def check_source(path, source, factories=None):
                 external = inside(name, "kotlin") or inside(name, "kotlinx.coroutines")
                 if not external and not any(inside(name, prefix) for prefix in allowed_core):
                     report(token, "CORE_DEPENDENCY", f"{name} is outside this package's dependency direction")
+            if nonvisual and inside(name, PACKAGE + ".features"):
+                report(token, "CORE_DEPENDENCY", f"nonvisual layer cannot depend on {name}")
             if presenter and (
                 inside(name, PACKAGE + ".sdkman") or inside(name, PACKAGE + ".storage")
             ):
@@ -308,6 +347,9 @@ def check_source(path, source, factories=None):
             # The package statement names this file, not a dependency.
             if not (i > 0 and tokens[i - 1].text == "package"):
                 report(token, "CORE_DEPENDENCY", f"{full} is outside this package's dependency direction")
+        if nonvisual and inside(full, PACKAGE + ".features"):
+            if not (i > 0 and tokens[i - 1].text == "package"):
+                report(token, "CORE_DEPENDENCY", f"nonvisual layer cannot reference {full}")
         if presenter and any(inside(full, prefix) for prefix in (PACKAGE + ".sdkman", PACKAGE + ".storage")):
             report(token, "PRESENTER_DEPENDENCY", f"adapter reference {full}; depend on a common port")
     return sorted(violations)
@@ -318,16 +360,19 @@ def check_repository(root):
     directory = root / COMMON
     if not directory.is_dir():
         raise ValueError(f"missing production source directory: {directory}")
-    sources = {path.relative_to(root): path.read_text(encoding="utf-8") for path in sorted(directory.rglob("*.kt"))}
-    if not sources:
+    tokenized = {
+        path.relative_to(root): (source, tokenize(source))
+        for path in sorted(directory.rglob("*.kt"))
+        for source in (path.read_text(encoding="utf-8"),)
+    }
+    if not tokenized:
         raise ValueError(f"no Kotlin production files in {directory}")
     factories = set(FACTORIES)
-    for source in sources.values():
-        tokens = tokenize(source)
+    for _, tokens in tokenized.values():
         factories.update(token.text for i, token in enumerate(tokens)
                          if re.fullmatch(r"create[A-Z]\w*", token.text) and expect_factory(tokens, i))
-    return sorted({violation for path, source in sources.items()
-                   for violation in check_source(path, source, factories)}), len(sources)
+    return sorted({violation for path, (source, tokens) in tokenized.items()
+                   for violation in _check_tokens(path, source, tokens, factories)}), len(tokenized)
 
 
 def main(argv=None):

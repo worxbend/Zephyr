@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.RemoteAvailability
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -412,5 +413,137 @@ class SdkmanListParserTest {
         assertEquals(VersionParseConfidence.Degraded, versionReport.confidence)
         assertEquals(listOf("3.3.1"), looseReport.versions.map { it.version })
         assertTrue(elapsedMillis < 2_000L, "Linear-time parsing took unexpectedly long: $elapsedMillis ms")
+    }
+
+    @Test
+    fun ignoresSdkInstallMentionsInsideCatalogDescriptions() {
+        val output =
+            """
+            --------------------------------------------------------------------------------
+            Ant (1.10.17)                                            https://ant.apache.org/
+
+            Apache Ant can be installed via sdk install fake-ant or after sdk install java.
+            Documentation also references ${'$'} sdk install inline-fake in prose.
+            ${'$'} sdk install java 25.0.3-tem
+
+                                                                   ${'$'} sdk install ant
+            """.trimIndent()
+
+        val catalog = SdkmanListParser.parseCatalog(output, emptySet())
+
+        assertEquals(listOf("ant"), catalog.map { it.name })
+        assertEquals("Ant", catalog.single().displayName)
+        assertEquals("1.10.17", catalog.single().stableVersion)
+        assertEquals(
+            "Apache Ant can be installed via sdk install fake-ant or after sdk install java. " +
+                "Documentation also references ${'$'} sdk install inline-fake in prose.",
+            catalog.single().description?.trim(),
+        )
+    }
+
+    @Test
+    fun parsesLargeSeparatorLessCatalogInLinearTimeWithoutBlockBleed() {
+        val count = 2_500
+        val output =
+            buildString {
+                appendLine("Bad Candidate (0.1)                                      https://example.invalid/bad")
+                appendLine("Stale description for invalid candidate.")
+                appendLine("                                                      \$ sdk install BAD_CANDIDATE")
+                repeat(count) { index ->
+                    appendLine("Tool$index (1.0.$index)                                  https://example.invalid/tool$index")
+                    appendLine("Description for tool $index without separators.")
+                    appendLine("                                                      \$ sdk install tool-$index")
+                }
+            }
+
+        val startedNanos = System.nanoTime()
+        val catalog = SdkmanListParser.parseCatalog(output, emptySet())
+        val elapsedMillis = (System.nanoTime() - startedNanos) / 1_000_000L
+
+        assertEquals(count, catalog.size)
+        val first = catalog.first { it.name == "tool-0" }
+        val last = catalog.first { it.name == "tool-${count - 1}" }
+        assertEquals("Tool0", first.displayName)
+        assertEquals("1.0.0", first.stableVersion)
+        assertEquals("Description for tool 0 without separators.", first.description)
+        assertEquals("https://example.invalid/tool0", first.websiteUrl)
+        assertEquals("Tool${count - 1}", last.displayName)
+        assertEquals("1.0.${count - 1}", last.stableVersion)
+        assertEquals("Description for tool ${count - 1} without separators.", last.description)
+        assertTrue(elapsedMillis < 2_000L, "Separator-less catalog parsing took unexpectedly long: $elapsedMillis ms")
+    }
+
+    @Test
+    fun ordersFiveDigitAndLargeNumericVersionsWithoutInversionOrOverflow() {
+        val candidates =
+            listOf(
+                "9999",
+                "00009999",
+                "10000",
+                "20250101",
+                "2147483647",
+                "2147483648",
+                "20250101123455",
+                "20250101123456",
+                "1.9999",
+                "1.10000",
+                "1.20250101",
+                "21.0.5-tem",
+                "21.0.5-amzn",
+                "21.0",
+            ).map { version ->
+                CandidateVersion(
+                    version = version,
+                    isInstalled = false,
+                    isDefault = false,
+                    remoteAvailability = RemoteAvailability.Available,
+                )
+            }
+
+        val sorted = candidates.sortedWith(versionComparator()).map { it.version }
+
+        assertEquals(
+            listOf(
+                "20250101123456",
+                "20250101123455",
+                "2147483648",
+                "2147483647",
+                "20250101",
+                "10000",
+                "00009999",
+                "9999",
+                "21.0.5-amzn",
+                "21.0.5-tem",
+                "21.0",
+                "1.20250101",
+                "1.10000",
+                "1.9999",
+            ),
+            sorted,
+        )
+
+        val prioritized =
+            listOf(
+                CandidateVersion(
+                    version = "20250101",
+                    isInstalled = false,
+                    isDefault = false,
+                    remoteAvailability = RemoteAvailability.Available,
+                ),
+                CandidateVersion(
+                    version = "9999",
+                    isInstalled = true,
+                    isDefault = false,
+                    remoteAvailability = RemoteAvailability.Available,
+                ),
+                CandidateVersion(
+                    version = "1.0",
+                    isInstalled = true,
+                    isDefault = true,
+                    remoteAvailability = RemoteAvailability.Available,
+                ),
+            ).sortedWith(versionComparator()).map { it.version }
+
+        assertEquals(listOf("1.0", "9999", "20250101"), prioritized)
     }
 }

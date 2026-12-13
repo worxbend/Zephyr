@@ -13,11 +13,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.worxbend.zephyr.data.TerminalLaunchResult
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.toJavaVersion
@@ -27,7 +25,6 @@ import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.CollectionViewMode
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
-import kotlinx.coroutines.launch
 
 @Composable
 internal fun InstalledJdkScreen(
@@ -39,10 +36,7 @@ internal fun InstalledJdkScreen(
     val jdk = remember(state.candidates) { state.candidates.firstOrNull { it.name == "java" } }
     var query by remember { mutableStateOf("") }
     var grouping by remember { mutableStateOf(JavaVersionGrouping.None) }
-    var terminalResult by remember { mutableStateOf<TerminalLaunchResult?>(null) }
-    var launchingVersions by remember { mutableStateOf(emptySet<String>()) }
-    val coroutineScope = rememberCoroutineScope()
-    val terminalLauncher = LocalAppServices.current.terminalLauncher
+    val terminalLaunchController = rememberVersionTerminalLaunchController()
     val installed =
         remember(jdk?.installedVersions) {
             jdk
@@ -61,16 +55,10 @@ internal fun InstalledJdkScreen(
         }
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle("Installed JDK", "${installed.size} local Java version(s) managed by SDKMAN.")
-        terminalResult?.let { result ->
-            Text(
-                result.message,
-                style = MaterialTheme.typography.bodySmall,
-                color =
-                    if (result.launched) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.error
-                    },
+        terminalLaunchController.lastResult?.let { result ->
+            InlineFeedbackText(
+                message = result.message,
+                isError = !result.launched,
             )
         }
         FlowRow(
@@ -114,25 +102,10 @@ internal fun InstalledJdkScreen(
                         onToggleProtected = { onProtectionChange("java", versionIdentifier, !protected) },
                         onClean = { onClean("java", listOf(versionIdentifier)) },
                         cleanupEligible = versionIdentifier in cleanupVersions,
+                        terminalLaunching = terminalLaunchController.isLaunching("java", versionIdentifier),
                         onOpenTerminal =
                             state.sdkmanStatus.home?.takeIf(String::isNotBlank)?.let { sdkmanHome ->
-                                {
-                                    if (versionIdentifier !in launchingVersions) {
-                                        launchingVersions = launchingVersions + versionIdentifier
-                                        coroutineScope.launch {
-                                            try {
-                                                terminalResult =
-                                                    terminalLauncher.launchSafely(
-                                                        sdkmanHome = sdkmanHome,
-                                                        candidate = "java",
-                                                        version = versionIdentifier,
-                                                    )
-                                            } finally {
-                                                launchingVersions = launchingVersions - versionIdentifier
-                                            }
-                                        }
-                                    }
-                                }
+                                { terminalLaunchController.launch(sdkmanHome, "java", versionIdentifier) }
                             },
                     )
                 }

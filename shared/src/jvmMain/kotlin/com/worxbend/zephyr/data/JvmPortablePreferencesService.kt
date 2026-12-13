@@ -24,7 +24,8 @@ internal class JvmPortablePreferencesService(
         withContext(Dispatchers.IO) {
             val path =
                 dialogs.chooseSave("Export portable Zephyr preferences", "zephyr.zephyr-prefs", "zephyr-prefs")
-                    ?: return@withContext null
+            currentCoroutineContext().ensureActive()
+            if (path == null) return@withContext null
             if (!files.write(path, renderPortablePreferences(preferences)) { dialogs.confirmOverwrite(path) }) return@withContext null
             path.fileName.toString()
         }

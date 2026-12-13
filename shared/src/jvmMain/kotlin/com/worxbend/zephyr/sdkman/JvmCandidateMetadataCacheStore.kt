@@ -42,6 +42,7 @@ internal class JvmCandidateMetadataCacheStore(
     private val replace: (Path, Path) -> Unit = { temporary, destination ->
         Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     },
+    private val deleteTemporary: (Path) -> Boolean = Files::deleteIfExists,
     private val clock: () -> Long = System::currentTimeMillis,
 ) : CandidateMetadataCacheStore {
     override fun load(): CandidateMetadataCache? =
@@ -95,8 +96,11 @@ internal class JvmCandidateMetadataCacheStore(
         } catch (exception: Exception) {
             primaryFailure = exception
             ZephyrLogger.warn("Candidate metadata cache could not be safely replaced; previous cache retained.", exception)
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
         } finally {
-            temporary?.let { deleteTemporaryFileSafely(it, primaryFailure) }
+            temporary?.let { deleteTemporaryFileSafely(it, primaryFailure, deleteTemporary) }
         }
     }
 }
@@ -123,6 +127,9 @@ internal fun validateCacheParent(
         existing = existing.parent
     }
     val existingAnchor = requireNotNull(existing) { "Cache parent path must be absolute." }
+    require(!Files.isSymbolicLink(existingAnchor) && Files.isDirectory(existingAnchor, NOFOLLOW_LINKS)) {
+        "Unsafe cache directory."
+    }
     val base = existingAnchor.toRealPath()
     require(Files.isDirectory(base, NOFOLLOW_LINKS)) { "Unsafe cache directory." }
 

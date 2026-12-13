@@ -246,4 +246,53 @@ class JvmCandidateMetadataCacheStoreTest {
             parseCandidateCache(cache)
         }
     }
+
+    @Test
+    fun rejectsSymlinkedOrNonDirectoryExistingAnchorWhenCreatingMissingCacheSubdirectories() {
+        val root = sdkmanTestDirectory("zephyr-cache-anchor-link-")
+        try {
+            val outside = Files.createDirectory(root.resolve("outside"))
+            val symlinkAnchor = root.resolve("cache-link")
+            Files.createSymbolicLink(symlinkAnchor, outside)
+
+            assertFailsWith<IllegalArgumentException> {
+                validateCacheParent(symlinkAnchor.resolve("zephyr/nested"), create = true)
+            }
+            JvmCandidateMetadataCacheStore(symlinkAnchor.resolve("zephyr/catalog.cache")).save(emptyList())
+            Files.list(outside).use { assertEquals(0L, it.count()) }
+
+            val fileAnchor = Files.writeString(root.resolve("not-a-directory"), "fixture")
+            assertFailsWith<IllegalArgumentException> {
+                validateCacheParent(fileAnchor.resolve("zephyr"), create = true)
+            }
+
+            val danglingAnchor = root.resolve("dangling-link")
+            Files.createSymbolicLink(danglingAnchor, root.resolve("does-not-exist"))
+            assertFailsWith<IllegalArgumentException> {
+                validateCacheParent(danglingAnchor.resolve("zephyr"), create = true)
+            }
+        } finally {
+            okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
+        }
+    }
+
+    @Test
+    fun saveRethrowsNonExceptionThrowableAndAttachesSuppressedTemporaryCleanupFailure() {
+        val root = sdkmanTestDirectory("zephyr-cache-error-")
+        try {
+            val path = root.resolve("catalog.cache")
+            val store =
+                JvmCandidateMetadataCacheStore(
+                    path = path,
+                    replace = { _, _ -> throw AssertionError("fatal cache move error") },
+                    deleteTemporary = { throw java.io.IOException("cleanup failure") },
+                ) { 42L }
+
+            val error = assertFailsWith<AssertionError> { store.save(emptyList()) }
+            assertEquals("fatal cache move error", error.message)
+            assertEquals(listOf("cleanup failure"), error.suppressed.map { it.message })
+        } finally {
+            okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
+        }
+    }
 }

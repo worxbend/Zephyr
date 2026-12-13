@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -175,6 +176,172 @@ class SettingsWriterLifecycleTest {
             assertEquals(SettingsSaveStatus.Saved(0), store.saveStatus.value)
             assertEquals(0, saves)
             assertEquals(SettingsCloseResult.Saved(0), store.flushAndClose())
+        }
+
+    @Test
+    fun retryFlushAndCloseDuringSlowSaveWaitsWithinNewTimeoutAndSucceeds() =
+        runTest {
+            val saveGate = CompletableDeferred<Unit>()
+            var persisted = AppSettings()
+            val store =
+                AppSettingsStore(
+                    repository(save = { settings ->
+                        saveGate.await()
+                        persisted = settings
+                    }),
+                    StandardTestDispatcher(testScheduler),
+                )
+            runCurrent()
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+            assertEquals(SettingsSaveStatus.Saving(1, 0), store.saveStatus.value)
+
+            val firstClose = async { store.flushAndClose(timeoutMillis = 50) }
+            runCurrent()
+            advanceTimeBy(50)
+            runCurrent()
+            assertIs<SettingsCloseResult.TimedOut>(firstClose.await())
+
+            // Retrying while the slow save is still running must wait up to the new budget rather than returning TimedOut in 0ms.
+            val retryClose = async { store.flushAndClose(timeoutMillis = 500) }
+            runCurrent()
+            assertFalse(retryClose.isCompleted)
+
+            advanceTimeBy(100)
+            saveGate.complete(Unit)
+            runCurrent()
+
+            assertEquals(SettingsCloseResult.Saved(1), retryClose.await())
+            assertEquals(ThemePreference.Dark, persisted.themePreference)
+            assertEquals(SettingsCloseResult.Saved(1), store.flushAndClose())
+        }
+
+    @Test
+    fun retryDuringRecoverableTimedOutCloseIsNotLostWhenInFlightSaveFails() =
+        runTest {
+            val firstSaveGate = CompletableDeferred<Unit>()
+            var attempts = 0
+            var durable = AppSettings()
+            val store =
+                AppSettingsStore(
+                    repository(save = { settings ->
+                        attempts++
+                        if (attempts == 1) {
+                            firstSaveGate.await()
+                            error("transient storage failure")
+                        }
+                        durable = settings
+                    }),
+                    StandardTestDispatcher(testScheduler),
+                )
+            runCurrent()
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+
+            val firstClose = async { store.flushAndClose(timeoutMillis = 50) }
+            runCurrent()
+            advanceTimeBy(50)
+            runCurrent()
+            assertIs<SettingsCloseResult.TimedOut>(firstClose.await())
+
+            // Mirror AppRuntime.requestClose(retry = true) while the first slow save is still running.
+            store.retry()
+            val retryClose = async { store.flushAndClose(timeoutMillis = 500) }
+            runCurrent()
+            assertFalse(retryClose.isCompleted)
+
+            firstSaveGate.complete(Unit)
+            runCurrent()
+
+            assertEquals(SettingsCloseResult.Saved(1), retryClose.await())
+            assertEquals(2, attempts)
+            assertEquals(ThemePreference.Dark, durable.themePreference)
+        }
+
+    @Test
+    fun retryDuringRecoverableTimedOutCloseRunsAfterInFlightSaveFailsWithoutNewClose() =
+        runTest {
+            val firstSaveGate = CompletableDeferred<Unit>()
+            var attempts = 0
+            var durable = AppSettings()
+            val store =
+                AppSettingsStore(
+                    repository(save = { settings ->
+                        attempts++
+                        if (attempts == 1) {
+                            firstSaveGate.await()
+                            error("transient storage failure")
+                        }
+                        durable = settings
+                    }),
+                    StandardTestDispatcher(testScheduler),
+                )
+            runCurrent()
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+
+            val firstClose = async { store.flushAndClose(timeoutMillis = 50) }
+            runCurrent()
+            advanceTimeBy(50)
+            runCurrent()
+            assertIs<SettingsCloseResult.TimedOut>(firstClose.await())
+
+            store.retry()
+            firstSaveGate.complete(Unit)
+            runCurrent()
+
+            assertEquals(2, attempts)
+            assertEquals(SettingsSaveStatus.Saved(1), store.saveStatus.value)
+            assertEquals(ThemePreference.Dark, durable.themePreference)
+
+            // Store reopened because no closer was active; subsequent updates and close still work.
+            store.update { it.copy(uiDensity = UiDensity.Comfortable) }
+            runCurrent()
+            assertEquals(SettingsCloseResult.Saved(2), store.flushAndClose())
+            assertEquals(UiDensity.Comfortable, durable.uiDensity)
+        }
+
+    @Test
+    fun staggeredConcurrentFlushAndCloseCallersRespectIndependentTimeouts() =
+        runTest {
+            val saveGate = CompletableDeferred<Unit>()
+            var persisted = false
+            val store =
+                AppSettingsStore(
+                    repository(save = {
+                        saveGate.await()
+                        persisted = true
+                    }),
+                    StandardTestDispatcher(testScheduler),
+                )
+            runCurrent()
+
+            store.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+
+            val shortWaiter = async { store.flushAndClose(timeoutMillis = 50) }
+            val longWaiter = async { store.flushAndClose(timeoutMillis = 500) }
+            runCurrent()
+            assertFalse(shortWaiter.isCompleted)
+            assertFalse(longWaiter.isCompleted)
+
+            advanceTimeBy(50)
+            runCurrent()
+            assertTrue(shortWaiter.isCompleted)
+            assertIs<SettingsCloseResult.TimedOut>(shortWaiter.await())
+            assertFalse(longWaiter.isCompleted)
+            assertFalse(persisted)
+
+            advanceTimeBy(100)
+            saveGate.complete(Unit)
+            runCurrent()
+
+            assertTrue(persisted)
+            assertEquals(SettingsCloseResult.Saved(1), longWaiter.await())
+            assertEquals(SettingsCloseResult.Saved(1), store.flushAndClose())
         }
 
     private fun repository(

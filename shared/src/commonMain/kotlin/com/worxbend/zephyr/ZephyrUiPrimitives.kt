@@ -26,8 +26,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -43,6 +45,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -154,9 +157,11 @@ internal fun SearchField(
     onValueChange: (String) -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
+    onClearFocusChanged: (Boolean) -> Unit = {},
 ) {
     val metrics = LocalZephyrMetrics.current
     var focused by remember { mutableStateOf(false) }
+    val latestOnClearFocusChanged by rememberUpdatedState(onClearFocusChanged)
     val borderColor = zephyrAnimatedColor(if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
     BasicTextField(
         value = value,
@@ -193,11 +198,25 @@ internal fun SearchField(
                     innerTextField()
                 }
                 if (value.isNotEmpty()) {
+                    var clearFocused by remember { mutableStateOf(false) }
+                    val clearShape = MaterialTheme.shapes.extraSmall
+                    DisposableEffect(Unit) {
+                        onDispose {
+                            latestOnClearFocusChanged(false)
+                        }
+                    }
                     Box(
                         modifier =
                             Modifier
-                                .clip(MaterialTheme.shapes.extraSmall)
-                                .semantics { contentDescription = "Clear search" }
+                                .clip(clearShape)
+                                .border(
+                                    2.dp,
+                                    if (clearFocused) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    clearShape,
+                                ).onFocusChanged {
+                                    clearFocused = it.isFocused
+                                    latestOnClearFocusChanged(it.isFocused)
+                                }.semantics { contentDescription = "Clear search" }
                                 .clickable(role = Role.Button) { onValueChange("") }
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center,
@@ -271,40 +290,51 @@ internal fun ContextActionArea(
 ) {
     var expanded by remember { mutableStateOf(false) }
     var offset by remember { mutableStateOf(DpOffset.Zero) }
+    var anchorHeightPx by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
+    val latestActions by rememberUpdatedState(actions)
+    LaunchedEffect(actions.isEmpty()) {
+        if (actions.isEmpty()) {
+            expanded = false
+        }
+    }
     Box(
         modifier =
-            modifier.onPointerEvent(
-                eventType = PointerEventType.Press,
-                pass = PointerEventPass.Initial,
-            ) { event ->
-                if (event.buttons.isSecondaryPressed) {
-                    event.changes.firstOrNull()?.position?.let { position ->
-                        offset =
-                            with(density) {
-                                DpOffset(position.x.toDp(), position.y.toDp())
-                            }
+            modifier
+                .onSizeChanged { anchorHeightPx = it.height }
+                .onPointerEvent(
+                    eventType = PointerEventType.Press,
+                    pass = PointerEventPass.Initial,
+                ) { event ->
+                    if (event.buttons.isSecondaryPressed && latestActions.isNotEmpty()) {
+                        event.changes.firstOrNull()?.position?.let { position ->
+                            offset =
+                                with(density) {
+                                    DpOffset(position.x.toDp(), (position.y - anchorHeightPx).toDp())
+                                }
+                        }
+                        expanded = true
+                        event.changes.forEach { it.consume() }
                     }
-                    expanded = true
-                    event.changes.forEach { it.consume() }
-                }
-            },
+                },
     ) {
         content()
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            offset = offset,
-        ) {
-            actions.forEach { action ->
-                DropdownMenuItem(
-                    text = { Text(action.label) },
-                    onClick = {
-                        expanded = false
-                        action.onClick()
-                    },
-                    enabled = action.enabled,
-                )
+        if (actions.isNotEmpty()) {
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                offset = offset,
+            ) {
+                actions.forEach { action ->
+                    DropdownMenuItem(
+                        text = { Text(action.label) },
+                        onClick = {
+                            expanded = false
+                            action.onClick()
+                        },
+                        enabled = action.enabled,
+                    )
+                }
             }
         }
     }
@@ -337,12 +367,18 @@ internal fun AccordionHeader(
     onAction: (() -> Unit)? = null,
 ) {
     val metrics = LocalZephyrMetrics.current
+    val rowShape = RoundedCornerShape(metrics.cornerRadius)
+    var rowFocused by remember { mutableStateOf(false) }
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(metrics.cornerRadius))
+            .clip(rowShape)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f))
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(metrics.cornerRadius))
+            .border(
+                width = if (rowFocused) 2.dp else 1.dp,
+                color = if (rowFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                shape = rowShape,
+            ).onFocusChanged { rowFocused = it.isFocused }
             .semantics { stateDescription = if (collapsed) "Collapsed" else "Expanded" }
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 11.dp, vertical = 8.dp),
@@ -358,11 +394,18 @@ internal fun AccordionHeader(
         Text(title, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
         Badge("$count")
         if (actionLabel != null && onAction != null) {
+            var actionFocused by remember { mutableStateOf(false) }
+            val actionShape = RoundedCornerShape(5.dp)
             Text(
                 actionLabel,
                 modifier =
                     Modifier
-                        .clip(RoundedCornerShape(5.dp))
+                        .clip(actionShape)
+                        .border(
+                            width = 2.dp,
+                            color = if (actionFocused) MaterialTheme.colorScheme.primary else Color.Transparent,
+                            shape = actionShape,
+                        ).onFocusChanged { actionFocused = it.isFocused }
                         .clickable(role = Role.Button, onClick = onAction)
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                 style = MaterialTheme.typography.labelMedium,
@@ -473,7 +516,7 @@ internal fun Badge(
                 .clip(RoundedCornerShape(8.dp))
                 .background(background)
                 .padding(horizontal = 8.dp, vertical = 4.dp)
-                .semantics {
+                .semantics(mergeDescendants = true) {
                     contentDescription = toneLabel?.let { "$it: $text" } ?: text
                 },
         verticalAlignment = Alignment.CenterVertically,

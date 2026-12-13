@@ -2,6 +2,9 @@ package com.worxbend.zephyr.storage
 
 import com.worxbend.zephyr.data.operationTestDirectory
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayInputStream
 import java.nio.channels.Channels
@@ -11,6 +14,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class UserDocumentFilesTest {
     @Test
@@ -111,6 +115,37 @@ class UserDocumentFilesTest {
                 assertFailsWith<CancellationException> {
                     UserDocumentFiles().write(document, "new") { throw CancellationException("fixture cancellation") }
                 }
+                assertEquals("previous", Files.readString(document))
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun alreadyCancelledWriteStopsBeforeConfirmOverwriteIsCalled() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-selected-precancel-")
+            try {
+                val document = root.resolve("snapshot")
+                Files.writeString(document, "previous")
+                var confirmCalled = false
+                var caughtCancellation = false
+                val job =
+                    launch {
+                        currentCoroutineContext().cancel()
+                        try {
+                            UserDocumentFiles().write(document, "new") {
+                                confirmCalled = true
+                                true
+                            }
+                        } catch (cancelled: CancellationException) {
+                            caughtCancellation = true
+                            throw cancelled
+                        }
+                    }
+                job.join()
+                assertTrue(caughtCancellation, "Expected CancellationException before confirmOverwrite")
+                assertFalse(confirmCalled, "confirmOverwrite must not run when coroutine is already cancelled")
                 assertEquals("previous", Files.readString(document))
             } finally {
                 root.toFile().deleteRecursively()

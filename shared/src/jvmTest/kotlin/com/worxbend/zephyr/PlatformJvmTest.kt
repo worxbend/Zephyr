@@ -1,11 +1,10 @@
 package com.worxbend.zephyr
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -13,7 +12,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
-import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 class PlatformJvmTest {
@@ -42,19 +40,23 @@ class PlatformJvmTest {
     fun readGsettingsTerminatesTimedOutAndCancelledSubprocesses() =
         runBlocking {
             withExecutable("printf '%s' \"\$\$\" > \"\$0.pid.tmp\" && mv \"\$0.pid.tmp\" \"\$0.pid\"; exec sleep 30") { executable ->
-                assertNull(
-                    readGsettings(
-                        "org.gnome.desktop.interface",
-                        "color-scheme",
-                        executable = executable.toFile(),
-                        timeoutMillis = 100L,
-                    ),
-                )
-                val pidFile = Path.of("$executable.pid")
-                if (Files.exists(pidFile)) {
-                    val pid = Files.readString(pidFile).trim().toLong()
-                    awaitProcessExit(pid)
-                    assertFalse(ProcessHandle.of(pid).map { it.isAlive }.orElse(false))
+                val result =
+                    async {
+                        readGsettings(
+                            "org.gnome.desktop.interface",
+                            "color-scheme",
+                            executable = executable.toFile(),
+                            timeoutMillis = 500L,
+                        )
+                    }
+                try {
+                    val pidFile = Path.of("$executable.pid")
+                    val pid = awaitPidFile(pidFile, 5.seconds)
+                    assertNull(result.await())
+                    awaitProcessStopped(pid, 5.seconds)
+                    assertFalse(isProcessAlive(pid))
+                } finally {
+                    result.cancelAndJoin()
                 }
             }
 
@@ -74,28 +76,15 @@ class PlatformJvmTest {
                 try {
                     entered.await()
                     val pidFile = Path.of("$executable.pid")
-                    withTimeout(5.seconds) {
-                        while (!Files.exists(pidFile)) {
-                            delay(10)
-                        }
-                    }
-                    val pid = Files.readString(pidFile).trim().toLong()
+                    val pid = awaitPidFile(pidFile, 5.seconds)
                     job.cancelAndJoin()
-                    awaitProcessExit(pid)
-                    assertTrue(ProcessHandle.of(pid).map { !it.isAlive }.orElse(true))
+                    awaitProcessStopped(pid, 5.seconds)
+                    assertFalse(isProcessAlive(pid))
                 } finally {
                     job.cancelAndJoin()
                 }
             }
         }
-
-    private suspend fun awaitProcessExit(pid: Long) {
-        withTimeout(5.seconds) {
-            while (ProcessHandle.of(pid).map { it.isAlive }.orElse(false)) {
-                delay(10)
-            }
-        }
-    }
 
     private suspend fun withExecutable(
         body: String,

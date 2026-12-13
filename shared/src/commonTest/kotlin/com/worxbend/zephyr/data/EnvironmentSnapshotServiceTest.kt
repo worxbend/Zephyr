@@ -8,6 +8,8 @@ import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 
 class EnvironmentSnapshotServiceTest {
     @Test
@@ -85,6 +87,68 @@ class EnvironmentSnapshotServiceTest {
             ),
             planSnapshotRestore(snapshot, afterPartialRun),
         )
+    }
+
+    @Test
+    fun captureFiltersInvalidIdentifiersAndSanitizesDanglingDefaultsForCleanRoundTrip() {
+        val candidates =
+            listOf(
+                candidate("../bad", "1.0", "1.0"),
+                candidate("maven", "3.9.9"),
+                candidate("gradle", "99-dangling", "8.14", "bad;ver", "current"),
+                candidate("java", "21-tem", "21-tem", "17-tem"),
+            )
+
+        val captured = captureEnvironmentSnapshot(candidates, 99)
+        assertEquals(listOf("gradle", "java"), captured.candidates.map { it.candidate })
+        val gradle = captured.candidates.single { it.candidate == "gradle" }
+        assertNull(gradle.defaultVersion)
+        assertEquals(listOf("8.14"), gradle.installedVersions)
+
+        val rendered = renderEnvironmentSnapshot(captured)
+        assertEquals(captured, parseEnvironmentSnapshot(rendered))
+    }
+
+    @Test
+    fun renderRejectsInvalidIdentifiersDuplicatesAndDanglingDefaults() {
+        val invalidSnapshots =
+            listOf(
+                EnvironmentSnapshot(
+                    schemaVersion = 99,
+                    capturedAtEpochMillis = 1,
+                    candidates = emptyList(),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("../java", "21-tem", listOf("21-tem"))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("java", "21;bad", listOf("21-tem"))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("java", null, listOf("21-tem", "bad;ver"))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("java", "99-dangling", listOf("21-tem"))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates =
+                        listOf(
+                            SnapshotCandidate("java", "21-tem", listOf("21-tem")),
+                            SnapshotCandidate("java", "17-tem", listOf("17-tem")),
+                        ),
+                ),
+            )
+
+        invalidSnapshots.forEach { snapshot ->
+            assertFailsWith<IllegalArgumentException>("Expected render rejection for $snapshot") {
+                renderEnvironmentSnapshot(snapshot)
+            }
+        }
     }
 
     private fun candidate(

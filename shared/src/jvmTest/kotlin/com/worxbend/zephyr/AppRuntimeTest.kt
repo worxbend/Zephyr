@@ -1,7 +1,11 @@
 package com.worxbend.zephyr
 
 import com.worxbend.zephyr.data.DesktopNotificationService
+import com.worxbend.zephyr.data.OperationStore
 import com.worxbend.zephyr.data.SdkmanRepository
+import com.worxbend.zephyr.domain.ConnectivityState
+import com.worxbend.zephyr.domain.ConnectivityStatus
+import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.runtime.AppPolicyCoordinator
 import com.worxbend.zephyr.runtime.AppRuntime
@@ -14,15 +18,19 @@ import com.worxbend.zephyr.viewmodel.ZephyrViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 import java.lang.reflect.Proxy
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppRuntimeTest {
@@ -141,6 +149,109 @@ class AppRuntimeTest {
             runCurrent()
             assertFalse(runtime.isClosed)
         }
+
+    @Test
+    fun retryCloseLogsDistinctWarningsForFailedAndTimedOutOperationPersistenceRetries() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val failingSettings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load() = AppSettings()
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    dispatcher,
+                )
+            val failingOperationStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) = error("ledger write denied")
+                }
+            val failedViewModel =
+                ZephyrViewModel(
+                    repository = missingRepository(),
+                    dispatcher = dispatcher,
+                    operationStore = failingOperationStore,
+                )
+            val failedPolicies = AppPolicyCoordinator(failedViewModel.state, failingSettings, silentNotifications, {}, dispatcher)
+            val failedRuntime = AppRuntime(failedViewModel, failingSettings, MemoryRouteServices().services, failedPolicies)
+            runCurrent()
+
+            val failedOutput =
+                captureStderr {
+                    assertIs<SettingsCloseResult.Saved>(failedRuntime.requestClose(retry = true))
+                }
+            assertTrue(failedOutput.contains("did not succeed"))
+            assertFalse(failedOutput.contains("timed out"))
+
+            val hangingSettings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load() = AppSettings()
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    dispatcher,
+                )
+            val hangingOperationStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        awaitCancellation()
+                    }
+                }
+            val hangingViewModel =
+                ZephyrViewModel(
+                    repository = installedRepository(),
+                    dispatcher = dispatcher,
+                    operationStore = hangingOperationStore,
+                )
+            val hangingPolicies = AppPolicyCoordinator(hangingViewModel.state, hangingSettings, silentNotifications, {}, dispatcher)
+            val hangingRuntime = AppRuntime(hangingViewModel, hangingSettings, MemoryRouteServices().services, hangingPolicies)
+            runCurrent()
+
+            val timeoutOutput =
+                captureStderr {
+                    val close = async { hangingRuntime.requestClose(retry = true) }
+                    runCurrent()
+                    advanceTimeBy(AppRuntime.OPERATION_PERSISTENCE_RETRY_TIMEOUT_MILLIS + 1L)
+                    runCurrent()
+                    assertIs<SettingsCloseResult.Saved>(close.await())
+                }
+            assertTrue(timeoutOutput.contains("timed out"))
+        }
+
+    private suspend inline fun captureStderr(block: suspend () -> Unit): String {
+        val original = System.err
+        val buffer = ByteArrayOutputStream()
+        System.setErr(PrintStream(buffer))
+        return try {
+            block()
+            buffer.toString(Charsets.UTF_8)
+        } finally {
+            System.setErr(original)
+        }
+    }
+
+    private fun installedRepository() =
+        Proxy.newProxyInstance(
+            SdkmanRepository::class.java.classLoader,
+            arrayOf(SdkmanRepository::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "detect" -> SdkmanStatus(true, "/tmp/sdkman")
+                "cliVersion" -> "SDKMAN 5"
+                "installedCandidates" -> emptyList<Any>()
+                "cachedCatalog" -> null
+                "protectedVersions" -> emptySet<Any>()
+                "integrityChecks" -> emptyList<Any>()
+                "checkConnectivity" -> ConnectivityStatus(ConnectivityState.Online)
+                else -> error("Unexpected repository call: ${method.name}")
+            }
+        } as SdkmanRepository
 
     private fun missingRepository() =
         Proxy.newProxyInstance(

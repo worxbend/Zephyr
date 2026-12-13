@@ -182,4 +182,45 @@ class PortablePreferencesTest {
             }
         }
     }
+
+    @Test
+    fun invalidEscapesBlankRecordsDuplicateProfileCandidatesAndC1ControlsFail() {
+        val base = renderPortablePreferences(AppSettings().portablePreferences())
+        val invalidPayloads =
+            listOf(
+                // Unrecognized escape sequences and trailing lone backslashes.
+                "favorite-candidate\tjava\\x",
+                "favorite-vendor\ttem\\0",
+                "recent\tjava\\",
+                "recent\tjava\\\\\\",
+                "filter\tLocal\\q\t17\tInstalled\ttem\tVersion",
+                // Blank values / filter name.
+                "favorite-candidate\t",
+                "favorite-candidate\t   ",
+                "favorite-vendor\t",
+                "favorite-vendor\t   ",
+                "recent\t",
+                "recent\t   ",
+                "filter\t\t17\tInstalled\ttem\tVersion",
+                "filter\t   \t17\tInstalled\ttem\tVersion",
+                // C1 control characters in profile name.
+                "profile\tBackend\u0085JVM\tjava\t21-tem",
+                "profile\tBackend\u009BJVM\tjava\t21-tem",
+                // Duplicate candidate within the same profile.
+                "profile\tBackend\tjava\t21-tem\nprofile\tBackend\tjava\t17-tem",
+            )
+
+        invalidPayloads.forEach { payload ->
+            assertFailsWith<IllegalArgumentException>("Expected rejection for payload: $payload") {
+                parsePortablePreferences("$base$payload\n")
+            }
+        }
+
+        // Same candidate across distinct profiles remains valid.
+        val validMultiProfile =
+            parsePortablePreferences(
+                "${base}profile\tBackend\tjava\t21-tem\nprofile\tLegacy\tjava\t17-tem\n",
+            )
+        assertEquals(2, validMultiProfile.toolchainProfiles.size)
+    }
 }

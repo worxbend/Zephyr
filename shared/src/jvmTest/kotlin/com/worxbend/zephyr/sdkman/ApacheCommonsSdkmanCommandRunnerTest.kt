@@ -6,12 +6,16 @@ import com.worxbend.zephyr.domain.ConnectivityOutcome
 import com.worxbend.zephyr.domain.ConnectivityRouteKind
 import com.worxbend.zephyr.isProcessAlive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okio.FileSystem
 import okio.Path
 import okio.Path.Companion.toPath
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -341,6 +345,115 @@ class ApacheCommonsSdkmanCommandRunnerTest {
             } finally {
                 FileSystem.SYSTEM.deleteRecursively(symlinkedSrcHome, mustExist = false)
                 FileSystem.SYSTEM.deleteRecursively(externalSrc, mustExist = false)
+            }
+        }
+
+    @Test
+    fun rejectsSymlinkedSrcScriptsExtScriptsAndEtcConfigBeforeLaunchingBash() =
+        runBlocking {
+            val markerScript =
+                """
+                printf 'executed' > "${'$'}SDKMAN_DIR/executed.marker"
+                sdk() {
+                    printf 'SDKMAN! 5.18.2\n'
+                }
+                """.trimIndent()
+            val home = sdkmanTestDirectory("zephyr-runner-nested-symlinks-").toString().toPath()
+            val external = sdkmanTestDirectory("zephyr-runner-nested-ext-").toString().toPath()
+            try {
+                FileSystem.SYSTEM.createDirectories(home / "bin")
+                FileSystem.SYSTEM.write(home / "bin" / "sdkman-init.sh") { writeUtf8(markerScript) }
+                FileSystem.SYSTEM.write(external / "evil.sh") { writeUtf8("echo pwned") }
+                FileSystem.SYSTEM.write(external / "config") { writeUtf8("sdkman_auto_answer=true\n") }
+
+                // Symlinked src/*.sh must fail closed before launching Bash.
+                FileSystem.SYSTEM.createDirectories(home / "src")
+                FileSystem.SYSTEM.createSymlink(home / "src" / "sdkman-main.sh", external / "evil.sh")
+                val srcScriptResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                assertFalse(srcScriptResult.success)
+                assertEquals(-1, srcScriptResult.exitCode)
+                assertFalse(FileSystem.SYSTEM.exists(home / "executed.marker"))
+                FileSystem.SYSTEM.delete(home / "src" / "sdkman-main.sh")
+                FileSystem.SYSTEM.write(home / "src" / "sdkman-main.sh") { writeUtf8("# safe\n") }
+
+                // Symlinked ext/*.sh must fail closed before launching Bash.
+                FileSystem.SYSTEM.createDirectories(home / "ext")
+                FileSystem.SYSTEM.createSymlink(home / "ext" / "custom.sh", external / "evil.sh")
+                val extScriptResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                assertFalse(extScriptResult.success)
+                assertFalse(FileSystem.SYSTEM.exists(home / "executed.marker"))
+                FileSystem.SYSTEM.delete(home / "ext" / "custom.sh")
+                FileSystem.SYSTEM.write(home / "ext" / "custom.sh") { writeUtf8("# safe\n") }
+
+                // Symlinked etc/config must fail closed before launching Bash.
+                FileSystem.SYSTEM.createDirectories(home / "etc")
+                FileSystem.SYSTEM.createSymlink(home / "etc" / "config", external / "config")
+                val etcConfigResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                assertFalse(etcConfigResult.success)
+                assertFalse(FileSystem.SYSTEM.exists(home / "executed.marker"))
+                FileSystem.SYSTEM.delete(home / "etc" / "config")
+                FileSystem.SYSTEM.write(home / "etc" / "config") { writeUtf8("sdkman_auto_answer=true\n") }
+
+                // Regular src/*.sh, ext/*.sh, and etc/config succeed normally.
+                val validResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                assertTrue(validResult.success, validResult.stderr)
+                assertTrue(FileSystem.SYSTEM.exists(home / "executed.marker"))
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+                FileSystem.SYSTEM.deleteRecursively(external, mustExist = false)
+            }
+        }
+
+    @Test
+    fun runAndDiagnoseConnectivityResolveProxyEnvironmentOffCallerThread() =
+        runBlocking {
+            val callerThreadName = "zephyr-caller-thread-test"
+            val callerDispatcher =
+                Executors
+                    .newSingleThreadExecutor { runnable -> Thread(runnable, callerThreadName) }
+                    .asCoroutineDispatcher()
+            try {
+                withFakeSdkmanHome(
+                    """
+                    sdk() {
+                        printf 'SDKMAN! 5.18.2\n'
+                    }
+                    curl() {
+                        printf '204'
+                    }
+                    """,
+                ) { home ->
+                    val callerThread = AtomicReference<Thread>()
+                    val runThread = AtomicReference<Thread>()
+                    val diagnoseThread = AtomicReference<Thread>()
+                    withContext(callerDispatcher) {
+                        callerThread.set(Thread.currentThread())
+                        assertTrue(Thread.currentThread().name.startsWith(callerThreadName))
+                        val runResult =
+                            ApacheCommonsSdkmanCommandRunner(
+                                sdkmanHome = home,
+                                proxyEnvironment = {
+                                    runThread.set(Thread.currentThread())
+                                    emptyMap()
+                                },
+                            ).run(SdkmanCommand.Version, 2.seconds)
+                        assertTrue(runResult.success, runResult.stderr)
+
+                        val diagnostic =
+                            ApacheCommonsSdkmanCommandRunner(
+                                sdkmanHome = home,
+                                proxyEnvironment = {
+                                    diagnoseThread.set(Thread.currentThread())
+                                    emptyMap()
+                                },
+                            ).diagnoseConnectivity(2.seconds)
+                        assertEquals(ConnectivityOutcome.Online, diagnostic.outcome)
+                    }
+                    assertTrue(runThread.get() != null && runThread.get() !== callerThread.get())
+                    assertTrue(diagnoseThread.get() != null && diagnoseThread.get() !== callerThread.get())
+                }
+            } finally {
+                callerDispatcher.close()
             }
         }
 

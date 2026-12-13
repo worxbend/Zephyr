@@ -1,5 +1,11 @@
 package com.worxbend.zephyr
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -8,15 +14,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -27,7 +32,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -54,7 +64,9 @@ import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -257,14 +269,14 @@ internal fun OverviewScreen(
                                     catalogByName[candidate]?.displayName
                                         ?: candidatesByName[candidate]?.displayName
                                         ?: displayNameFor(candidate)
-                                ZephyrToolbarButton(
-                                    label = "★ $label",
+                                OverviewFavoriteButton(
+                                    label = label,
                                     onClick = { viewModel.navigate(ZephyrRoute.SdkDetail(candidate)) },
                                 )
                             }
                             sortedFavoriteJdkVendors.forEach { vendor ->
-                                ZephyrToolbarButton(
-                                    label = "★ ${javaProviderName(vendor) ?: vendor}",
+                                OverviewFavoriteButton(
+                                    label = javaProviderName(vendor) ?: vendor,
                                     onClick = { viewModel.navigate(ZephyrRoute.BrowseJdks) },
                                 )
                             }
@@ -390,6 +402,68 @@ private fun OverviewColumns(
 }
 
 @Composable
+private fun OverviewFavoriteButton(
+    label: String,
+    onClick: () -> Unit,
+) {
+    val metrics = LocalZephyrMetrics.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val pressed by interactionSource.collectIsPressedAsState()
+    var focused by remember { mutableStateOf(false) }
+    val fill =
+        zephyrAnimatedColor(
+            when {
+                pressed -> MaterialTheme.colorScheme.primaryContainer
+                hovered -> MaterialTheme.colorScheme.surfaceContainerHighest
+                else -> MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+        )
+    val foregroundColor = if (pressed) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    Surface(
+        modifier =
+            Modifier
+                .heightIn(min = metrics.controlHeight)
+                .clip(MaterialTheme.shapes.small)
+                .hoverable(interactionSource)
+                .onFocusChanged { focused = it.isFocused }
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    role = Role.Button,
+                    onClick = onClick,
+                ),
+        color = fill,
+        shape = MaterialTheme.shapes.small,
+        border =
+            BorderStroke(
+                2.dp,
+                if (focused) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+            ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text(
+                text = "★",
+                modifier = Modifier.clearAndSetSemantics {},
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                color = foregroundColor,
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                color = foregroundColor,
+            )
+        }
+    }
+}
+
+@Composable
 private fun OverviewSection(
     title: String,
     subtitle: String,
@@ -425,6 +499,49 @@ internal fun UpdateCenterScreen(
     var selected by remember { mutableStateOf(emptySet<String>()) }
     val effectiveSelected = remember(selected, updateIdSet) { selected.intersect(updateIdSet) }
     var releaseNotesMessage by remember { mutableStateOf<String?>(null) }
+    var openingReleaseNotesIds by remember { mutableStateOf(emptySet<String>()) }
+    val openReleaseNotes: (CandidateUpdate, String) -> Unit =
+        remember(browserLauncher, coroutineScope) {
+            { update, url ->
+                val id = "${update.candidate}:${update.targetVersion}"
+                if (id !in openingReleaseNotesIds && coroutineScope.isActive) {
+                    openingReleaseNotesIds = openingReleaseNotesIds + id
+                    val job =
+                        coroutineScope.launch(start = CoroutineStart.LAZY) {
+                            try {
+                                val opened =
+                                    try {
+                                        withContext(Dispatchers.Default) {
+                                            browserLauncher.openHttpsAsync(url)
+                                        }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (failure: Exception) {
+                                        ZephyrLogger.warn(
+                                            "Unable to open release notes for ${update.candidate} ${update.targetVersion}.",
+                                            failure,
+                                        )
+                                        false
+                                    }
+                                releaseNotesMessage =
+                                    if (opened) {
+                                        "Opened upstream release notes for ${update.displayName}."
+                                    } else {
+                                        "A browser could not be opened for the validated release-notes URL."
+                                    }
+                            } finally {
+                                openingReleaseNotesIds = openingReleaseNotesIds - id
+                            }
+                        }
+                    job.invokeOnCompletion {
+                        if (id in openingReleaseNotesIds) {
+                            openingReleaseNotesIds = openingReleaseNotesIds - id
+                        }
+                    }
+                    job.start()
+                }
+            }
+        }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -524,49 +641,51 @@ internal fun UpdateCenterScreen(
                         enabled = effectiveSelected.isNotEmpty(),
                     )
                 }
-                if (state.updateActivationProgress.isNotEmpty()) {
-                    ZephyrPanel(Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                            verticalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            PanelHeading("Update progress", "Sequential install and activation results")
-                            state.updateActivationProgress.forEach { item ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                ZephyrLazyScrollPane(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    spacing = metrics.spacing,
+                ) {
+                    if (state.updateActivationProgress.isNotEmpty()) {
+                        item(key = "update-progress", contentType = "update-progress") {
+                            ZephyrPanel(Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                                    verticalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
-                                    Badge(
-                                        item.status.label,
-                                        when (item.status) {
-                                            BatchItemStatus.Succeeded -> BadgeTone.Success
-                                            BatchItemStatus.Failed -> BadgeTone.Error
-                                            BatchItemStatus.Skipped -> BadgeTone.Warning
-                                            BatchItemStatus.Running -> BadgeTone.Primary
-                                            BatchItemStatus.Pending -> BadgeTone.Neutral
-                                        },
-                                    )
-                                    Text(
-                                        "${item.command.action.label}: ${item.command.candidate} ${item.command.version}",
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    item.outcome?.let {
-                                        Text(
-                                            it,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                                    PanelHeading("Update progress", "Sequential install and activation results")
+                                    state.updateActivationProgress.forEach { item ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Badge(
+                                                item.status.label,
+                                                when (item.status) {
+                                                    BatchItemStatus.Succeeded -> BadgeTone.Success
+                                                    BatchItemStatus.Failed -> BadgeTone.Error
+                                                    BatchItemStatus.Skipped -> BadgeTone.Warning
+                                                    BatchItemStatus.Running -> BadgeTone.Primary
+                                                    BatchItemStatus.Pending -> BadgeTone.Neutral
+                                                },
+                                            )
+                                            Text(
+                                                "${item.command.action.label}: ${item.command.candidate} ${item.command.version}",
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            item.outcome?.let {
+                                                Text(
+                                                    it,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(metrics.spacing),
-                ) {
                     groupedUpdates.forEach { (kind, group) ->
                         item(key = "header:${kind.name}", contentType = "update-section-header") {
                             ZephyrSectionHeading(if (kind == CandidateKind.Jdk) "JDK updates" else "SDK updates")
@@ -639,30 +758,8 @@ internal fun UpdateCenterScreen(
                                     releaseNotesUrl(update.candidate, update.targetVersion)?.let { url ->
                                         ZephyrToolbarButton(
                                             label = "Release notes",
-                                            onClick = {
-                                                coroutineScope.launch {
-                                                    val opened =
-                                                        try {
-                                                            withContext(Dispatchers.Default) {
-                                                                browserLauncher.openHttps(url)
-                                                            }
-                                                        } catch (cancelled: CancellationException) {
-                                                            throw cancelled
-                                                        } catch (failure: Exception) {
-                                                            ZephyrLogger.warn(
-                                                                "Unable to open release notes for ${update.candidate} ${update.targetVersion}.",
-                                                                failure,
-                                                            )
-                                                            false
-                                                        }
-                                                    releaseNotesMessage =
-                                                        if (opened) {
-                                                            "Opened upstream release notes for ${update.displayName}."
-                                                        } else {
-                                                            "A browser could not be opened for the validated release-notes URL."
-                                                        }
-                                                }
-                                            },
+                                            enabled = id !in openingReleaseNotesIds,
+                                            onClick = { openReleaseNotes(update, url) },
                                         )
                                     }
                                     ZephyrToolbarButton(
@@ -700,9 +797,9 @@ internal fun DiagnosticsScreen(
     onExportDiagnostics: () -> Unit,
 ) {
     val metrics = LocalZephyrMetrics.current
-    LazyColumn(
+    ZephyrLazyScrollPane(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
+        spacing = metrics.spacing * 2,
     ) {
         item {
             ZephyrRecordLayout(
@@ -847,14 +944,13 @@ private fun IntegrityCheckRow(check: IntegrityCheck) {
 @Composable
 internal fun AboutScreen(state: ZephyrUiState.Ready) {
     val metrics = LocalZephyrMetrics.current
-    Column(
+    ZephyrScrollPane(
         modifier =
             Modifier
                 .fillMaxHeight()
                 .widthIn(max = 840.dp)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
+                .fillMaxWidth(),
+        spacing = metrics.spacing * 2,
     ) {
         PageTitle("About Zephyr", "A focused desktop control center for SDKMAN.")
         ZephyrPanel(Modifier.fillMaxWidth()) {

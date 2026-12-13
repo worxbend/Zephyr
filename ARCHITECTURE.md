@@ -19,10 +19,10 @@ Paths below are relative to `shared/src`, under `com/worxbend/zephyr`.
 | `commonMain/data` | Narrow contracts/results for SDKMAN, document workflows, notifications, launchers, exporters and storage. Depends on `domain`, `data`, and permitted `settings` model types (such as `PortablePreferences` and `ProjectWorkspaceReference`), plus stdlib/coroutines; no Compose, viewmodel, feature, application or concrete adapter dependencies. Existing `expect fun create…` declarations describe the JVM selection seam; callers must construct adapters in desktop, not common code. |
 | `commonMain/settings` | Settings models, transformations and the application-owned revisioned writer. Depends on `domain`, `settings`, `logging`, and stdlib/coroutines only; no Compose, viewmodel, feature, data, application or concrete adapter dependencies. Persistence representation and JVM preferences access belong in `jvmMain/settings`. |
 | `commonMain/features/*` | Actual catalog, maintenance, tasks, settings and toolchain screens. `*Presenter.kt` owns feature IO/draft state through injected common ports and coroutines, without Compose, JVM, process or factory dependencies. Screens render presenter state and invoke callbacks. |
-| `commonMain/runtime` | Nonvisual application-lifetime policy. `AppPolicyCoordinator` observes relevant evidence/settings projections; it owns notification tracking, evidence-aware cleanup observations and the explicit opt-in metadata schedule. It currently depends on `ZephyrUiState`, so it is not yet a core application package. |
-| `commonMain/viewmodel` | Existing UI-facing facade and state/navigation bridge. `application/operation` owns admitted execution, receipts, recovery and interruption. Catalog/audit orchestration remains in this facade with generation-fenced publication; do not move it wholesale into application. |
+| `commonMain/runtime` | Nonvisual application-lifetime policy. `AppPolicyCoordinator` observes relevant evidence/settings projections; it owns notification tracking, evidence-aware cleanup observations and the explicit opt-in metadata schedule. It currently depends on `ZephyrUiState`, so it is not yet a core application package, but is guarded against Compose and `features` dependencies. |
+| `commonMain/viewmodel` | Nonvisual UI-facing facade and state/navigation bridge, guarded against Compose and `features` dependencies. `application/operation` owns admitted execution, receipts, recovery and interruption. Catalog/audit orchestration remains in this facade with generation-fenced publication; do not move it wholesale into application. |
 | common root UI files | `App(viewModel, settingsStore)`, shell, UI primitives and pure presentation helpers retained during the feature split. `AppServices` holds injected common ports. `LocalAppServices` has no production default: missing provision is an error. |
-| `jvmMain/data`, `sdkman`, `settings`, `storage` | Concrete process/filesystem/preferences/secret/dialog adapters and internal codecs. Depend inward on common contracts and domain. JVM implementations are not common presentation dependencies. |
+| `jvmMain/data`, `logging`, `sdkman`, `settings`, `storage`, `Platform.jvm.kt` | Concrete process/filesystem/preferences/secret/dialog adapters, `jvmMain/logging` redaction/logger implementations, `Platform.jvm.kt` desktop environment queries and internal codecs. Depend inward on common contracts and domain. JVM implementations are not common presentation dependencies. |
 | `desktopApp/src/main/kotlin` | Composition and window lifecycle: production adapter construction, service provision, application startup and acknowledged shutdown. This is the only application assembly location. |
 
 `workbench` and `ui/components` are possible subsequent package moves, not
@@ -52,8 +52,9 @@ adapters and composition must be able to use platform APIs.
   pure `create…` helpers are not banned by naming alone.
 - `CORE_DEPENDENCY`: `domain`, `application`, `actions`, `logging`, `data`, and
   `settings` reject Compose and Okio and enforce the inward import directions in
-  the table. Presenters reject Compose and Okio. Qualified references are checked
-  too. Common coroutines are permitted.
+  the table. Presenters reject Compose and Okio. Nonvisual `runtime` and
+  `viewmodel` packages reject Compose, Okio, and `features` dependencies.
+  Qualified references are checked too. Common coroutines are permitted.
 - `PRESENTER_DEPENDENCY`: feature presenters cannot reference JVM adapter
   `sdkman`/`storage` packages; depend on common service ports instead.
 - `COMMON_LIFECYCLE`: common code cannot directly use process/thread APIs or
@@ -172,7 +173,8 @@ produces `jvmCoverageReport`. Existing CI invokes root `./gradlew check`; Python
 is available in its packaging steps. The architecture, dependency-audit helper,
 and site-builder tests use stdlib only and never execute
 SDKMAN/JVM services. Their Gradle scratch roots are
-`build/architecture-tests/scratch` and `build/site-builder-tests/scratch`.
+`build/architecture-tests/scratch`, `build/site-builder-tests/scratch`, and
+`build/dependency-audit-tests/scratch`.
 
 `shared` JVM tests redirect Java preferences to `shared/build/test-preferences`
 and both `java.io.tmpdir` and `TMPDIR` to `shared/build/test-fixtures`. A caller

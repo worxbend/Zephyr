@@ -311,6 +311,65 @@ class JvmProxyConfigurationServiceTest {
             assertEquals(0, secrets.reads)
         }
 
+    @Test
+    fun failedClearPasswordFlushRollsBackInMemorySnapshotSoRetryDoesNotReportFakeSuccess() =
+        runBlocking {
+            val preferences = InMemoryPreferences()
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(preferences, secrets)
+            assertTrue(service.save(ProxyConfiguration(true, "proxy.example.com", 8080, "alex"), "synthetic").success)
+            val snapshotBeforeClear = preferences.get("proxy-snapshot-v1", null)
+
+            preferences.failFlush = true
+            val firstClear = service.clearPassword()
+            assertFalse(firstClear.success)
+            assertTrue(firstClear.recoveryRequired)
+            assertEquals(snapshotBeforeClear, preferences.get("proxy-snapshot-v1", null))
+
+            // Retrying while backing store is still failing must NOT turn into fake success.
+            val secondClear = service.clearPassword()
+            assertFalse(secondClear.success)
+            assertTrue(secondClear.recoveryRequired)
+            assertEquals(snapshotBeforeClear, preferences.get("proxy-snapshot-v1", null))
+
+            // Once backing store recovers, retry persists the cleared snapshot cleanly.
+            preferences.failFlush = false
+            val recoveredClear = service.clearPassword()
+            assertTrue(recoveredClear.success)
+            assertFalse(service.load().hasStoredPassword)
+            assertFalse(service.load().pendingCredentialCleanup)
+        }
+
+    @Test
+    fun invalidLegacyProxyConfigurationIsSanitizedWhileRetainingLegacyCleanup() =
+        runBlocking {
+            val preferences = InMemoryPreferences()
+            preferences.putBoolean("proxy-enabled", true)
+            preferences.put("proxy-host", "http://bad.example.com/path")
+            preferences.putInt("proxy-port", 99_999)
+            preferences.put("proxy-username", "legacy\nuser")
+            val secrets = RecordingProxySecrets()
+            secrets.values[ProxyCredentialBinding.Legacy] = "legacy-secret"
+            val service = JvmProxyConfigurationService(preferences, secrets)
+
+            val loaded = service.load()
+            assertFalse(loaded.enabled)
+            assertEquals("", loaded.host)
+            assertEquals(8080, loaded.port)
+            assertEquals("", loaded.username)
+            assertTrue(loaded.pendingCredentialCleanup)
+            assertTrue(service.environment().isEmpty())
+
+            // Clearing legacy password persists the sanitized snapshot and reads back cleanly.
+            assertTrue(service.clearPassword().success)
+            assertTrue(secrets.values.isEmpty())
+            val reloaded = JvmProxyConfigurationService(preferences, secrets)
+            val afterClear = reloaded.load()
+            assertFalse(afterClear.enabled)
+            assertEquals("", afterClear.host)
+            assertFalse(afterClear.pendingCredentialCleanup)
+        }
+
     private class RecordingProxySecrets(
         private val canWrite: Boolean = true,
     ) : ProxySecretStore {

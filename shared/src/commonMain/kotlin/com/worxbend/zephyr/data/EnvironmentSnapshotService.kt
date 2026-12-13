@@ -51,21 +51,27 @@ fun captureEnvironmentSnapshot(
         capturedAtEpochMillis = capturedAtEpochMillis,
         candidates =
             candidates
+                .asSequence()
+                .filter { isValidSdkmanCandidateName(it.name) }
                 .map { candidate ->
+                    val installedVersions =
+                        candidate.installedVersions
+                            .asSequence()
+                            .filter { it.isInstalled }
+                            .map { it.version }
+                            .filter(::isValidSdkmanVersion)
+                            .distinct()
+                            .sorted()
+                            .toList()
                     SnapshotCandidate(
                         candidate = candidate.name,
-                        defaultVersion = candidate.defaultVersion,
-                        installedVersions =
-                            candidate.installedVersions
-                                .asSequence()
-                                .filter { it.isInstalled }
-                                .map { it.version }
-                                .distinct()
-                                .sorted()
-                                .toList(),
+                        defaultVersion = candidate.defaultVersion?.takeIf { it in installedVersions },
+                        installedVersions = installedVersions,
                     )
-                }.filter { it.defaultVersion != null || it.installedVersions.isNotEmpty() }
-                .sortedBy(SnapshotCandidate::candidate),
+                }.filter { it.installedVersions.isNotEmpty() }
+                .distinctBy(SnapshotCandidate::candidate)
+                .sortedBy(SnapshotCandidate::candidate)
+                .toList(),
     )
 
 fun diffEnvironmentSnapshots(
@@ -127,26 +133,46 @@ fun planSnapshotRestore(
     return installs + defaults
 }
 
-fun renderEnvironmentSnapshot(snapshot: EnvironmentSnapshot): String =
-    buildString {
+fun renderEnvironmentSnapshot(snapshot: EnvironmentSnapshot): String {
+    require(snapshot.schemaVersion == CURRENT_SNAPSHOT_SCHEMA) {
+        "Unsupported Zephyr snapshot schema: ${snapshot.schemaVersion}."
+    }
+    val seenCandidates = linkedSetOf<String>()
+    val validatedCandidates =
+        snapshot.candidates
+            .map { candidate ->
+                require(isValidSdkmanCandidateName(candidate.candidate)) {
+                    "Invalid candidate key: ${candidate.candidate}."
+                }
+                require(seenCandidates.add(candidate.candidate)) {
+                    "Snapshot contains duplicate candidate entries."
+                }
+                val defaultVersion = candidate.defaultVersion
+                require(defaultVersion == null || isValidSdkmanVersion(defaultVersion)) {
+                    "Invalid default version for ${candidate.candidate}."
+                }
+                require(candidate.installedVersions.all(::isValidSdkmanVersion)) {
+                    "Invalid installed version for ${candidate.candidate}."
+                }
+                val versions = candidate.installedVersions.distinct().sorted()
+                require(defaultVersion == null || defaultVersion in versions) {
+                    "Default version for ${candidate.candidate} is not included in installed versions."
+                }
+                SnapshotCandidate(candidate.candidate, defaultVersion, versions)
+            }.sortedBy(SnapshotCandidate::candidate)
+    return buildString {
         appendLine("zephyr-environment-snapshot=${snapshot.schemaVersion}")
         appendLine("captured-at-epoch-millis=${snapshot.capturedAtEpochMillis}")
-        snapshot.candidates
-            .sortedBy(SnapshotCandidate::candidate)
-            .forEach { candidate ->
-                append("candidate=")
-                append(candidate.candidate)
-                append('\t')
-                append(candidate.defaultVersion.orEmpty())
-                append('\t')
-                appendLine(
-                    candidate.installedVersions
-                        .distinct()
-                        .sorted()
-                        .joinToString(","),
-                )
-            }
+        validatedCandidates.forEach { candidate ->
+            append("candidate=")
+            append(candidate.candidate)
+            append('\t')
+            append(candidate.defaultVersion.orEmpty())
+            append('\t')
+            appendLine(candidate.installedVersions.joinToString(","))
+        }
     }
+}
 
 fun parseEnvironmentSnapshot(content: String): EnvironmentSnapshot {
     val lines = content.lineSequence().filter(String::isNotBlank).toList()

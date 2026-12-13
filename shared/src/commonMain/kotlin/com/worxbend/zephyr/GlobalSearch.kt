@@ -1,7 +1,6 @@
 package com.worxbend.zephyr
 
 import com.worxbend.zephyr.actions.ZEPHYR_ACTIONS
-import com.worxbend.zephyr.actions.ZephyrActionIds
 import com.worxbend.zephyr.actions.ZephyrActionRequest
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
@@ -126,26 +125,26 @@ internal fun commandPaletteItems(items: List<GlobalSearchItem>): List<GlobalSear
 
 private fun MutableList<GlobalSearchItem>.addPageItems() {
     listOf(
-        Triple("Overview", ZephyrRoute.Overview, "Ctrl/⌘ Shift O"),
-        Triple("Installed JDK", ZephyrRoute.InstalledJdk, "Ctrl/⌘ Shift J"),
-        Triple("Installed SDKs", ZephyrRoute.InstalledSdks, "Ctrl/⌘ Shift S"),
-        Triple("Browse JDKs", ZephyrRoute.BrowseJdks, null),
-        Triple("Browse SDKs", ZephyrRoute.BrowseSdks, null),
-        Triple("Local-only versions", ZephyrRoute.LocalOnly, null),
-        Triple("Storage Center", ZephyrRoute.Storage, null),
-        Triple("Update Center", ZephyrRoute.UpdateCenter, "Ctrl/⌘ Shift U"),
-        Triple("Batch Uninstall", ZephyrRoute.BatchUninstall, null),
-        Triple("Toolchain Profiles", ZephyrRoute.Profiles, null),
-        Triple("Project Workspaces", ZephyrRoute.ProjectWorkspaces, null),
-        Triple("Import .sdkmanrc", ZephyrRoute.ProjectImport, null),
-        Triple("Export .sdkmanrc", ZephyrRoute.ProjectExport, null),
-        Triple("Environment Snapshot", ZephyrRoute.EnvironmentSnapshot, null),
-        Triple("Candidate Comparison", ZephyrRoute.Comparison, null),
-        Triple("Diagnostics", ZephyrRoute.Diagnostics, "Ctrl/⌘ Shift D"),
-        Triple("Task Center", ZephyrRoute.History, "Ctrl/⌘ Shift H"),
-        Triple("Settings", ZephyrRoute.Settings, null),
-        Triple("About Zephyr", ZephyrRoute.About, null),
-    ).forEach { (title, route, shortcut) ->
+        "Overview" to ZephyrRoute.Overview,
+        "Installed JDK" to ZephyrRoute.InstalledJdk,
+        "Installed SDKs" to ZephyrRoute.InstalledSdks,
+        "Browse JDKs" to ZephyrRoute.BrowseJdks,
+        "Browse SDKs" to ZephyrRoute.BrowseSdks,
+        "Local-only versions" to ZephyrRoute.LocalOnly,
+        "Storage Center" to ZephyrRoute.Storage,
+        "Update Center" to ZephyrRoute.UpdateCenter,
+        "Batch Uninstall" to ZephyrRoute.BatchUninstall,
+        "Toolchain Profiles" to ZephyrRoute.Profiles,
+        "Project Workspaces" to ZephyrRoute.ProjectWorkspaces,
+        "Import .sdkmanrc" to ZephyrRoute.ProjectImport,
+        "Export .sdkmanrc" to ZephyrRoute.ProjectExport,
+        "Environment Snapshot" to ZephyrRoute.EnvironmentSnapshot,
+        "Candidate Comparison" to ZephyrRoute.Comparison,
+        "Diagnostics" to ZephyrRoute.Diagnostics,
+        "Task Center" to ZephyrRoute.History,
+        "Settings" to ZephyrRoute.Settings,
+        "About Zephyr" to ZephyrRoute.About,
+    ).forEach { (title, route) ->
         add(
             GlobalSearchItem(
                 id = "page:${title.lowercase()}",
@@ -153,7 +152,7 @@ private fun MutableList<GlobalSearchItem>.addPageItems() {
                 subtitle = "Open workspace destination",
                 kind = GlobalSearchKind.Page,
                 target = GlobalSearchTarget.Navigate(route),
-                shortcut = shortcut,
+                shortcut = workspaceShortcutLabel(route),
             ),
         )
     }
@@ -178,12 +177,6 @@ private fun MutableList<GlobalSearchItem>.addSettingItems() {
     }
 }
 
-private val ACTION_SHORTCUTS: Map<String, String> =
-    mapOf(
-        ZephyrActionIds.REFRESH_INSTALLED to "Ctrl/⌘ Shift R",
-        ZephyrActionIds.SCAN_LOCAL_ONLY to "Ctrl/⌘ Shift L",
-    )
-
 private fun MutableList<GlobalSearchItem>.addActionItems() {
     ZEPHYR_ACTIONS.forEach { descriptor ->
         add(
@@ -193,7 +186,7 @@ private fun MutableList<GlobalSearchItem>.addActionItems() {
                 subtitle = descriptor.description,
                 kind = GlobalSearchKind.Action,
                 target = GlobalSearchTarget.Execute(ZephyrActionRequest(descriptor.id)),
-                shortcut = ACTION_SHORTCUTS[descriptor.id],
+                shortcut = actionShortcutLabel(descriptor.id),
             ),
         )
     }

@@ -73,9 +73,19 @@ class SiteBuildTest(unittest.TestCase):
 
     def test_render_escapes_values_and_rejects_unknown_placeholders(self):
         self.assertEqual(render('{{VERSION}}', {"VERSION": '<"&'}), '&lt;&quot;&amp;')
-        for template in ('{{MISSING}}', '{{version}}'):
+        for template in ('{{MISSING}}', '{{version}}', '{{{{VERSION}}}}'):
             with self.subTest(template=template), self.assertRaises(ValueError):
                 render(template, {"VERSION": "1.2.3"})
+
+    def test_render_is_single_pass_so_placeholder_like_values_cannot_cascade(self):
+        self.assertEqual(
+            render("{{FIRST}}|{{SECOND}}", {"FIRST": "{{SECOND}}", "SECOND": "expanded"}),
+            "{{SECOND}}|expanded",
+        )
+        self.assertEqual(
+            render("{{VERSION}}", {"VERSION": '<"{{OTHER}}">'}),
+            "&lt;&quot;{{OTHER}}&quot;&gt;",
+        )
 
     def make_source(self, root):
         (root / "site/assets").mkdir(parents=True)
@@ -148,6 +158,76 @@ class SiteBuildTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build(root, output, self.release)
             self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous")
+
+    def test_source_rejects_symlinked_intermediate_directories_and_leaf_assets(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            base = Path(tmp)
+            external_assets = base / "external-assets"
+            external_assets.mkdir()
+            for name in ("styles.css", "app.js"):
+                (external_assets / name).write_text("external", encoding="utf-8")
+
+            external_linux = base / "external-linux"
+            external_linux.mkdir()
+            (external_linux / "com.worxbend.zephyr.png").write_bytes(b"external-icon")
+
+            external_packaging = base / "external-packaging"
+            (external_packaging / "linux").mkdir(parents=True)
+            (external_packaging / "linux/com.worxbend.zephyr.png").write_bytes(b"external-icon")
+
+            external_file = base / "external-file.bin"
+            external_file.write_bytes(b"external-leaf")
+
+            def prepare_repo(name: str):
+                repo = base / name
+                self.make_source(repo)
+                output = repo / "build/site"
+                output.mkdir(parents=True)
+                (output / "index.html").write_text("previous", encoding="utf-8")
+                return repo, output
+
+            # Symlinked site/assets intermediate directory
+            repo, output = prepare_repo("linked-site-assets")
+            for asset in (repo / "site/assets").iterdir():
+                asset.unlink()
+            (repo / "site/assets").rmdir()
+            (repo / "site/assets").symlink_to(external_assets, target_is_directory=True)
+            with self.subTest(case="site/assets"), self.assertRaises(ValueError):
+                build(repo, output, self.release)
+            self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous")
+
+            # Symlinked packaging intermediate directory
+            repo, output = prepare_repo("linked-packaging")
+            (repo / "packaging/linux/com.worxbend.zephyr.png").unlink()
+            (repo / "packaging/linux").rmdir()
+            (repo / "packaging").rmdir()
+            (repo / "packaging").symlink_to(external_packaging, target_is_directory=True)
+            with self.subTest(case="packaging"), self.assertRaises(ValueError):
+                build(repo, output, self.release)
+            self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous")
+
+            # Symlinked packaging/linux intermediate directory
+            repo, output = prepare_repo("linked-packaging-linux")
+            (repo / "packaging/linux/com.worxbend.zephyr.png").unlink()
+            (repo / "packaging/linux").rmdir()
+            (repo / "packaging/linux").symlink_to(external_linux, target_is_directory=True)
+            with self.subTest(case="packaging/linux"), self.assertRaises(ValueError):
+                build(repo, output, self.release)
+            self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous")
+
+            # Leaf asset symlinks across site/assets, packaging/linux, and root screenshots
+            for rel_asset in (
+                "site/assets/styles.css",
+                "packaging/linux/com.worxbend.zephyr.png",
+                "Screenshot-1.png",
+            ):
+                repo, output = prepare_repo(f"linked-leaf-{rel_asset.replace('/', '_')}")
+                target = repo / rel_asset
+                target.unlink()
+                target.symlink_to(external_file)
+                with self.subTest(case=f"leaf:{rel_asset}"), self.assertRaises(ValueError):
+                    build(repo, output, self.release)
+                self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous")
 
     def test_output_rejects_symlinked_build_root_and_nested_aliases(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:

@@ -38,4 +38,83 @@ class BatchUninstallTest {
         assertEquals("Protected version", items.single { it.target.version == "8.11" }.blockedReason)
         assertNull(items.single { it.target.version == "8.12" }.blockedReason)
     }
+
+    @Test
+    fun invalidIdentifiersAreBlockedAndDuplicatesKeepStrictestReason() {
+        val invalidCandidate =
+            Candidate(
+                name = "../gradle",
+                displayName = "Bad Gradle",
+                kind = CandidateKind.Sdk,
+                installedVersions =
+                    listOf(
+                        CandidateVersion("8.10", isInstalled = true, isDefault = true, isRemoteAvailable = true),
+                        CandidateVersion("8.10", isInstalled = true, isDefault = false, isRemoteAvailable = true),
+                    ),
+                defaultVersion = "8.10",
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+        val duplicateCandidateA =
+            Candidate(
+                name = "gradle",
+                displayName = "Gradle",
+                kind = CandidateKind.Sdk,
+                installedVersions =
+                    listOf(
+                        CandidateVersion("8.10", isInstalled = true, isDefault = false, isRemoteAvailable = true),
+                        CandidateVersion("8.11", isInstalled = true, isDefault = false, isRemoteAvailable = true),
+                        CandidateVersion("8.12", isInstalled = true, isDefault = false, isRemoteAvailable = true),
+                        CandidateVersion("8.13;bad", isInstalled = true, isDefault = true, isRemoteAvailable = true),
+                    ),
+                defaultVersion = null,
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+        val duplicateCandidateB =
+            Candidate(
+                name = "gradle",
+                displayName = "Gradle",
+                kind = CandidateKind.Sdk,
+                installedVersions =
+                    listOf(
+                        CandidateVersion("8.10", isInstalled = true, isDefault = true, isRemoteAvailable = true),
+                        CandidateVersion("8.11", isInstalled = true, isDefault = false, isRemoteAvailable = true),
+                        CandidateVersion("8.12", isInstalled = true, isDefault = false, isRemoteAvailable = true),
+                    ),
+                defaultVersion = "8.10",
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+
+        val items =
+            uninstallSelectionItems(
+                listOf(invalidCandidate, duplicateCandidateA, duplicateCandidateB),
+                setOf(ProtectedVersion("gradle", "8.10"), ProtectedVersion("gradle", "8.11")),
+            )
+
+        assertEquals(items.size, items.map { it.target }.distinct().size)
+        assertEquals(
+            "Invalid SDKMAN identifier",
+            items.single { it.target.candidate == "../gradle" && it.target.version == "8.10" }.blockedReason,
+        )
+        assertEquals(
+            "Invalid SDKMAN identifier",
+            items.single { it.target.candidate == "gradle" && it.target.version == "8.13;bad" }.blockedReason,
+        )
+        assertEquals(
+            "Default version",
+            items.single { it.target.candidate == "gradle" && it.target.version == "8.10" }.blockedReason,
+        )
+        assertEquals(
+            "Protected version",
+            items.single { it.target.candidate == "gradle" && it.target.version == "8.11" }.blockedReason,
+        )
+        assertNull(
+            items.single { it.target.candidate == "gradle" && it.target.version == "8.12" }.blockedReason,
+        )
+    }
 }

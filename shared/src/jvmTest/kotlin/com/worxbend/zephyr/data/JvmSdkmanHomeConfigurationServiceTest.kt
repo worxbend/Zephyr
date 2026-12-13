@@ -9,6 +9,7 @@ import kotlin.io.path.createFile
 import kotlin.io.path.deleteRecursively
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -94,5 +95,68 @@ class JvmSdkmanHomeConfigurationServiceTest {
                 Path.of("/fallback/home", ".sdkman"),
                 service.resolveHome(environmentSdkmanDir = "bad\u0000env", userHome = "/fallback/home"),
             )
+        }
+
+    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
+    @Test
+    fun rejectsNonDirectoryEntryAtSrc() {
+        val root = Files.createTempDirectory("zephyr-sdkman-src-file")
+        try {
+            root.resolve("bin").createDirectories()
+            root.resolve("bin/sdkman-init.sh").createFile()
+            root.resolve("candidates").createDirectories()
+            root.resolve("src").createFile()
+
+            assertNotNull(validateSdkmanHome(root), "Expected regular file at src to be rejected")
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
+    @Test
+    fun chooseAndSaveAndClearRollBackPreferencesOnFlushFailure() =
+        runBlocking {
+            val firstHome = Files.createTempDirectory("zephyr-sdkman-home-1")
+            val secondHome = Files.createTempDirectory("zephyr-sdkman-home-2")
+            try {
+                listOf(firstHome, secondHome).forEach { dir ->
+                    dir.resolve("bin").createDirectories()
+                    dir.resolve("bin/sdkman-init.sh").createFile()
+                    dir.resolve("candidates").createDirectories()
+                }
+                val preferences = InMemoryPreferences()
+
+                // Previously absent key is removed if chooseAndSave flush fails.
+                preferences.failOnFlush = 1
+                val firstService = JvmSdkmanHomeConfigurationService(preferences) { firstHome }
+                assertFailsWith<java.util.prefs.BackingStoreException> { firstService.chooseAndSave() }
+                assertEquals(null, preferences.get("custom-sdkman-home", null))
+                assertEquals(null, firstService.configuredPath())
+
+                // Persist first home cleanly.
+                preferences.failOnFlush = 0
+                assertTrue(firstService.chooseAndSave()!!.success)
+                val firstNormalized = firstHome.toAbsolutePath().normalize().toString()
+                assertEquals(firstNormalized, firstService.configuredPath())
+
+                // Failing chooseAndSave restores prior value and attaches rollback flush failure as suppressed.
+                preferences.failFlush = true
+                val secondService = JvmSdkmanHomeConfigurationService(preferences) { secondHome }
+                val saveFailure = assertFailsWith<java.util.prefs.BackingStoreException> { secondService.chooseAndSave() }
+                val saveSuppressed = generateSequence<Throwable>(saveFailure) { it.cause }.flatMap { it.suppressed.asSequence() }.toList()
+                assertEquals(1, saveSuppressed.size)
+                assertEquals(firstNormalized, secondService.configuredPath())
+
+                // Failing clear restores prior value and attaches rollback flush failure as suppressed.
+                val clearFailure = assertFailsWith<java.util.prefs.BackingStoreException> { secondService.clear() }
+                val clearSuppressed =
+                    generateSequence<Throwable>(clearFailure) { it.cause }.flatMap { it.suppressed.asSequence() }.toList()
+                assertEquals(1, clearSuppressed.size)
+                assertEquals(firstNormalized, secondService.configuredPath())
+            } finally {
+                firstHome.deleteRecursively()
+                secondHome.deleteRecursively()
+            }
         }
 }

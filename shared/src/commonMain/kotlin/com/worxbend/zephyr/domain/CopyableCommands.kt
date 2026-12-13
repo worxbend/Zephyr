@@ -1,12 +1,10 @@
 package com.worxbend.zephyr.domain
 
 fun PlannedSdkmanCommand.copyableCommand(): String =
-    when (action) {
-        SdkmanCommandAction.Install -> "sdk install ${candidate.requireField()} ${version.requireField()}"
-        SdkmanCommandAction.Uninstall -> "sdk uninstall ${candidate.requireField()} ${version.requireField()}"
-        SdkmanCommandAction.SetDefault -> "sdk default ${candidate.requireField()} ${version.requireField()}"
-        SdkmanCommandAction.UpdateMetadata -> "sdk update"
-        SdkmanCommandAction.SelfUpdate -> "sdk selfupdate"
+    when (val typed = toTypedCommand()) {
+        is TypedSdkmanCommand.Install -> "sdk install ${typed.candidate} ${typed.version}"
+        is TypedSdkmanCommand.Uninstall -> "sdk uninstall ${typed.candidate} ${typed.version}"
+        is TypedSdkmanCommand.SetDefault -> "sdk default ${typed.candidate} ${typed.version}"
+        TypedSdkmanCommand.UpdateMetadata -> "sdk update"
+        TypedSdkmanCommand.SelfUpdate -> "sdk selfupdate"
     }
-
-private fun String?.requireField(): String = requireNotNull(this) { "The planned SDKMAN command is missing a validated field." }

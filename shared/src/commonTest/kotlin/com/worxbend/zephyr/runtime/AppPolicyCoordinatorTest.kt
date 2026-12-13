@@ -313,6 +313,49 @@ class AppPolicyCoordinatorTest {
                 settings.close()
             }
         }
+
+    @Test
+    fun notificationsUseMainSafeAsyncPortMethod() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    MemorySettings(AppSettings(operationNotificationPolicy = OperationNotificationPolicy.AllCompletions)),
+                    dispatcher,
+                )
+            val states = MutableStateFlow<ZephyrUiState>(ready())
+            var syncCalls = 0
+            val asyncTitles = mutableListOf<String>()
+            val service =
+                object : DesktopNotificationService {
+                    override fun show(
+                        title: String,
+                        message: String,
+                    ): Boolean {
+                        syncCalls++
+                        return true
+                    }
+
+                    override suspend fun showAsync(
+                        title: String,
+                        message: String,
+                    ): Boolean {
+                        asyncTitles += title
+                        return true
+                    }
+                }
+            val coordinator = AppPolicyCoordinator(states, settings, service, {}, dispatcher)
+            try {
+                runCurrent()
+                states.value = ready(listOf(entry(1)))
+                runCurrent()
+                assertEquals(0, syncCalls)
+                assertEquals(1, asyncTitles.size)
+            } finally {
+                coordinator.close()
+                settings.close()
+            }
+        }
 }
 
 private class MemorySettings(

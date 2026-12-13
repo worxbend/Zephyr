@@ -11,6 +11,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.application
+import com.worxbend.zephyr.data.ProxyEnvironmentProvider
+import com.worxbend.zephyr.data.SdkmanHomePathResolver
+import com.worxbend.zephyr.data.configureSensitiveLogPaths
 import com.worxbend.zephyr.data.createActivityStore
 import com.worxbend.zephyr.data.createBrowserLauncher
 import com.worxbend.zephyr.data.createClipboardService
@@ -140,17 +143,26 @@ private fun createRuntime(): AppRuntime {
     val settings = AppSettingsStore(createAppSettingsRepository())
     val proxyConfigurationService = createProxyConfigurationService()
     val sdkmanHomeConfigurationService = createSdkmanHomeConfigurationService()
+    val proxyEnvironmentProvider =
+        requireNotNull(proxyConfigurationService as? ProxyEnvironmentProvider) {
+            "Desktop runtime requires a ProxyConfigurationService implementing ProxyEnvironmentProvider."
+        }
+    val sdkmanHomePathResolver =
+        requireNotNull(sdkmanHomeConfigurationService as? SdkmanHomePathResolver) {
+            "Desktop runtime requires an SdkmanHomeConfigurationService implementing SdkmanHomePathResolver."
+        }
+    configureSensitiveLogPaths(sdkmanHomePathResolver)
     val viewModel =
         ZephyrViewModel(
             repository =
                 createSdkmanRepository(
-                    proxyConfigurationService = proxyConfigurationService,
-                    sdkmanHomeConfigurationService = sdkmanHomeConfigurationService,
+                    proxyEnvironmentProvider = proxyEnvironmentProvider,
+                    sdkmanHomePathResolver = sdkmanHomePathResolver,
                 ),
-            journalExporter = createOperationJournalExporter(),
-            diagnosticsExporter = createDiagnosticsExporter(),
-            operationStore = createOperationStore(),
-            activityStore = createActivityStore(),
+            journalExporter = createOperationJournalExporter(sdkmanHomePathResolver),
+            diagnosticsExporter = createDiagnosticsExporter(sdkmanHomePathResolver),
+            operationStore = createOperationStore(sdkmanHomePathResolver),
+            activityStore = createActivityStore(sdkmanHomePathResolver),
         )
     val services =
         AppServices(

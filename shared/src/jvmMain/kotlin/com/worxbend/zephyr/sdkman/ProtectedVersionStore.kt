@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.sdkman
 
+import com.worxbend.zephyr.data.restoreKeyAfterFailure
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import java.util.concurrent.atomic.AtomicReference
@@ -61,8 +62,14 @@ internal class PreferencesProtectedVersionStore(
         require(serialized.length <= MAX_PREFERENCES_VALUE_LENGTH) {
             "Too many protected versions to persist."
         }
+        val previous = preferences.get(PROTECTED_VERSIONS_KEY, null)
         preferences.put(PROTECTED_VERSIONS_KEY, serialized)
-        preferences.flush()
+        try {
+            preferences.flush()
+        } catch (primaryFailure: Throwable) {
+            preferences.restoreKeyAfterFailure(PROTECTED_VERSIONS_KEY, previous, primaryFailure)
+            throw primaryFailure
+        }
     }
 
     private companion object {

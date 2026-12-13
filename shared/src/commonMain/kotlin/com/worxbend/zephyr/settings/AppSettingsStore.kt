@@ -9,7 +9,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -70,6 +69,36 @@ class AppSettingsStore(
     private val repository: AppSettingsRepository,
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
+    private class CloseDrain {
+        val acknowledgement = CompletableDeferred<SettingsCloseResult>()
+    }
+
+    private sealed interface CloseJoin {
+        data class AlreadyClosed(
+            val result: SettingsCloseResult.Saved,
+        ) : CloseJoin
+
+        data class Waiting(
+            val drain: CloseDrain,
+        ) : CloseJoin
+    }
+
+    private sealed interface CloseAction {
+        data object RunPendingRetryWhileClosing : CloseAction
+
+        data object ReopenAndRunPendingRetry : CloseAction
+
+        data object Reopened : CloseAction
+
+        data class CompleteFailed(
+            val result: SettingsCloseResult.Failed,
+        ) : CloseAction
+
+        data class CompleteSavedAndStop(
+            val result: SettingsCloseResult.Saved,
+        ) : CloseAction
+    }
+
     private sealed interface Request {
         data class Update(
             val transform: (AppSettings) -> AppSettings,
@@ -78,15 +107,21 @@ class AppSettingsStore(
         data object Retry : Request
 
         data class Close(
-            val acknowledgement: CompletableDeferred<SettingsCloseResult>,
+            val drain: CloseDrain,
         ) : Request
     }
 
     private data class Admission(
         val open: Boolean = true,
+        val closedResult: SettingsCloseResult.Saved? = null,
         val submissions: Int = 0,
-        val closing: CompletableDeferred<SettingsCloseResult>? = null,
-    )
+        val closing: CloseDrain? = null,
+        val closeWaiters: Int = 0,
+        val forceClose: Boolean = false,
+        val pendingRetry: Boolean = false,
+    ) {
+        fun isRecoverableTimedOutClose(): Boolean = closedResult == null && closing != null && closeWaiters == 0 && !forceClose
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val requests = Channel<Request>(Channel.UNLIMITED)
@@ -124,37 +159,11 @@ class AppSettingsStore(
                     }
 
                     Request.Retry -> {
-                        if (!loaded) {
-                            load()
-                        } else if (revision != savedRevision) {
-                            save()
-                        } else {
-                            _saveStatus.value = SettingsSaveStatus.Saved(savedRevision)
-                        }
+                        performRetry()
                     }
 
                     is Request.Close -> {
-                        val failure = _saveStatus.value as? SettingsSaveStatus.Failed
-                        val result =
-                            if (failure != null) {
-                                SettingsCloseResult.Failed(failure)
-                            } else {
-                                SettingsCloseResult.Saved(savedRevision)
-                            }
-                        if (result is SettingsCloseResult.Saved && request.acknowledgement.complete(result)) {
-                            requests.close()
-                            scope.cancel()
-                            break
-                        }
-                        // Failure/timeout leaves the writer available for explicit retry and a new drain.
-                        modifyAdmission { current ->
-                            if (current.closing === request.acknowledgement) {
-                                current.copy(open = true, closing = null)
-                            } else {
-                                current
-                            }
-                        }
-                        request.acknowledgement.complete(result)
+                        if (handleClose(request.drain)) break
                     }
                 }
             }
@@ -167,32 +176,69 @@ class AppSettingsStore(
 
     /** Retry the retained dirty revision (or a failed initial read), including unchanged values. */
     fun retry() {
-        submit(Request.Retry)
+        while (true) {
+            val current = admission.value
+            if (current.open) {
+                if (admission.compareAndSet(current, current.copy(submissions = current.submissions + 1))) {
+                    enqueueSubmitted(Request.Retry)
+                    return
+                }
+                continue
+            }
+            if (current.isRecoverableTimedOutClose()) {
+                if (admission.compareAndSet(current, current.copy(pendingRetry = true))) return
+                continue
+            }
+            ZephyrLogger.warn("Application settings request was ignored because the store is closing.")
+            return
+        }
     }
 
     /** Compatibility non-blocking close: stop admission and drain, rather than cancel pending work. */
     fun close() {
-        beginClose()
+        while (true) {
+            val current = admission.value
+            if (current.closedResult != null) return
+            val existing = current.closing
+            if (existing != null) {
+                if (current.forceClose) return
+                if (admission.compareAndSet(current, current.copy(forceClose = true))) return
+                continue
+            }
+            val drain = CloseDrain()
+            val next = current.copy(open = false, closing = drain, forceClose = true)
+            if (!admission.compareAndSet(current, next)) continue
+            enqueueClose(drain)
+            return
+        }
     }
 
     /** Only Saved acknowledges every accepted edit. Failed permits retry; timeout is not success. */
     suspend fun flushAndClose(timeoutMillis: Long = 5_000): SettingsCloseResult {
         require(timeoutMillis > 0) { "Settings close timeout must be positive." }
-        val acknowledgement = beginClose()
-        if (acknowledgement.isCancelled) return SettingsCloseResult.TimedOut(_saveStatus.value)
-        val result =
-            try {
-                withTimeoutOrNull(timeoutMillis) { acknowledgement.await() }
-            } catch (exception: CancellationException) {
-                // A concurrent closer may have timed out the shared acknowledgement, not this caller.
-                kotlin.coroutines.coroutineContext.ensureActive()
-                if (acknowledgement.isCancelled) return SettingsCloseResult.TimedOut(_saveStatus.value)
-                throw exception
+        val drain =
+            when (val joined = joinClose()) {
+                is CloseJoin.AlreadyClosed -> return joined.result
+                is CloseJoin.Waiting -> joined.drain
             }
-        if (result != null) return result
-        acknowledgement.cancel()
-        if (acknowledgement.isCompleted && !acknowledgement.isCancelled) return acknowledgement.await()
-        return SettingsCloseResult.TimedOut(_saveStatus.value)
+        var awaiting = true
+        try {
+            val result = withTimeoutOrNull(timeoutMillis) { drain.acknowledgement.await() }
+            if (result != null) {
+                awaiting = false
+                return result
+            }
+            val detached = releaseCloseWaiter(drain)
+            awaiting = false
+            if (!detached) {
+                return drain.acknowledgement.await()
+            }
+            return SettingsCloseResult.TimedOut(_saveStatus.value)
+        } finally {
+            if (awaiting) {
+                releaseCloseWaiter(drain)
+            }
+        }
     }
 
     private fun submit(request: Request) {
@@ -204,6 +250,10 @@ class AppSettingsStore(
             }
             if (admission.compareAndSet(current, current.copy(submissions = current.submissions + 1))) break
         }
+        enqueueSubmitted(request)
+    }
+
+    private fun enqueueSubmitted(request: Request) {
         try {
             requests.trySend(request)
         } finally {
@@ -211,18 +261,145 @@ class AppSettingsStore(
         }
     }
 
-    private fun beginClose(): CompletableDeferred<SettingsCloseResult> {
+    private fun joinClose(): CloseJoin {
         while (true) {
             val current = admission.value
-            current.closing?.let { return it }
-            val acknowledgement = CompletableDeferred<SettingsCloseResult>()
-            val next = current.copy(open = false, closing = acknowledgement)
-            if (!admission.compareAndSet(current, next)) continue
-            scope.launch {
-                admission.first { it.submissions == 0 }
-                requests.send(Request.Close(acknowledgement))
+            current.closedResult?.let { return CloseJoin.AlreadyClosed(it) }
+            val existing = current.closing
+            if (existing != null) {
+                val next = current.copy(closeWaiters = current.closeWaiters + 1)
+                if (admission.compareAndSet(current, next)) return CloseJoin.Waiting(existing)
+                continue
             }
-            return acknowledgement
+            val drain = CloseDrain()
+            val next = current.copy(open = false, closing = drain, closeWaiters = 1)
+            if (!admission.compareAndSet(current, next)) continue
+            enqueueClose(drain)
+            return CloseJoin.Waiting(drain)
+        }
+    }
+
+    private fun releaseCloseWaiter(drain: CloseDrain): Boolean {
+        while (true) {
+            val current = admission.value
+            if (current.closing !== drain) return false
+            val nextWaiters = (current.closeWaiters - 1).coerceAtLeast(0)
+            if (admission.compareAndSet(current, current.copy(closeWaiters = nextWaiters))) return true
+        }
+    }
+
+    private fun enqueueClose(drain: CloseDrain) {
+        scope.launch {
+            admission.first { it.submissions == 0 }
+            requests.send(Request.Close(drain))
+        }
+    }
+
+    private suspend fun handleClose(drain: CloseDrain): Boolean {
+        while (true) {
+            when (val action = decideCloseAction(drain)) {
+                CloseAction.RunPendingRetryWhileClosing -> {
+                    performRetry()
+                }
+
+                CloseAction.ReopenAndRunPendingRetry -> {
+                    performRetry()
+                    return false
+                }
+
+                CloseAction.Reopened -> {
+                    return false
+                }
+
+                is CloseAction.CompleteFailed -> {
+                    drain.acknowledgement.complete(action.result)
+                    return false
+                }
+
+                is CloseAction.CompleteSavedAndStop -> {
+                    drain.acknowledgement.complete(action.result)
+                    requests.close()
+                    scope.cancel()
+                    return true
+                }
+            }
+        }
+    }
+
+    private fun decideCloseAction(drain: CloseDrain): CloseAction {
+        val failure = _saveStatus.value as? SettingsSaveStatus.Failed
+        while (true) {
+            val current = admission.value
+            if (current.closing !== drain) return CloseAction.Reopened
+            val hasActiveCloser = current.closeWaiters > 0 || current.forceClose
+            if (current.pendingRetry) {
+                if (hasActiveCloser) {
+                    if (admission.compareAndSet(current, current.copy(pendingRetry = false))) {
+                        return CloseAction.RunPendingRetryWhileClosing
+                    }
+                    continue
+                }
+                val reopened =
+                    current.copy(
+                        open = true,
+                        closing = null,
+                        closeWaiters = 0,
+                        forceClose = false,
+                        pendingRetry = false,
+                    )
+                if (admission.compareAndSet(current, reopened)) {
+                    return CloseAction.ReopenAndRunPendingRetry
+                }
+                continue
+            }
+            if (!hasActiveCloser) {
+                val reopened =
+                    current.copy(
+                        open = true,
+                        closing = null,
+                        closeWaiters = 0,
+                        forceClose = false,
+                    )
+                if (admission.compareAndSet(current, reopened)) {
+                    return CloseAction.Reopened
+                }
+                continue
+            }
+            if (failure != null) {
+                val reopened =
+                    current.copy(
+                        open = true,
+                        closing = null,
+                        closeWaiters = 0,
+                        forceClose = false,
+                    )
+                if (admission.compareAndSet(current, reopened)) {
+                    return CloseAction.CompleteFailed(SettingsCloseResult.Failed(failure))
+                }
+                continue
+            }
+            val saved = SettingsCloseResult.Saved(savedRevision)
+            val closed =
+                current.copy(
+                    open = false,
+                    closedResult = saved,
+                    closing = null,
+                    closeWaiters = 0,
+                    forceClose = false,
+                )
+            if (admission.compareAndSet(current, closed)) {
+                return CloseAction.CompleteSavedAndStop(saved)
+            }
+        }
+    }
+
+    private suspend fun performRetry() {
+        if (!loaded) {
+            load()
+        } else if (revision != savedRevision) {
+            save()
+        } else {
+            _saveStatus.value = SettingsSaveStatus.Saved(savedRevision)
         }
     }
 

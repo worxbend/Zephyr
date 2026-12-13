@@ -24,7 +24,8 @@ internal class JvmEnvironmentSnapshotService(
             require(snapshot.candidates.isNotEmpty()) { "There are no installed versions or defaults to export." }
             val path =
                 dialogs.chooseSave("Export Zephyr environment snapshot", "environment.zephyr-snapshot", "zephyr-snapshot")
-                    ?: return@withContext null
+            currentCoroutineContext().ensureActive()
+            if (path == null) return@withContext null
             if (!files.write(path, renderEnvironmentSnapshot(snapshot)) { dialogs.confirmOverwrite(path) }) return@withContext null
             EnvironmentSnapshotExportResult(
                 fileName = path.fileName.toString(),

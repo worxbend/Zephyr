@@ -8,12 +8,16 @@ import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class EnvironmentSnapshotState(
@@ -60,11 +64,13 @@ class EnvironmentSnapshotPresenter(
 
     fun importRestore() =
         work(exporting = false) {
-            service.chooseAndRead()?.let { snapshot ->
-                mutableState.update {
-                    it.copy(
-                        restoreSnapshot = snapshot,
-                        message = "Loaded snapshot with ${snapshot.candidates.size} candidate(s).",
+            val snapshot = service.chooseAndRead()
+            currentCoroutineContext().ensureActive()
+            snapshot?.let {
+                mutableState.update { state ->
+                    state.copy(
+                        restoreSnapshot = it,
+                        message = "Loaded snapshot with ${it.candidates.size} candidate(s).",
                     )
                 }
             }
@@ -72,8 +78,12 @@ class EnvironmentSnapshotPresenter(
 
     fun export() =
         work(exporting = true) { admitted ->
-            service.chooseAndWrite(admitted.current)?.let { result ->
-                mutableState.update { it.copy(message = "Exported ${result.versionCount} version(s) to ${result.fileName}.") }
+            val result = service.chooseAndWrite(admitted.current)
+            currentCoroutineContext().ensureActive()
+            result?.let {
+                mutableState.update { state ->
+                    state.copy(message = "Exported ${it.versionCount} version(s) to ${it.fileName}.")
+                }
             }
         }
 
@@ -81,6 +91,7 @@ class EnvironmentSnapshotPresenter(
         exporting: Boolean,
         action: suspend (EnvironmentSnapshotState) -> Unit,
     ) {
+        if (!scope.isActive) return
         var admitted: EnvironmentSnapshotState? = null
         mutableState.update { current ->
             admitted = null
@@ -92,22 +103,23 @@ class EnvironmentSnapshotPresenter(
             }
         }
         val snapshotState = admitted ?: return
-        scope.launch {
-            try {
-                action(snapshotState)
-            } catch (
-                cancelled: CancellationException,
-            ) {
-                throw cancelled
-            } catch (
-                failure: Exception,
-            ) {
-                ZephyrLogger.warn("Environment snapshot operation failed.", failure)
-                mutableState.update { it.copy(error = failure.message ?: "Environment snapshot operation failed.") }
-            } finally {
-                mutableState.update { it.copy(choosing = false, exporting = false) }
+        val job =
+            scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    action(snapshotState)
+                } catch (
+                    cancelled: CancellationException,
+                ) {
+                    throw cancelled
+                } catch (
+                    failure: Exception,
+                ) {
+                    ZephyrLogger.warn("Environment snapshot operation failed.", failure)
+                    mutableState.update { it.copy(error = failure.message ?: "Environment snapshot operation failed.") }
+                }
             }
-        }
+        job.invokeOnCompletion { mutableState.update { it.copy(choosing = false, exporting = false) } }
+        job.start()
     }
 
     fun close() = scope.cancel()

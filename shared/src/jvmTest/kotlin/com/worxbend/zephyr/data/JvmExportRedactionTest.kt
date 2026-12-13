@@ -1,14 +1,21 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.logging.createLogRedactor
 import com.worxbend.zephyr.logging.currentLogRedactor
 import com.worxbend.zephyr.logging.emitLog
 import com.worxbend.zephyr.logging.invalidateLogRedactor
+import com.worxbend.zephyr.logging.registerLogSensitivePathsProvider
+import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
@@ -58,35 +65,155 @@ class JvmExportRedactionTest {
     }
 
     @Test
-    fun cachedLogRedactorReusesSnapshotUntilInvalidated() {
-        invalidateLogRedactor()
+    fun cachedLogRedactorReusesRegisteredProviderUntilInvalidated() {
+        val invocations = AtomicInteger(0)
+        val currentPath = arrayOf("registered-first-home")
+        registerLogSensitivePathsProvider {
+            invocations.incrementAndGet()
+            listOf(currentPath[0])
+        }
         try {
-            val invocations = AtomicInteger(0)
-            val first =
-                currentLogRedactor {
-                    invocations.incrementAndGet()
-                    listOf("/srv/first-home")
-                }
-            val second =
-                currentLogRedactor {
-                    invocations.incrementAndGet()
-                    listOf("/srv/should-not-run")
-                }
+            val first = currentLogRedactor()
+            val second = currentLogRedactor()
             assertSame(first, second)
             assertEquals(1, invocations.get())
-            assertEquals("path <redacted-path>", first.redact("path /srv/first-home/bin"))
+            assertEquals("path <redacted-path>", first.redact("path registered-first-home/bin"))
 
+            currentPath[0] = "registered-second-home"
             invalidateLogRedactor()
-            val refreshed =
-                currentLogRedactor {
-                    invocations.incrementAndGet()
-                    listOf("custom-relative-home")
-                }
+            val refreshed = currentLogRedactor()
             assertNotSame(first, refreshed)
             assertEquals(2, invocations.get())
-            assertEquals("path <redacted-path>", refreshed.redact("path custom-relative-home/bin"))
+            assertEquals("path <redacted-path>", refreshed.redact("path registered-second-home/bin"))
         } finally {
-            invalidateLogRedactor()
+            registerLogSensitivePathsProvider(null)
         }
     }
+
+    @Test
+    fun customLogRedactorNeverIgnoresProviderOrPoisonsGlobalCache() {
+        val registeredInvocations = AtomicInteger(0)
+        registerLogSensitivePathsProvider {
+            registeredInvocations.incrementAndGet()
+            listOf("global-registered-home")
+        }
+        try {
+            val customBeforeGlobal = createLogRedactor { listOf("custom-one-home") }
+            assertEquals("path <redacted-path>", customBeforeGlobal.redact("path custom-one-home/bin"))
+            assertEquals("path global-registered-home/bin", customBeforeGlobal.redact("path global-registered-home/bin"))
+            assertEquals(0, registeredInvocations.get(), "Custom redactor must not populate or touch the global cache")
+
+            val globalFirst = currentLogRedactor()
+            assertEquals(1, registeredInvocations.get())
+            assertEquals("path <redacted-path>", globalFirst.redact("path global-registered-home/bin"))
+            assertEquals("path custom-one-home/bin", globalFirst.redact("path custom-one-home/bin"))
+
+            val customAfterGlobal = createLogRedactor { listOf("custom-two-home") }
+            assertEquals("path <redacted-path>", customAfterGlobal.redact("path custom-two-home/bin"))
+            assertEquals("path custom-one-home/bin", customAfterGlobal.redact("path custom-one-home/bin"))
+            assertSame(globalFirst, currentLogRedactor())
+            assertEquals(1, registeredInvocations.get())
+
+            configureSensitiveLogPaths(SdkmanHomePathResolver { Path.of("composed-sdkman-home") })
+            val configured = currentLogRedactor()
+            assertEquals("path <redacted-path>", configured.redact("path composed-sdkman-home/candidates"))
+        } finally {
+            registerLogSensitivePathsProvider(null)
+        }
+    }
+
+    @Test
+    fun createNewUtf8ExportFileSetsOwnerOnlyPosixPermissions() {
+        val directory = operationTestDirectory("zephyr-export-perms-")
+        try {
+            val target = directory.resolve("secret-export.txt")
+            createNewUtf8ExportFile(target, "redacted payload")
+
+            assertEquals("redacted payload", Files.readString(target, StandardCharsets.UTF_8))
+            if (Files.getFileStore(target).supportsFileAttributeView("posix")) {
+                assertEquals(
+                    setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                    Files.getPosixFilePermissions(target),
+                )
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun capabilityInterfacesCreateSdkmanRepositoryWithoutConcreteInternalTypes() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-capability-repo-")
+            try {
+                Files.createDirectories(directory.resolve("bin"))
+                Files.writeString(directory.resolve("bin/sdkman-init.sh"), "# fixture")
+                Files.createDirectories(directory.resolve("candidates"))
+
+                val directRepo =
+                    createSdkmanRepository(
+                        proxyEnvironmentProvider = ProxyEnvironmentProvider { emptyMap() },
+                        sdkmanHomePathResolver = SdkmanHomePathResolver { directory },
+                    )
+                assertTrue(directRepo.detect().isInstalled)
+
+                val capableProxy: ProxyConfigurationService =
+                    object : ProxyConfigurationService, ProxyEnvironmentProvider {
+                        override suspend fun load(): ProxyConfiguration = ProxyConfiguration()
+
+                        override suspend fun save(
+                            configuration: ProxyConfiguration,
+                            newPassword: String?,
+                        ): ProxySaveResult = ProxySaveResult(true, "ok")
+
+                        override suspend fun clearPassword(): ProxySaveResult = ProxySaveResult(true, "ok")
+
+                        override fun environment(): Map<String, String> = emptyMap()
+                    }
+                val capableHome: SdkmanHomeConfigurationService =
+                    object : SdkmanHomeConfigurationService, SdkmanHomePathResolver {
+                        override suspend fun configuredPath(): String = directory.toString()
+
+                        override suspend fun chooseAndSave(): SdkmanHomeSelectionResult? = null
+
+                        override suspend fun clear(): SdkmanHomeSelectionResult = SdkmanHomeSelectionResult(true, message = "ok")
+
+                        override fun resolveHome(): Path = directory
+                    }
+                val compatRepo = createSdkmanRepository(capableProxy, capableHome)
+                assertTrue(compatRepo.detect().isInstalled)
+
+                val nonCapableProxy =
+                    object : ProxyConfigurationService {
+                        override suspend fun load(): ProxyConfiguration = ProxyConfiguration()
+
+                        override suspend fun save(
+                            configuration: ProxyConfiguration,
+                            newPassword: String?,
+                        ): ProxySaveResult = ProxySaveResult(true, "ok")
+
+                        override suspend fun clearPassword(): ProxySaveResult = ProxySaveResult(true, "ok")
+                    }
+                val nonCapableHome =
+                    object : SdkmanHomeConfigurationService {
+                        override suspend fun configuredPath(): String? = null
+
+                        override suspend fun chooseAndSave(): SdkmanHomeSelectionResult? = null
+
+                        override suspend fun clear(): SdkmanHomeSelectionResult = SdkmanHomeSelectionResult(true, message = "ok")
+                    }
+                assertFailsWith<IllegalArgumentException> { createSdkmanRepository(nonCapableProxy, capableHome) }
+                assertFailsWith<IllegalArgumentException> { createSdkmanRepository(capableProxy, nonCapableHome) }
+
+                // Verify optional SdkmanHomePathResolver factory overloads construct without ambient services.
+                val resolver = SdkmanHomePathResolver { directory }
+                createOperationJournalExporter(resolver)
+                createDiagnosticsExporter(resolver)
+                createOperationStore(resolver)
+                createActivityStore(resolver)
+                Unit
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
 }

@@ -271,4 +271,139 @@ class ProjectWorkspacesPresenterTest {
             assertFalse(settingsMutated)
             assertFalse(presenter.state.value.pinning)
         }
+
+    @Test
+    fun launchUsesAsyncPortAndTracksLaunchingKeysAcrossInFlightAndCompletion() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val firstRef = ProjectWorkspaceReference("/tmp/a/.sdkmanrc", "Project A")
+            val secondRef = ProjectWorkspaceReference("/tmp/b/.sdkmanrc", "Project B")
+            val firstDoc = ProjectWorkspaceDocument(firstRef, "/tmp/a", ports.project)
+            val secondDoc = ProjectWorkspaceDocument(secondRef, "/tmp/b", ports.project)
+            val firstGate = CompletableDeferred<TerminalLaunchResult>()
+            val secondGate = CompletableDeferred<TerminalLaunchResult>()
+            var syncCalls = 0
+            var asyncCalls = 0
+            val terminal =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ): TerminalLaunchResult {
+                        syncCalls++
+                        return TerminalLaunchResult(true, "sync")
+                    }
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ): TerminalLaunchResult {
+                        syncCalls++
+                        return TerminalLaunchResult(true, "sync")
+                    }
+
+                    override suspend fun launchWorkspaceAsync(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ): TerminalLaunchResult {
+                        asyncCalls++
+                        return if (workingDirectory == "/tmp/a") firstGate.await() else secondGate.await()
+                    }
+                }
+            val presenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope)
+
+            presenter.launch("/tmp/sdkman", firstDoc)
+            assertEquals(setOf(firstRef.sdkmanRcPath), presenter.state.value.launchingKeys)
+            presenter.launch("/tmp/sdkman", firstDoc)
+            presenter.launch("/tmp/sdkman", secondDoc)
+            assertEquals(setOf(firstRef.sdkmanRcPath, secondRef.sdkmanRcPath), presenter.state.value.launchingKeys)
+            runCurrent()
+            assertEquals(0, syncCalls)
+            assertEquals(2, asyncCalls)
+            assertEquals(setOf(firstRef.sdkmanRcPath, secondRef.sdkmanRcPath), presenter.state.value.launchingKeys)
+
+            firstGate.complete(TerminalLaunchResult(launched = true, message = "Opened A"))
+            runCurrent()
+            assertEquals(setOf(secondRef.sdkmanRcPath), presenter.state.value.launchingKeys)
+            assertEquals("Opened A", presenter.state.value.launchMessages[firstRef.sdkmanRcPath])
+
+            secondGate.complete(TerminalLaunchResult(launched = false, message = "Failed B"))
+            runCurrent()
+            assertTrue(
+                presenter.state.value.launchingKeys
+                    .isEmpty(),
+            )
+            assertEquals("Failed B", presenter.state.value.launchMessages[secondRef.sdkmanRcPath])
+            assertEquals(setOf(secondRef.sdkmanRcPath), presenter.state.value.failedLaunchKeys)
+            presenter.close()
+        }
+
+    @Test
+    fun preDispatchCancellationClearsLoadingPinningAndLaunchingKeys() =
+        runTest {
+            val ports = MemoryRouteServices()
+            var reads = 0
+            var launches = 0
+            ports.readWorkspace = { reference ->
+                reads++
+                ProjectWorkspaceDocument(reference, "/tmp/a", ports.project)
+            }
+            val terminal =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ) = TerminalLaunchResult(true, "Opened")
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ): TerminalLaunchResult {
+                        launches++
+                        return TerminalLaunchResult(true, "Opened")
+                    }
+                }
+            val ref = ProjectWorkspaceReference("/tmp/a/.sdkmanrc", "Project A")
+            val doc = ProjectWorkspaceDocument(ref, "/tmp/a", ports.project)
+
+            val refreshPresenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope)
+            refreshPresenter.refresh(listOf(ref))
+            assertTrue(refreshPresenter.state.value.loading)
+            refreshPresenter.close()
+            runCurrent()
+            assertEquals(0, reads)
+            assertFalse(refreshPresenter.state.value.loading)
+            refreshPresenter.refresh(listOf(ref))
+            assertFalse(refreshPresenter.state.value.loading)
+
+            val pinPresenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope)
+            pinPresenter.pin {}
+            assertTrue(pinPresenter.state.value.pinning)
+            pinPresenter.close()
+            runCurrent()
+            assertFalse(pinPresenter.state.value.pinning)
+            pinPresenter.pin {}
+            assertFalse(pinPresenter.state.value.pinning)
+
+            val launchPresenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope)
+            launchPresenter.launch("/tmp/sdkman", doc)
+            assertEquals(setOf(ref.sdkmanRcPath), launchPresenter.state.value.launchingKeys)
+            launchPresenter.close()
+            runCurrent()
+            assertEquals(0, launches)
+            assertTrue(
+                launchPresenter.state.value.launchingKeys
+                    .isEmpty(),
+            )
+            launchPresenter.launch("/tmp/sdkman", doc)
+            assertTrue(
+                launchPresenter.state.value.launchingKeys
+                    .isEmpty(),
+            )
+        }
 }

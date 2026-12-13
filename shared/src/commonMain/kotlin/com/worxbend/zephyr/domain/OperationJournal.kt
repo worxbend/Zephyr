@@ -43,15 +43,43 @@ data class OperationJournalEntry(
         },
 )
 
-fun OperationJournalEntry.resumableCommands(): List<PlannedSdkmanCommand> =
-    steps
+fun OperationJournalEntry.resumableCommands(): List<PlannedSdkmanCommand> {
+    val unverifiedInstallTargets =
+        steps
+            .asSequence()
+            .filter {
+                it.status == OperationStepStatus.Indeterminate ||
+                    it.status == OperationStepStatus.Running
+            }.mapNotNull { step ->
+                when (val typed = step.command.toTypedCommand()) {
+                    is TypedSdkmanCommand.Install -> typed.candidate to typed.version
+
+                    is TypedSdkmanCommand.Uninstall,
+                    is TypedSdkmanCommand.SetDefault,
+                    TypedSdkmanCommand.UpdateMetadata,
+                    TypedSdkmanCommand.SelfUpdate,
+                    -> null
+                }
+            }.toSet()
+    return steps
         .filter {
             it.status == OperationStepStatus.Pending ||
                 it.status == OperationStepStatus.Failed ||
                 it.status == OperationStepStatus.Interrupted ||
                 it.status == OperationStepStatus.Skipped
+        }.filterNot { step ->
+            when (val typed = step.command.toTypedCommand()) {
+                is TypedSdkmanCommand.SetDefault -> (typed.candidate to typed.version) in unverifiedInstallTargets
+
+                is TypedSdkmanCommand.Install,
+                is TypedSdkmanCommand.Uninstall,
+                TypedSdkmanCommand.UpdateMetadata,
+                TypedSdkmanCommand.SelfUpdate,
+                -> false
+            }
         }.sortedBy(OperationStep::index)
         .map(OperationStep::command)
+}
 
 fun OperationJournalEntry.hasIndeterminateSteps(): Boolean = steps.any { it.status == OperationStepStatus.Indeterminate }
 
@@ -59,19 +87,25 @@ fun OperationJournalEntry.resumeTransaction(): SdkmanTransaction? = transaction.
 
 fun SdkmanTransaction.withCommands(commands: List<PlannedSdkmanCommand>): SdkmanTransaction? {
     if (commands.isEmpty()) return null
+    val typedCommands = commands.map(PlannedSdkmanCommand::toTypedCommand)
     return when (this) {
         is SdkmanTransaction.Install -> {
-            commands
-                .singleOrNull()
-                ?.takeIf { it.action == SdkmanCommandAction.Install }
-                ?.toSingleTransaction()
+            (typedCommands.singleOrNull() as? TypedSdkmanCommand.Install)
+                ?.let { SdkmanTransaction.Install(it.candidate, it.version) }
         }
 
         is SdkmanTransaction.BatchInstall -> {
-            if (!commands.all { it.action == SdkmanCommandAction.Install }) return null
             val targets =
-                commands.map { command ->
-                    InstallTarget(requireNotNull(command.candidate), requireNotNull(command.version))
+                typedCommands.map { command ->
+                    when (command) {
+                        is TypedSdkmanCommand.Install -> InstallTarget(command.candidate, command.version)
+
+                        is TypedSdkmanCommand.Uninstall,
+                        is TypedSdkmanCommand.SetDefault,
+                        TypedSdkmanCommand.UpdateMetadata,
+                        TypedSdkmanCommand.SelfUpdate,
+                        -> return null
+                    }
                 }
             if (targets.distinct().size != targets.size) return null
             SdkmanTransaction.BatchInstall(targets)
@@ -89,71 +123,74 @@ fun SdkmanTransaction.withCommands(commands: List<PlannedSdkmanCommand>): Sdkman
 
         is SdkmanTransaction.UpdateActivation -> {
             if (!isValidInstallThenDefaultPlan(commands)) return null
-            val installCommands = commands.filter { it.action == SdkmanCommandAction.Install }
-            val defaultCommands = commands.filter { it.action == SdkmanCommandAction.SetDefault }
+            val installCommands = typedCommands.filterIsInstance<TypedSdkmanCommand.Install>()
+            val defaultCommands = typedCommands.filterIsInstance<TypedSdkmanCommand.SetDefault>()
             if (defaultCommands.isEmpty()) {
                 return if (installCommands.size == 1) {
-                    installCommands.single().toSingleTransaction()
+                    val install = installCommands.single()
+                    SdkmanTransaction.Install(install.candidate, install.version)
                 } else {
                     SdkmanTransaction.BatchInstall(
-                        installCommands.map { command ->
-                            InstallTarget(requireNotNull(command.candidate), requireNotNull(command.version))
-                        },
+                        installCommands.map { InstallTarget(it.candidate, it.version) },
                     )
                 }
             }
-            val defaultPairs =
-                defaultCommands
-                    .map { requireNotNull(it.candidate) to requireNotNull(it.version) }
-                    .toSet()
-            val installPairs =
-                installCommands
-                    .map { requireNotNull(it.candidate) to requireNotNull(it.version) }
-                    .toSet()
+            val defaultPairs = defaultCommands.mapTo(linkedSetOf()) { it.candidate to it.version }
+            val installPairs = installCommands.mapTo(linkedSetOf()) { it.candidate to it.version }
             if (!installPairs.all { it in defaultPairs }) return null
             SdkmanTransaction.UpdateActivation(
                 defaultCommands.map { command ->
-                    val candidate = requireNotNull(command.candidate)
-                    val version = requireNotNull(command.version)
                     UpdateActivationTarget(
-                        candidate = candidate,
-                        version = version,
-                        requiresInstall = (candidate to version) in installPairs,
+                        candidate = command.candidate,
+                        version = command.version,
+                        requiresInstall = (command.candidate to command.version) in installPairs,
                     )
                 },
             )
         }
 
         is SdkmanTransaction.Uninstall -> {
-            commands
-                .singleOrNull()
-                ?.takeIf { it.action == SdkmanCommandAction.Uninstall }
-                ?.toSingleTransaction()
+            (typedCommands.singleOrNull() as? TypedSdkmanCommand.Uninstall)
+                ?.let { SdkmanTransaction.Uninstall(it.candidate, it.version) }
         }
 
         is SdkmanTransaction.BatchUninstall -> {
-            if (!commands.all { it.action == SdkmanCommandAction.Uninstall }) return null
             val targets =
-                commands.map { command ->
-                    UninstallTarget(requireNotNull(command.candidate), requireNotNull(command.version))
+                typedCommands.map { command ->
+                    when (command) {
+                        is TypedSdkmanCommand.Uninstall -> UninstallTarget(command.candidate, command.version)
+
+                        is TypedSdkmanCommand.Install,
+                        is TypedSdkmanCommand.SetDefault,
+                        TypedSdkmanCommand.UpdateMetadata,
+                        TypedSdkmanCommand.SelfUpdate,
+                        -> return null
+                    }
                 }
             if (targets.distinct().size != targets.size) return null
             SdkmanTransaction.BatchUninstall(targets)
         }
 
         is SdkmanTransaction.SetDefault -> {
-            commands
-                .singleOrNull()
-                ?.takeIf { it.action == SdkmanCommandAction.SetDefault }
-                ?.toSingleTransaction()
+            (typedCommands.singleOrNull() as? TypedSdkmanCommand.SetDefault)
+                ?.let { SdkmanTransaction.SetDefault(it.candidate, it.version) }
         }
 
         is SdkmanTransaction.CleanLocalOnly -> {
-            if (!commands.all { it.action == SdkmanCommandAction.Uninstall }) return null
-            val candidate =
-                commands.map { requireNotNull(it.candidate) }.distinct().singleOrNull()
-                    ?: return null
-            val versions = commands.map { requireNotNull(it.version) }
+            val uninstalls =
+                typedCommands.map { command ->
+                    when (command) {
+                        is TypedSdkmanCommand.Uninstall -> command
+
+                        is TypedSdkmanCommand.Install,
+                        is TypedSdkmanCommand.SetDefault,
+                        TypedSdkmanCommand.UpdateMetadata,
+                        TypedSdkmanCommand.SelfUpdate,
+                        -> return null
+                    }
+                }
+            val candidate = uninstalls.map(TypedSdkmanCommand.Uninstall::candidate).distinct().singleOrNull() ?: return null
+            val versions = uninstalls.map(TypedSdkmanCommand.Uninstall::version)
             if (versions.distinct().size != versions.size) return null
             SdkmanTransaction.CleanLocalOnly(
                 candidate = candidate,
@@ -162,37 +199,14 @@ fun SdkmanTransaction.withCommands(commands: List<PlannedSdkmanCommand>): Sdkman
         }
 
         SdkmanTransaction.RefreshMetadata -> {
-            if (commands.singleOrNull()?.action == SdkmanCommandAction.UpdateMetadata) this else null
+            if (typedCommands.singleOrNull() == TypedSdkmanCommand.UpdateMetadata) this else null
         }
 
         SdkmanTransaction.SelfUpdate -> {
-            if (commands.singleOrNull()?.action == SdkmanCommandAction.SelfUpdate) this else null
+            if (typedCommands.singleOrNull() == TypedSdkmanCommand.SelfUpdate) this else null
         }
     }
 }
-
-private fun PlannedSdkmanCommand.toSingleTransaction(): SdkmanTransaction =
-    when (action) {
-        SdkmanCommandAction.Install -> {
-            SdkmanTransaction.Install(requireNotNull(candidate), requireNotNull(version))
-        }
-
-        SdkmanCommandAction.Uninstall -> {
-            SdkmanTransaction.Uninstall(requireNotNull(candidate), requireNotNull(version))
-        }
-
-        SdkmanCommandAction.SetDefault -> {
-            SdkmanTransaction.SetDefault(requireNotNull(candidate), requireNotNull(version))
-        }
-
-        SdkmanCommandAction.UpdateMetadata -> {
-            SdkmanTransaction.RefreshMetadata
-        }
-
-        SdkmanCommandAction.SelfUpdate -> {
-            SdkmanTransaction.SelfUpdate
-        }
-    }
 
 data class JournalExportResult(
     val path: String,

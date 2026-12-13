@@ -110,12 +110,12 @@ class AppPolicyCoordinator(
         }
     }
 
-    private fun show(
+    private suspend fun show(
         title: String,
         message: String,
     ) {
         try {
-            notifications.show(title, message)
+            notifications.showAsync(title, message)
         } catch (exception: CancellationException) {
             throw exception
         } catch (exception: Exception) {

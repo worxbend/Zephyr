@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -23,6 +24,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -43,7 +45,10 @@ import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -62,6 +67,7 @@ internal fun CandidateDetailScreen(
         remember(state.localOnlyScanProgress, state.protectedVersions, candidate) {
             candidate?.let { trustedCleanupVersions(state, it).toSet() }.orEmpty()
         }
+    val terminalLaunchController = rememberVersionTerminalLaunchController()
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle(
             candidate?.displayName ?: displayNameFor(candidateName),
@@ -113,25 +119,27 @@ internal fun CandidateDetailScreen(
 
             jdk -> {
                 JdkDetailVersions(
-                    candidate,
-                    state.protectedVersions,
-                    state.sdkmanStatus.home,
-                    actions,
-                    onClean,
-                    onUninstall,
-                    cleanupVersions,
+                    candidate = candidate,
+                    protectedVersions = state.protectedVersions,
+                    sdkmanHome = state.sdkmanStatus.home,
+                    actions = actions,
+                    onClean = onClean,
+                    onUninstall = onUninstall,
+                    cleanupVersions = cleanupVersions,
+                    terminalLaunchController = terminalLaunchController,
                 )
             }
 
             else -> {
                 VersionList(
-                    candidate,
-                    state.protectedVersions,
-                    state.sdkmanStatus.home,
-                    actions,
-                    onClean,
-                    onUninstall,
-                    cleanupVersions,
+                    candidate = candidate,
+                    protectedVersions = state.protectedVersions,
+                    sdkmanHome = state.sdkmanStatus.home,
+                    actions = actions,
+                    onClean = onClean,
+                    onUninstall = onUninstall,
+                    cleanupVersions = cleanupVersions,
+                    terminalLaunchController = terminalLaunchController,
                 )
             }
         }
@@ -147,6 +155,7 @@ private fun JdkDetailVersions(
     onClean: (String, List<String>) -> Unit,
     onUninstall: (String, String) -> Unit,
     cleanupVersions: Set<String>,
+    terminalLaunchController: VersionTerminalLaunchController,
 ) {
     var grouping by remember { mutableStateOf(JavaVersionGrouping.FeatureVersion) }
     var query by remember { mutableStateOf("") }
@@ -204,6 +213,9 @@ private fun JdkDetailVersions(
                     cleanupEligible = java.identifier in cleanupVersions,
                     onClean = onClean,
                     onUninstall = onUninstall,
+                    terminalLaunching = terminalLaunchController.isLaunching(candidate.name, java.identifier),
+                    terminalResult = terminalLaunchController.resultFor(candidate.name, java.identifier),
+                    onOpenTerminal = { terminalLaunchController.launch(sdkmanHome, candidate.name, java.identifier) },
                 )
             }
         }
@@ -219,6 +231,7 @@ private fun VersionList(
     onClean: (String, List<String>) -> Unit,
     onUninstall: (String, String) -> Unit,
     cleanupVersions: Set<String>,
+    terminalLaunchController: VersionTerminalLaunchController,
 ) {
     var query by remember { mutableStateOf("") }
     val versions =
@@ -263,6 +276,9 @@ private fun VersionList(
                 onClean = onClean,
                 onUninstall = onUninstall,
                 cleanupEligible = version.version in cleanupVersions,
+                terminalLaunching = terminalLaunchController.isLaunching(candidate.name, version.version),
+                terminalResult = terminalLaunchController.resultFor(candidate.name, version.version),
+                onOpenTerminal = { terminalLaunchController.launch(sdkmanHome, candidate.name, version.version) },
             )
         }
     }
@@ -279,37 +295,42 @@ internal fun VersionRow(
     onClean: (String, List<String>) -> Unit,
     onUninstall: (String, String) -> Unit,
     cleanupEligible: Boolean,
+    terminalLaunching: Boolean = false,
+    terminalResult: TerminalLaunchResult? = null,
+    onOpenTerminal: (() -> Unit)? = null,
 ) {
     var updateMenuOpen by remember { mutableStateOf(false) }
-    var terminalResult by remember(candidateName, version.version) { mutableStateOf<TerminalLaunchResult?>(null) }
-    var terminalLaunching by remember(candidateName, version.version) { mutableStateOf(false) }
-    val coroutineScope = rememberCoroutineScope()
     val clipboard = LocalAppServices.current.clipboardService
-    val terminalLauncher = LocalAppServices.current.terminalLauncher
+    val fallbackController = if (onOpenTerminal == null) rememberVersionTerminalLaunchController() else null
+    val effectiveLaunching =
+        terminalLaunching || fallbackController?.isLaunching(candidateName, version.version) == true
+    val effectiveResult =
+        terminalResult ?: fallbackController?.resultFor(candidateName, version.version)
+    val openTerminal: () -> Unit =
+        remember(onOpenTerminal, fallbackController, sdkmanHome, candidateName, version.version) {
+            onOpenTerminal
+                ?: fallbackController?.let { controller ->
+                    { controller.launch(sdkmanHome, candidateName, version.version) }
+                }
+                ?: {}
+        }
     val policy =
         remember(version, updateTargets, sdkmanHome, isProtected, cleanupEligible) {
             versionActionPolicy(version, updateTargets, sdkmanHome, isProtected, cleanupEligible)
         }
-    val openTerminal = {
-        if (!terminalLaunching) {
-            if (sdkmanHome.isNullOrBlank()) {
-                terminalResult = TerminalLaunchResult(launched = false, message = "SDKMAN home is unavailable.")
-            } else {
-                terminalLaunching = true
-                val targetCandidate = candidateName
-                val targetVersion = version.version
-                coroutineScope.launch {
-                    try {
-                        terminalResult = terminalLauncher.launchSafely(sdkmanHome, targetCandidate, targetVersion)
-                    } finally {
-                        terminalLaunching = false
-                    }
-                }
-            }
-        }
-    }
-    ContextActionArea(
-        actions =
+    val contextActions =
+        remember(
+            candidateName,
+            version.version,
+            policy,
+            effectiveLaunching,
+            isProtected,
+            clipboard,
+            actions,
+            onClean,
+            onUninstall,
+            openTerminal,
+        ) {
             buildList {
                 add(ContextAction("Copy version") { clipboard.copy(version.version) })
                 if (policy.canInstall) {
@@ -333,7 +354,7 @@ internal fun VersionRow(
                     add(
                         ContextAction(
                             label = "Open activated terminal",
-                            enabled = policy.terminalEnabled && !terminalLaunching,
+                            enabled = policy.terminalEnabled && !effectiveLaunching,
                             onClick = openTerminal,
                         ),
                     )
@@ -355,7 +376,10 @@ internal fun VersionRow(
                 if (policy.canClean) {
                     add(ContextAction("Clean") { onClean(candidateName, listOf(version.version)) })
                 }
-            },
+            }
+        }
+    ContextActionArea(
+        actions = contextActions,
         modifier = Modifier.fillMaxWidth(),
     ) {
         ZephyrPanel(Modifier.fillMaxWidth()) {
@@ -374,16 +398,10 @@ internal fun VersionRow(
                             }
                             if (isProtected) Badge("Protected", BadgeTone.Primary)
                         }
-                        terminalResult?.let { result ->
-                            Text(
-                                result.message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color =
-                                    if (result.launched) {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    } else {
-                                        MaterialTheme.colorScheme.error
-                                    },
+                        effectiveResult?.let { result ->
+                            InlineFeedbackText(
+                                message = result.message,
+                                isError = !result.launched,
                             )
                         }
                     }
@@ -391,13 +409,11 @@ internal fun VersionRow(
             ) {
                 CopyTextButton(version.version, "Copy version")
                 if (policy.canOpenTerminal) {
-                    TextButton(
+                    TerminalLaunchButton(
+                        launching = effectiveLaunching,
+                        enabled = policy.terminalEnabled && !effectiveLaunching,
                         onClick = openTerminal,
-                        enabled = policy.terminalEnabled && !terminalLaunching,
-                        modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight),
-                    ) {
-                        Text("Terminal")
-                    }
+                    )
                 }
                 if (policy.canInstall) {
                     FilledTonalButton(
@@ -507,7 +523,7 @@ internal suspend fun TerminalLauncher.launchSafely(
 ): TerminalLaunchResult =
     try {
         withContext(dispatcher) {
-            launch(sdkmanHome, candidate, version)
+            launchAsync(sdkmanHome, candidate, version)
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
@@ -518,3 +534,100 @@ internal suspend fun TerminalLauncher.launchSafely(
             message = failure.message?.takeIf(String::isNotBlank) ?: "Unable to launch activated terminal.",
         )
     }
+
+internal class VersionTerminalLaunchController(
+    private val terminalLauncher: TerminalLauncher,
+    private val coroutineScope: CoroutineScope,
+) {
+    private var launchingKeys by mutableStateOf(emptySet<TerminalLaunchKey>())
+    private var results by mutableStateOf<Map<TerminalLaunchKey, TerminalLaunchResult>>(emptyMap())
+
+    var lastResult by mutableStateOf<TerminalLaunchResult?>(null)
+        private set
+
+    fun isLaunching(
+        candidateName: String,
+        version: String,
+    ): Boolean = TerminalLaunchKey(candidateName, version) in launchingKeys
+
+    fun resultFor(
+        candidateName: String,
+        version: String,
+    ): TerminalLaunchResult? = results[TerminalLaunchKey(candidateName, version)]
+
+    fun launch(
+        sdkmanHome: String?,
+        candidateName: String,
+        version: String,
+    ) {
+        val key = TerminalLaunchKey(candidateName, version)
+        if (key in launchingKeys || !coroutineScope.isActive) return
+        if (sdkmanHome.isNullOrBlank()) {
+            recordResult(key, TerminalLaunchResult(launched = false, message = "SDKMAN home is unavailable."))
+            return
+        }
+        launchingKeys = launchingKeys + key
+        val job =
+            coroutineScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val result = terminalLauncher.launchSafely(sdkmanHome, candidateName, version)
+                    recordResult(key, result)
+                } finally {
+                    launchingKeys = launchingKeys - key
+                }
+            }
+        job.invokeOnCompletion {
+            if (key in launchingKeys) {
+                launchingKeys = launchingKeys - key
+            }
+        }
+        job.start()
+    }
+
+    private fun recordResult(
+        key: TerminalLaunchKey,
+        result: TerminalLaunchResult,
+    ) {
+        results = results + (key to result)
+        lastResult = result
+    }
+}
+
+private data class TerminalLaunchKey(
+    val candidateName: String,
+    val version: String,
+)
+
+@Composable
+internal fun rememberVersionTerminalLaunchController(): VersionTerminalLaunchController {
+    val terminalLauncher = LocalAppServices.current.terminalLauncher
+    val coroutineScope = rememberCoroutineScope()
+    return remember(terminalLauncher, coroutineScope) {
+        VersionTerminalLaunchController(terminalLauncher, coroutineScope)
+    }
+}
+
+@Composable
+internal fun TerminalLaunchButton(
+    launching: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.heightIn(min = LocalZephyrMetrics.current.controlHeight),
+    ) {
+        if (launching) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ZephyrProgressIndicator(compact = true)
+                Text("Terminal")
+            }
+        } else {
+            Text("Terminal")
+        }
+    }
+}

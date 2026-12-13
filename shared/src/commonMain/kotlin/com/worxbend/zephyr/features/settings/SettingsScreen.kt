@@ -25,6 +25,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.ProxyConfiguration
@@ -75,7 +78,7 @@ internal fun SettingsScreen(
         settingsSaveStatus?.let { status ->
             SettingsSaveStatusBanner(status = status, onRetrySettingsSave = onRetrySettingsSave)
         }
-        ServiceSettingsLoadError(
+        ServiceSettingsLoadStatus(
             loaded = workflow.loaded,
             busy = workflow.busy,
             loadError = workflow.loadError,
@@ -154,30 +157,44 @@ private fun SettingsSaveStatusBanner(
                 }
             }
         }
-    SectionFeedbackText(message = description, isError = status is SettingsSaveStatus.Failed)
+    InlineFeedbackText(message = description, isError = status is SettingsSaveStatus.Failed)
     if (status is SettingsSaveStatus.Failed) {
         ZephyrToolbarButton("Retry settings save", onClick = onRetrySettingsSave)
     }
 }
 
 @Composable
-private fun ServiceSettingsLoadError(
+private fun ServiceSettingsLoadStatus(
     loaded: Boolean,
     busy: Boolean,
     loadError: String?,
     onRetryLoad: () -> Unit,
 ) {
-    if (!loaded && !busy) {
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            ZephyrToolbarButton("Retry loading service settings", onClick = onRetryLoad)
-            loadError?.let { SectionFeedbackText(message = it, isError = true) }
+    when {
+        !loaded && busy -> {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ZephyrProgressIndicator(compact = true)
+                InlineFeedbackText(message = "Loading service settings…", isError = false)
+            }
         }
-    } else {
-        loadError?.let { SectionFeedbackText(message = it, isError = true) }
+
+        !loaded -> {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                ZephyrToolbarButton("Retry loading service settings", onClick = onRetryLoad)
+                loadError?.let { InlineFeedbackText(message = it, isError = true) }
+            }
+        }
+
+        else -> {
+            loadError?.let { InlineFeedbackText(message = it, isError = true) }
+        }
     }
 }
 
@@ -361,7 +378,7 @@ private fun SdkmanInstallationSection(
                 enabled = !busy && customSdkmanHome != null,
             )
         }
-        message?.let { SectionFeedbackText(message = it, isError = messageIsError) }
+        message?.let { InlineFeedbackText(message = it, isError = messageIsError) }
         Text(
             "Selection is accepted only when bin/sdkman-init.sh and candidates/ are present.",
             style = MaterialTheme.typography.labelSmall,
@@ -469,7 +486,7 @@ private fun EnterpriseProxySection(
                         ),
             )
         }
-        message?.let { SectionFeedbackText(message = it, isError = messageIsError) }
+        message?.let { InlineFeedbackText(message = it, isError = messageIsError) }
     }
 }
 
@@ -503,7 +520,7 @@ private fun PortablePreferencesSection(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        message?.let { SectionFeedbackText(message = it, isError = messageIsError) }
+        message?.let { InlineFeedbackText(message = it, isError = messageIsError) }
     }
 }
 
@@ -520,20 +537,41 @@ private fun KeyboardShortcutsSection() {
     }
 }
 
+internal enum class InlineFeedbackTone {
+    Neutral,
+    Accent,
+    Error,
+}
+
 @Composable
-private fun SectionFeedbackText(
+internal fun InlineFeedbackText(
     message: String,
-    isError: Boolean,
+    tone: InlineFeedbackTone = InlineFeedbackTone.Neutral,
+    modifier: Modifier = Modifier,
 ) {
     Text(
         text = message,
+        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
         style = MaterialTheme.typography.bodySmall,
         color =
-            if (isError) {
-                MaterialTheme.colorScheme.error
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
+            when (tone) {
+                InlineFeedbackTone.Neutral -> MaterialTheme.colorScheme.onSurfaceVariant
+                InlineFeedbackTone.Accent -> MaterialTheme.colorScheme.primary
+                InlineFeedbackTone.Error -> MaterialTheme.colorScheme.error
             },
+    )
+}
+
+@Composable
+internal fun InlineFeedbackText(
+    message: String,
+    isError: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    InlineFeedbackText(
+        message = message,
+        tone = if (isError) InlineFeedbackTone.Error else InlineFeedbackTone.Neutral,
+        modifier = modifier,
     )
 }
 

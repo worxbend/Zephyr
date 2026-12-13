@@ -6,12 +6,16 @@ import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class ProjectToolchainState(
@@ -31,17 +35,24 @@ class ProjectToolchainPresenter(
 
     fun chooseDocument() =
         work {
-            service.chooseAndRead()?.let { document -> mutableState.update { it.copy(document = document) } }
+            val document = service.chooseAndRead()
+            currentCoroutineContext().ensureActive()
+            document?.let { mutableState.update { state -> state.copy(document = it) } }
         }
 
     fun export(targets: List<InstallTarget>) =
         work {
-            service.chooseAndWrite(targets)?.let { result ->
-                mutableState.update { it.copy(message = "Exported ${result.exportedTargets} defaults to ${result.fileName}.") }
+            val result = service.chooseAndWrite(targets)
+            currentCoroutineContext().ensureActive()
+            result?.let {
+                mutableState.update { state ->
+                    state.copy(message = "Exported ${it.exportedTargets} defaults to ${it.fileName}.")
+                }
             }
         }
 
     private fun work(action: suspend () -> Unit) {
+        if (!scope.isActive) return
         var admitted = false
         mutableState.update { current ->
             admitted = false
@@ -53,22 +64,23 @@ class ProjectToolchainPresenter(
             }
         }
         if (!admitted) return
-        scope.launch {
-            try {
-                action()
-            } catch (
-                cancelled: CancellationException,
-            ) {
-                throw cancelled
-            } catch (
-                failure: Exception,
-            ) {
-                ZephyrLogger.warn("Project toolchain operation failed.", failure)
-                mutableState.update { it.copy(error = failure.message ?: "Project toolchain operation failed.") }
-            } finally {
-                mutableState.update { it.copy(busy = false) }
+        val job =
+            scope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    action()
+                } catch (
+                    cancelled: CancellationException,
+                ) {
+                    throw cancelled
+                } catch (
+                    failure: Exception,
+                ) {
+                    ZephyrLogger.warn("Project toolchain operation failed.", failure)
+                    mutableState.update { it.copy(error = failure.message ?: "Project toolchain operation failed.") }
+                }
             }
-        }
+        job.invokeOnCompletion { mutableState.update { it.copy(busy = false) } }
+        job.start()
     }
 
     fun close() = scope.cancel()

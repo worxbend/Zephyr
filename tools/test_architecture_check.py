@@ -6,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+import architecture_check
 from architecture_check import COMMON, PACKAGE, check_repository, check_source, tokenize
 
 
@@ -53,10 +55,62 @@ import kotlinx.coroutines.sync.Mutex
             "data/Port.kt",
             "settings/Model.kt",
             "features/settings/SettingsPresenter.kt",
+            "runtime/Policy.kt",
+            "viewmodel/Facade.kt",
         ):
             for target in ("androidx.compose.runtime.*", "org.jetbrains.compose.resources.DrawableResource"):
                 with self.subTest(suffix=suffix, target=target):
                     self.assertIn("CORE_DEPENDENCY", self.rules(f"import {target}", suffix))
+
+    def test_runtime_and_viewmodel_reject_compose_and_features_while_allowing_nonvisual_deps(self):
+        for suffix, pkg in (
+            ("runtime/AppPolicy.kt", f"{PACKAGE}.runtime"),
+            ("viewmodel/Facade.kt", f"{PACKAGE}.viewmodel"),
+            ("Elsewhere.kt", f"{PACKAGE}.runtime"),
+            ("Elsewhere.kt", f"{PACKAGE}.viewmodel"),
+        ):
+            with self.subTest(suffix=suffix, pkg=pkg, case="allowed"):
+                self.assertEqual(
+                    [],
+                    self.check(
+                        f"package {pkg}\n"
+                        f"import {PACKAGE}.domain.Candidate\n"
+                        f"import {PACKAGE}.data.SdkmanRepository\n"
+                        f"import {PACKAGE}.settings.AppSettings\n"
+                        f"import {PACKAGE}.viewmodel.ZephyrUiState\n"
+                        f"import kotlinx.coroutines.flow.StateFlow\n",
+                        suffix,
+                    ),
+                )
+            for target in (
+                "androidx.compose.runtime.Composable",
+                "org.jetbrains.compose.resources.Res",
+                f"{PACKAGE}.features.settings.SettingsScreen",
+                f"{PACKAGE}.features.maintenance.CleanupPresentationKt",
+            ):
+                with self.subTest(suffix=suffix, pkg=pkg, target=target, form="import"):
+                    self.assertIn("CORE_DEPENDENCY", self.rules(f"package {pkg}\nimport {target}\n", suffix))
+                with self.subTest(suffix=suffix, pkg=pkg, target=target, form="qualified"):
+                    self.assertIn("CORE_DEPENDENCY", self.rules(f"package {pkg}\nval leaked = {target}\n", suffix))
+
+    def test_soft_keyword_import_identifiers_do_not_trigger_false_positives(self):
+        source = f"""package {PACKAGE}.domain
+import kotlin.math.max
+fun import(value: Int) = max(value, 0)
+val import = 1
+var importVar = import
+val fn = ::import
+class Importer {{
+    fun import(input: String) = input
+    val next = this.import
+}}
+fun caller(importer: Importer) = importer.import("ok")
+"""
+        self.assertEqual([], self.check(source, "domain/Plan.kt"))
+        self.assertIn(
+            "COMMON_PLATFORM",
+            self.rules(f"package {PACKAGE}.domain\nval import = java.nio.file.Files.exists(p)\n", "domain/Plan.kt"),
+        )
 
     def test_actions_logging_data_and_settings_enforce_inward_dependencies(self):
         self.assertEqual([], self.check(f"package {PACKAGE}.actions\nimport {PACKAGE}.domain.Candidate\n", "actions/Contract.kt"))
@@ -152,7 +206,15 @@ import {PACKAGE}.data.ProxyConfigurationService
         self.assertIn("COMMON_FACTORY", self.rules(f"package {PACKAGE}.data\nexpect fun createSdkmanRepository(): SdkmanRepository\nval leaked = createSdkmanRepository()", "data/SdkmanRepository.kt"))
 
     def test_concrete_adapters_are_not_common_dependencies(self):
-        for source in ("val service = JvmSdkmanRepository()", "val session = SdkmanProcessSession()", f"import {PACKAGE}.sdkman.JvmSdkmanRepository as Repo\nval service = Repo()", f"import {PACKAGE}.sdkman.*", f"val runner = {PACKAGE}.sdkman.CommandRunner()"):
+        for source in (
+            "val service = JvmSdkmanRepository()",
+            "val session = SdkmanProcessSession()",
+            "val secrets = SecretToolProxyStore()",
+            f"import {PACKAGE}.data.SecretToolProxyStore",
+            f"import {PACKAGE}.sdkman.JvmSdkmanRepository as Repo\nval service = Repo()",
+            f"import {PACKAGE}.sdkman.*",
+            f"val runner = {PACKAGE}.sdkman.CommandRunner()",
+        ):
             with self.subTest(source=source):
                 self.assertIn("COMMON_ADAPTER", self.rules(source, "FutureScreen.kt"))
 
@@ -221,8 +283,10 @@ val quote = '\\''
             directory.mkdir(parents=True)
             (directory / "NewService.kt").write_text(f"package {PACKAGE}.data\nexpect fun createFutureService(): FutureService", encoding="utf-8")
             (directory.parent / "Screen.kt").write_text("val service = createFutureService()\nfun createPureModel() = Model()", encoding="utf-8")
-            violations, count = check_repository(root)
+            with mock.patch.object(architecture_check, "tokenize", wraps=tokenize) as spy:
+                violations, count = check_repository(root)
             self.assertEqual(2, count)
+            self.assertEqual(2, spy.call_count)
             self.assertEqual(1, len(violations))
             self.assertIn("createFutureService", violations[0].detail)
 

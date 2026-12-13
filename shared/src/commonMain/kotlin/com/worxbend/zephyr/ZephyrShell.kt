@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -47,6 +48,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -167,7 +169,7 @@ internal fun ZephyrScreen(
         }
     }
 
-    val overlayOpen = activeSearchMode != null || state.activityCenterOpen
+    val overlayOpen = activeSearchMode != null || state.activityCenterOpen || navigationOverlayOpen
     var hadOverlayOpen by remember { mutableStateOf(overlayOpen) }
     LaunchedEffect(Unit) {
         if (!overlayOpen) {
@@ -290,7 +292,7 @@ internal fun ZephyrScreen(
                     }
                 }
             }.focusRequester(shellFocusRequester)
-            .focusable(),
+            .focusable(enabled = !overlayOpen),
     ) {
         val scaledWidthDp = maxWidth.value / zephyrContentScale()
         val shellLayout = shellLayoutForWidth(scaledWidthDp)
@@ -298,26 +300,38 @@ internal fun ZephyrScreen(
         LaunchedEffect(shellLayout) {
             if (shellLayout.hasPersistentNavigation) navigationOverlayOpen = false
         }
+        val backgroundFocusModifier =
+            if (overlayOpen) {
+                Modifier
+                    .focusProperties {
+                        canFocus = false
+                        onEnter = { cancelFocusChange() }
+                    }.focusGroup()
+            } else {
+                Modifier
+            }
         Column(Modifier.fillMaxSize()) {
-            WorkbenchToolbar(
-                state = state,
-                layout = shellLayout,
-                compactHeader = compactHeader,
-                darkTheme = darkTheme,
-                showSdkmanHome = settings.showSdkmanHome,
-                onBack = viewModel::goBack,
-                onToggleNavigation = { navigationOverlayOpen = !navigationOverlayOpen },
-                onOpenSearch = { openSearch(SearchOverlayMode.GlobalSearch) },
-                onToggleActivity = viewModel::toggleActivityCenter,
-                onToggleTheme = onToggleTheme,
-                onRefresh = viewModel::refreshInstalled,
-                onRefreshConnectivity = viewModel::refreshConnectivity,
-                onRefreshMetadata = { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) },
-                onScan = viewModel::scanLocalOnly,
-                onCheckUpdates = { viewModel.requestTransaction(SdkmanTransaction.SelfUpdate) },
-            )
+            Column(Modifier.fillMaxWidth().then(backgroundFocusModifier)) {
+                WorkbenchToolbar(
+                    state = state,
+                    layout = shellLayout,
+                    compactHeader = compactHeader,
+                    darkTheme = darkTheme,
+                    showSdkmanHome = settings.showSdkmanHome,
+                    onBack = viewModel::goBack,
+                    onToggleNavigation = { navigationOverlayOpen = !navigationOverlayOpen },
+                    onOpenSearch = { openSearch(SearchOverlayMode.GlobalSearch) },
+                    onToggleActivity = viewModel::toggleActivityCenter,
+                    onToggleTheme = onToggleTheme,
+                    onRefresh = viewModel::refreshInstalled,
+                    onRefreshConnectivity = viewModel::refreshConnectivity,
+                    onRefreshMetadata = { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) },
+                    onScan = viewModel::scanLocalOnly,
+                    onCheckUpdates = { viewModel.requestTransaction(SdkmanTransaction.SelfUpdate) },
+                )
+            }
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                Row(Modifier.fillMaxSize()) {
+                Row(Modifier.fillMaxSize().then(backgroundFocusModifier)) {
                     if (shellLayout.hasPersistentNavigation) {
                         WorkbenchSidebar(
                             state = state,
@@ -353,6 +367,10 @@ internal fun ZephyrScreen(
                     )
                 }
                 if (shellLayout == ShellLayout.Narrow && navigationOverlayOpen) {
+                    val drawerFocusRequester = remember { FocusRequester() }
+                    LaunchedEffect(Unit) {
+                        drawerFocusRequester.requestFocus()
+                    }
                     Box(
                         Modifier
                             .fillMaxSize()
@@ -369,7 +387,9 @@ internal fun ZephyrScreen(
                                 .fillMaxHeight()
                                 .widthIn(max = 320.dp)
                                 .fillMaxWidth()
-                                .padding(end = 8.dp),
+                                .padding(end = 8.dp)
+                                .focusRequester(drawerFocusRequester)
+                                .focusable(),
                         shape = MaterialTheme.shapes.large,
                         color = MaterialTheme.colorScheme.surface,
                         shadowElevation = 12.dp,
@@ -387,13 +407,15 @@ internal fun ZephyrScreen(
                     }
                 }
             }
-            WorkbenchStatusBar(
-                state = state,
-                compact = shellLayout != ShellLayout.Wide,
-                showSdkmanHome = settings.showSdkmanHome,
-                metadataRefreshSchedule = settings.metadataRefreshSchedule,
-                onRetryFailedLocalOnlyReads = viewModel::retryFailedLocalOnlyReads,
-            )
+            Box(Modifier.fillMaxWidth().then(backgroundFocusModifier)) {
+                WorkbenchStatusBar(
+                    state = state,
+                    compact = shellLayout != ShellLayout.Wide,
+                    showSdkmanHome = settings.showSdkmanHome,
+                    metadataRefreshSchedule = settings.metadataRefreshSchedule,
+                    onRetryFailedLocalOnlyReads = viewModel::retryFailedLocalOnlyReads,
+                )
+            }
         }
     }
 
@@ -616,7 +638,11 @@ private fun WorkbenchToolbar(
             },
             end = {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    ZephyrHeaderButton("Search / commands (Ctrl/⌘ K)", ZephyrIcon.Search, onClick = onOpenSearch)
+                    ZephyrHeaderButton(
+                        "Search / commands (${ZephyrShortcutKeys.GLOBAL_SEARCH})",
+                        ZephyrIcon.Search,
+                        onClick = onOpenSearch,
+                    )
                     val unreadActivity = state.activityEvents.count { !it.acknowledged }
                     if (!compactHeader) {
                         ZephyrHeaderButton(

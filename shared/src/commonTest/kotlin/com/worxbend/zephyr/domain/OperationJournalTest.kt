@@ -149,4 +149,81 @@ class OperationJournalTest {
             update.withCommands(listOf(installJava, installGradle)),
         )
     }
+
+    @Test
+    fun resumableCommandsExcludeDependentSetDefaultWhileInstallIsIndeterminateOrRunning() {
+        val update =
+            SdkmanTransaction.UpdateActivation(
+                listOf(
+                    UpdateActivationTarget("java", "21-tem", requiresInstall = true),
+                    UpdateActivationTarget("gradle", "8.14", requiresInstall = true),
+                ),
+            )
+        for (installStatus in listOf(OperationStepStatus.Indeterminate, OperationStepStatus.Running)) {
+            val entry =
+                OperationJournalEntry(
+                    id = 10,
+                    transaction = update,
+                    startedAtEpochMillis = 500,
+                    status = OperationStatus.Indeterminate,
+                    steps =
+                        listOf(
+                            OperationStep(0, update.commands[0], installStatus),
+                            OperationStep(1, update.commands[1], OperationStepStatus.Failed),
+                            OperationStep(2, update.commands[2], OperationStepStatus.Skipped),
+                            OperationStep(3, update.commands[3], OperationStepStatus.Pending),
+                        ),
+                )
+
+            assertEquals(
+                listOf(update.commands[1], update.commands[3]),
+                entry.resumableCommands(),
+            )
+            assertEquals(
+                SdkmanTransaction.UpdateActivation(
+                    listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = true)),
+                ),
+                entry.resumeTransaction(),
+            )
+        }
+
+        // Single target whose install is indeterminate cannot resume its dependent SetDefault alone.
+        val singleUpdate =
+            SdkmanTransaction.UpdateActivation(
+                listOf(UpdateActivationTarget("java", "21-tem", requiresInstall = true)),
+            )
+        val blockedEntry =
+            OperationJournalEntry(
+                id = 11,
+                transaction = singleUpdate,
+                startedAtEpochMillis = 600,
+                status = OperationStatus.Indeterminate,
+                steps =
+                    listOf(
+                        OperationStep(0, singleUpdate.commands[0], OperationStepStatus.Indeterminate),
+                        OperationStep(1, singleUpdate.commands[1], OperationStepStatus.Pending),
+                    ),
+            )
+        assertEquals(emptyList(), blockedEntry.resumableCommands())
+        assertNull(blockedEntry.resumeTransaction())
+
+        // A SetDefault targeting a different version of the same candidate is not blocked by an unrelated install.
+        val installJava21 = PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem")
+        val setDefaultJava17 = PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "17-tem")
+        val restore = SdkmanTransaction.SnapshotRestore(listOf(installJava21, setDefaultJava17))
+        val restoreEntry =
+            OperationJournalEntry(
+                id = 12,
+                transaction = restore,
+                startedAtEpochMillis = 700,
+                status = OperationStatus.Indeterminate,
+                steps =
+                    listOf(
+                        OperationStep(0, installJava21, OperationStepStatus.Indeterminate),
+                        OperationStep(1, setDefaultJava17, OperationStepStatus.Pending),
+                    ),
+            )
+        assertEquals(listOf(setDefaultJava17), restoreEntry.resumableCommands())
+        assertEquals(SdkmanTransaction.SnapshotRestore(listOf(setDefaultJava17)), restoreEntry.resumeTransaction())
+    }
 }

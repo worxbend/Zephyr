@@ -13,6 +13,6 @@ internal fun isValidSdkmanVersion(value: String): Boolean =
         !value.equals("current", ignoreCase = true) &&
         value.matches(VERSION_PATTERN)
 
-internal fun Char.isControlCharacter(): Boolean = code < 0x20 || code == 0x7F
+internal fun Char.isControlCharacter(): Boolean = code < 0x20 || code == 0x7F || code in 0x80..0x9F
 
 internal fun String.containsControlCharacters(): Boolean = any(Char::isControlCharacter)

@@ -4,6 +4,8 @@ import com.worxbend.zephyr.domain.containsControlCharacters
 
 interface BrowserLauncher {
     fun openHttps(url: String): Boolean
+
+    suspend fun openHttpsAsync(url: String): Boolean = openHttps(url)
 }
 
 expect fun createBrowserLauncher(): BrowserLauncher

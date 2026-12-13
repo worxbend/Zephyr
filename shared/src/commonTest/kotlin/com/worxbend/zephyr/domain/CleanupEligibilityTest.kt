@@ -67,4 +67,34 @@ class CleanupEligibilityTest {
             )
         assertTrue(result.eligibleVersions.isEmpty())
     }
+
+    @Test
+    fun invalidCandidateOrVersionIdentifiersAreNeverAdmittedToEligibleVersions() {
+        val badCandidate =
+            candidate.copy(
+                name = "../gradle",
+                defaultVersion = null,
+                installedVersions = listOf(CandidateVersion("7.6", true, false, RemoteAvailability.LocalOnly)),
+                localOnlyVersions = listOf("7.6"),
+            )
+        val badCandidateResult = cleanupEligibility(badCandidate, emptySet(), true)
+        assertTrue(badCandidateResult.eligibleVersions.isEmpty())
+        assertEquals(CleanupBlockReason.NotInstalledLocalOnly, badCandidateResult.blockedReasons["7.6"])
+
+        val badVersionsCandidate =
+            candidate.copy(
+                defaultVersion = null,
+                installedVersions =
+                    listOf(
+                        CandidateVersion("7.6", true, false, RemoteAvailability.LocalOnly),
+                        CandidateVersion("7.6;rm", true, false, RemoteAvailability.LocalOnly),
+                        CandidateVersion("current", true, false, RemoteAvailability.LocalOnly),
+                    ),
+                localOnlyVersions = listOf("7.6", "7.6;rm", "current"),
+            )
+        val badVersionsResult = cleanupEligibility(badVersionsCandidate, emptySet(), true)
+        assertEquals(listOf("7.6"), badVersionsResult.eligibleVersions)
+        assertEquals(CleanupBlockReason.NotInstalledLocalOnly, badVersionsResult.blockedReasons["7.6;rm"])
+        assertEquals(CleanupBlockReason.NotInstalledLocalOnly, badVersionsResult.blockedReasons["current"])
+    }
 }

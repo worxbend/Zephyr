@@ -59,15 +59,44 @@ def release_values(release: object) -> dict[str, str]:
     return values
 
 
+PLACEHOLDER_PATTERN = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
+
+
 def render(template: str, values: dict[str, str]) -> str:
-    keys = set(re.findall(r"\{\{([A-Z0-9_]+)\}\}", template))
+    keys = {match.group(1) for match in PLACEHOLDER_PATTERN.finditer(template)}
     if unknown := keys - values.keys():
         raise ValueError(f"Unknown template placeholders: {sorted(unknown)}")
-    for key in keys:
-        template = template.replace("{{" + key + "}}", html.escape(values[key], quote=True))
-    if "{{" in template or "}}" in template:
+    remainder = PLACEHOLDER_PATTERN.sub("", template)
+    if "{{" in remainder or "}}" in remainder:
         raise ValueError("Unresolved template placeholder")
-    return template
+    return PLACEHOLDER_PATTERN.sub(
+        lambda match: html.escape(values[match.group(1)], quote=True),
+        template,
+    )
+
+
+def _validate_input_path(
+    resolved_root: Path,
+    relative_path: Path,
+    *,
+    expect_dir: bool = False,
+    label: str = "site input",
+) -> Path:
+    if (
+        relative_path.is_absolute()
+        or not relative_path.parts
+        or any(part in ("", ".", "..") for part in relative_path.parts)
+    ):
+        raise ValueError(f"Invalid {label} path: {relative_path}")
+    current = resolved_root
+    for component in relative_path.parts:
+        current = current / component
+        if current.is_symlink():
+            raise ValueError(f"Missing or linked {label}: {current}")
+    valid = current.is_dir() if expect_dir else current.is_file()
+    if not valid:
+        raise ValueError(f"Missing or linked {label}: {current}")
+    return current
 
 
 def _resolve_output_path(root: Path, output: Path) -> Path:
@@ -101,22 +130,26 @@ def build(root: Path, output: Path, release: object, source_sha: str = "local") 
     # Validate everything before changing the output directory.
     values = release_values(release)
     resolved_root = root.resolve()
-    source = resolved_root / "site"
-    if not source.is_dir() or source.is_symlink():
-        raise ValueError(f"Missing or linked site source directory: {source}")
-    index_path = source / "index.html"
-    if not index_path.is_file() or index_path.is_symlink():
-        raise ValueError(f"Missing or linked site template: {index_path}")
+    _validate_input_path(resolved_root, Path("site"), expect_dir=True, label="site source directory")
+    index_path = _validate_input_path(resolved_root, Path("site/index.html"), label="site template")
     rendered = render(index_path.read_text(encoding="utf-8"), values)
     copies = {
-        "assets/styles.css": source / "assets/styles.css",
-        "assets/app.js": source / "assets/app.js",
-        "assets/icon.png": resolved_root / "packaging/linux/com.worxbend.zephyr.png",
-        **{f"assets/screenshot-{i}.png": resolved_root / f"Screenshot-{i}.png" for i in range(1, 4)},
+        "assets/styles.css": _validate_input_path(resolved_root, Path("site/assets/styles.css"), label="site asset"),
+        "assets/app.js": _validate_input_path(resolved_root, Path("site/assets/app.js"), label="site asset"),
+        "assets/icon.png": _validate_input_path(
+            resolved_root,
+            Path("packaging/linux/com.worxbend.zephyr.png"),
+            label="site asset",
+        ),
+        **{
+            f"assets/screenshot-{i}.png": _validate_input_path(
+                resolved_root,
+                Path(f"Screenshot-{i}.png"),
+                label="site asset",
+            )
+            for i in range(1, 4)
+        },
     }
-    for path in copies.values():
-        if not path.is_file() or path.is_symlink():
-            raise ValueError(f"Missing or linked site asset: {path}")
     resolved_output = _resolve_output_path(resolved_root, output)
     if resolved_output.exists():
         shutil.rmtree(resolved_output)

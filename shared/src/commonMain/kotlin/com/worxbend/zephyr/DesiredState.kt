@@ -16,14 +16,14 @@ internal fun desiredStateFromProfile(profile: ToolchainProfile): DesiredToolchai
     }
 
 internal fun desiredStateFromProfileOrNull(profile: ToolchainProfile): DesiredToolchainState? {
+    if (profile.targets.any { !isValidSdkmanCandidateName(it.candidate) || !isValidSdkmanVersion(it.version) }) {
+        return null
+    }
     val candidates =
         profile.targets
             .distinctBy { it.candidate }
             .sortedBy { it.candidate }
             .map { target ->
-                if (!isValidSdkmanCandidateName(target.candidate) || !isValidSdkmanVersion(target.version)) {
-                    return null
-                }
                 DesiredCandidateState(
                     candidate = target.candidate,
                     defaultVersion = target.version,
@@ -44,6 +44,12 @@ internal fun desiredStateFromSnapshot(snapshot: EnvironmentSnapshot): DesiredToo
     }
 
 internal fun desiredStateFromSnapshotOrNull(snapshot: EnvironmentSnapshot): DesiredToolchainState? {
+    val allEntriesValid =
+        snapshot.candidates.all { entry ->
+            isValidSdkmanCandidateName(entry.candidate) &&
+                entry.installedVersions.all(::isValidSdkmanVersion)
+        }
+    if (!allEntriesValid) return null
     val candidates =
         snapshot.candidates
             .filter { it.installedVersions.isNotEmpty() }
@@ -51,9 +57,6 @@ internal fun desiredStateFromSnapshotOrNull(snapshot: EnvironmentSnapshot): Desi
             .sortedBy { it.candidate }
             .map { entry ->
                 val versions = entry.installedVersions.distinct().sorted()
-                if (!isValidSdkmanCandidateName(entry.candidate) || !versions.all(::isValidSdkmanVersion)) {
-                    return null
-                }
                 DesiredCandidateState(
                     candidate = entry.candidate,
                     defaultVersion = entry.defaultVersion?.takeIf { it in versions },

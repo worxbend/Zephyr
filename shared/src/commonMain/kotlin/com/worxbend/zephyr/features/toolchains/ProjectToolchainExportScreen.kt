@@ -77,8 +77,8 @@ internal fun ProjectToolchainExportScreen(
                 enabled = !exporting && selected.isNotEmpty(),
             )
         }
-        message?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        message?.let { InlineFeedbackText(message = it, tone = InlineFeedbackTone.Accent) }
+        error?.let { InlineFeedbackText(message = it, isError = true) }
         if (defaults.isEmpty()) {
             EmptyState(
                 "No defaults to export",

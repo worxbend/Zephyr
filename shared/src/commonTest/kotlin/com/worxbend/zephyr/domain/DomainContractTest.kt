@@ -64,6 +64,20 @@ class DomainContractTest {
     }
 
     @Test
+    fun controlCharacterCheckIncludesC0DelAndC1Controls() {
+        for (code in listOf(0x00, 0x09, 0x0A, 0x1F, 0x7F, 0x80, 0x85, 0x9B, 0x9F)) {
+            val ch = code.toChar()
+            assertTrue(ch.isControlCharacter(), "Expected U+${code.toString(16)} to be a control character")
+            assertTrue("prefix${ch}suffix".containsControlCharacters())
+        }
+        for (code in listOf(0x20, 0x7E, 0xA0, 0x00E9)) {
+            val ch = code.toChar()
+            assertFalse(ch.isControlCharacter(), "Expected U+${code.toString(16)} not to be a control character")
+            assertFalse("prefix${ch}suffix".containsControlCharacters())
+        }
+    }
+
+    @Test
     fun commandSuccessCannotDisagreeWithVerificationStatus() {
         for (status in CommandOutcomeStatus.entries) {
             val succeeded =

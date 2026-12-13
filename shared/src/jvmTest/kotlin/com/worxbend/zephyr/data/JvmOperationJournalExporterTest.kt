@@ -5,6 +5,7 @@ import com.worxbend.zephyr.domain.OperationStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
 import kotlin.io.path.readText
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -134,6 +135,12 @@ class JvmOperationJournalExporterTest {
 
                 assertEquals(1, result.exportedEntries)
                 assertTrue(Files.isRegularFile(destination))
+                if (Files.getFileStore(destination).supportsFileAttributeView("posix")) {
+                    assertEquals(
+                        setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                        Files.getPosixFilePermissions(destination),
+                    )
+                }
                 assertTrue(csv.startsWith("started,completed,status,operation,commands,outcome"))
                 assertTrue(csv.contains("\"Succeeded\""))
                 assertTrue(csv.contains("\"Install gradle 9.0.0\""))

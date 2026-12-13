@@ -113,25 +113,27 @@ internal fun BrowseScreen(
             )
         }
         if (loading) ZephyrProgressIndicator()
-        if (!loading && filtered.isEmpty()) {
-            val hasActiveFilters = query.isNotBlank() || catalogFilter != CatalogFilter.All
-            EmptyState(
-                if (hasActiveFilters) "No matching SDKs" else "SDK catalog unavailable",
-                if (hasActiveFilters) {
-                    "No SDKMAN packages match the active search and status filters."
-                } else {
-                    "Refresh SDKMAN metadata to load packages available for installation."
-                },
-                if (hasActiveFilters) "Clear filters" else "Refresh metadata",
-            ) {
-                if (hasActiveFilters) {
-                    query = ""
-                    catalogFilter = CatalogFilter.All
-                } else {
-                    onRefresh()
+        if (filtered.isEmpty()) {
+            if (!loading) {
+                val hasActiveFilters = query.isNotBlank() || catalogFilter != CatalogFilter.All
+                EmptyState(
+                    if (hasActiveFilters) "No matching SDKs" else "SDK catalog unavailable",
+                    if (hasActiveFilters) {
+                        "No SDKMAN packages match the active search and status filters."
+                    } else {
+                        "Refresh SDKMAN metadata to load packages available for installation."
+                    },
+                    if (hasActiveFilters) "Clear filters" else "Refresh metadata",
+                ) {
+                    if (hasActiveFilters) {
+                        query = ""
+                        catalogFilter = CatalogFilter.All
+                    } else {
+                        onRefresh()
+                    }
                 }
             }
-        } else if (!loading) {
+        } else {
             if (viewMode == CollectionViewMode.Cards) {
                 val spacing = LocalZephyrMetrics.current.spacing
                 LazyVerticalGrid(
@@ -228,6 +230,13 @@ internal fun BrowseScreen(
                 viewModel::setVersionProtected,
             )
         }
+    val terminalLaunchController = rememberVersionTerminalLaunchController()
+    val filtersActive =
+        query.isNotBlank() ||
+            statusFilter != JavaVersionStatusFilter.All ||
+            providerFilter != null ||
+            versionSort != JavaVersionSort.Catalog
+    val isLoadingJava = state.detailLoadingCandidate == "java" && state.selectedCandidate?.name != "java"
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Expanded filters remain reachable without pushing the version list out of the window.
@@ -316,11 +325,6 @@ internal fun BrowseScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                val filtersActive =
-                    query.isNotBlank() ||
-                        statusFilter != JavaVersionStatusFilter.All ||
-                        providerFilter != null ||
-                        versionSort != JavaVersionSort.Catalog
                 if (filtersActive) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -456,7 +460,7 @@ internal fun BrowseScreen(
                     }
                 }
             }
-            if (state.detailLoadingCandidate == "java" && jdkPackage == null) {
+            if (isLoadingJava && allJavaVersions.isEmpty()) {
                 ZephyrProgressIndicator()
                 return@Column
             }
@@ -470,17 +474,41 @@ internal fun BrowseScreen(
                 }
                 return@Column
             }
+            if (isLoadingJava) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ZephyrProgressIndicator(compact = true)
+                    Text(
+                        "Loading JDK versions…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
             if (filteredVersions.isEmpty()) {
-                EmptyState(
-                    "No matching JDKs",
-                    "No Java versions match the active search, status, and vendor filters.",
-                    "Clear filters",
-                ) {
-                    query = ""
-                    statusFilter = JavaVersionStatusFilter.All
-                    providerFilter = null
-                    versionSort = JavaVersionSort.Catalog
+                val filteredOut = allJavaVersions.isNotEmpty() && filtersActive
+                if (filteredOut) {
+                    EmptyState(
+                        "No matching JDKs",
+                        "No Java versions match the active search, status, and vendor filters.",
+                        "Clear filters",
+                    ) {
+                        query = ""
+                        statusFilter = JavaVersionStatusFilter.All
+                        providerFilter = null
+                        versionSort = JavaVersionSort.Catalog
+                    }
+                } else {
+                    EmptyState(
+                        "No JDK versions available",
+                        "Refresh SDKMAN metadata to load Java distributions and versions.",
+                        "Refresh metadata",
+                    ) {
+                        viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
+                    }
                 }
                 return@Column
             }
@@ -536,6 +564,9 @@ internal fun BrowseScreen(
                                 onClean = onClean,
                                 onUninstall = onUninstall,
                                 cleanupEligible = java.identifier in cleanupVersions,
+                                terminalLaunching = terminalLaunchController.isLaunching("java", java.identifier),
+                                terminalResult = terminalLaunchController.resultFor("java", java.identifier),
+                                onOpenTerminal = { terminalLaunchController.launch(state.sdkmanStatus.home, "java", java.identifier) },
                             )
                         }
                     }

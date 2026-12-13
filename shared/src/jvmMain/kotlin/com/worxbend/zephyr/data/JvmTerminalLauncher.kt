@@ -6,7 +6,11 @@ import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.logging.currentLogRedactor
+import com.worxbend.zephyr.sdkman.validateSdkmanHomeForSourcing
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -16,7 +20,21 @@ internal class JvmTerminalLauncher(
     private val terminalCandidates: List<File> = DEFAULT_TERMINALS.map(::File),
     private val bash: File = File("/usr/bin/bash"),
     private val processStarter: (ProcessBuilder) -> Unit = { it.start() },
+    private val sdkmanHomeValidator: (String) -> String? = ::validateSdkmanHomeForSourcing,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : TerminalLauncher {
+    override suspend fun launchAsync(
+        sdkmanHome: String,
+        candidate: String,
+        version: String,
+    ): TerminalLaunchResult = withContext(ioDispatcher) { launch(sdkmanHome, candidate, version) }
+
+    override suspend fun launchWorkspaceAsync(
+        sdkmanHome: String,
+        workingDirectory: String,
+        targets: List<InstallTarget>,
+    ): TerminalLaunchResult = withContext(ioDispatcher) { launchWorkspace(sdkmanHome, workingDirectory, targets) }
+
     override fun launch(
         sdkmanHome: String,
         candidate: String,
@@ -30,6 +48,10 @@ internal class JvmTerminalLauncher(
         }
         if (!isValidSdkmanCandidateName(candidate) || !isValidSdkmanVersion(version)) {
             return TerminalLaunchResult(false, "Candidate or version is not a valid SDKMAN identifier.")
+        }
+        sdkmanHomeValidator(sdkmanHome)?.let { violation ->
+            ZephyrLogger.warn("Refusing to launch activated terminal for unsafe SDKMAN installation.")
+            return TerminalLaunchResult(false, violation)
         }
         if (!bash.canExecute()) {
             return TerminalLaunchResult(false, "Bash is unavailable.")
@@ -68,6 +90,10 @@ internal class JvmTerminalLauncher(
             }
         ) {
             return TerminalLaunchResult(false, "Project terminal values are not valid SDKMAN identifiers or paths.")
+        }
+        sdkmanHomeValidator(sdkmanHome)?.let { violation ->
+            ZephyrLogger.warn("Refusing to launch project terminal for unsafe SDKMAN installation.")
+            return TerminalLaunchResult(false, violation)
         }
         val directory =
             safeWorkingDirectory(workingDirectory)

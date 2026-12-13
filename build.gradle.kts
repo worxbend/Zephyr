@@ -17,12 +17,17 @@ val architectureCheck by tasks.registering(Exec::class) {
     commandLine("python3", "-B", "tools/architecture_check.py", "--root", rootDir.absolutePath)
 }
 
-val architectureCheckerTest by tasks.registering(Exec::class) {
+fun registerPythonUnittestTask(
+    name: String,
+    taskDescription: String,
+    testPattern: String,
+    scratchPath: String,
+) = tasks.register<Exec>(name) {
     group = "verification"
-    description = "Runs hermetic regressions for the architecture boundary checker."
+    description = taskDescription
     workingDir(rootDir)
-    commandLine("python3", "-B", "-m", "unittest", "discover", "-s", "tools", "-p", "test_architecture_check.py", "-v")
-    val scratch = layout.buildDirectory.dir("architecture-tests/scratch")
+    commandLine("python3", "-B", "-m", "unittest", "discover", "-s", "tools", "-p", testPattern, "-v")
+    val scratch = layout.buildDirectory.dir(scratchPath)
     doFirst {
         environment(
             "TMPDIR",
@@ -35,30 +40,29 @@ val architectureCheckerTest by tasks.registering(Exec::class) {
     }
 }
 
-val siteBuilderTest by tasks.registering(Exec::class) {
-    group = "verification"
-    description = "Runs hermetic release metadata and site output safety regressions."
-    workingDir(rootDir)
-    commandLine("python3", "-B", "-m", "unittest", "discover", "-s", "tools", "-p", "test_site_build.py", "-v")
-    val scratch = layout.buildDirectory.dir("site-builder-tests/scratch")
-    doFirst {
-        environment(
-            "TMPDIR",
-            scratch
-                .get()
-                .asFile
-                .apply { mkdirs() }
-                .absolutePath,
-        )
-    }
-}
+val architectureCheckerTest =
+    registerPythonUnittestTask(
+        name = "architectureCheckerTest",
+        taskDescription = "Runs hermetic regressions for the architecture boundary checker.",
+        testPattern = "test_architecture_check.py",
+        scratchPath = "architecture-tests/scratch",
+    )
 
-val dependencyAuditTest by tasks.registering(Exec::class) {
-    group = "verification"
-    description = "Checks dependency inventory parsing and fail-closed OSV response handling without network IO."
-    workingDir(rootDir)
-    commandLine("python3", "-B", "-m", "unittest", "discover", "-s", "tools", "-p", "test_audit_dependencies.py", "-v")
-}
+val siteBuilderTest =
+    registerPythonUnittestTask(
+        name = "siteBuilderTest",
+        taskDescription = "Runs hermetic release metadata and site output safety regressions.",
+        testPattern = "test_site_build.py",
+        scratchPath = "site-builder-tests/scratch",
+    )
+
+val dependencyAuditTest =
+    registerPythonUnittestTask(
+        name = "dependencyAuditTest",
+        taskDescription = "Checks dependency inventory parsing and fail-closed OSV response handling without network IO.",
+        testPattern = "test_audit_dependencies.py",
+        scratchPath = "dependency-audit-tests/scratch",
+    )
 
 val ktlint by configurations.creating {
     isCanBeConsumed = false
@@ -67,20 +71,22 @@ val ktlint by configurations.creating {
 }
 dependencies.add(ktlint.name, "com.pinterest.ktlint:ktlint-cli:1.8.0:all")
 
-val kotlinFormatCheck by tasks.registering(JavaExec::class) {
-    group = "verification"
-    description = "Checks all Kotlin sources and build scripts with pinned, Compose-aware ktlint."
-    classpath = ktlint
-    mainClass.set("com.pinterest.ktlint.Main")
-    workingDir(rootDir)
-    args(
-        "--reporter=plain",
+val ktlintTargetGlobs =
+    listOf(
         "shared/src/**/*.kt",
         "desktopApp/src/**/*.kt",
         "*.gradle.kts",
         "shared/*.gradle.kts",
         "desktopApp/*.gradle.kts",
     )
+
+val kotlinFormatCheck by tasks.registering(JavaExec::class) {
+    group = "verification"
+    description = "Checks all Kotlin sources and build scripts with pinned, Compose-aware ktlint."
+    classpath = ktlint
+    mainClass.set("com.pinterest.ktlint.Main")
+    workingDir(rootDir)
+    args(listOf("--reporter=plain") + ktlintTargetGlobs)
 }
 
 val kotlinFormat by tasks.registering(JavaExec::class) {
@@ -89,7 +95,7 @@ val kotlinFormat by tasks.registering(JavaExec::class) {
     classpath = ktlint
     mainClass.set("com.pinterest.ktlint.Main")
     workingDir(rootDir)
-    args("--format", "shared/src/**/*.kt", "desktopApp/src/**/*.kt", "*.gradle.kts", "shared/*.gradle.kts", "desktopApp/*.gradle.kts")
+    args(listOf("--format") + ktlintTargetGlobs)
 }
 
 val dependencyInventory by tasks.registering {

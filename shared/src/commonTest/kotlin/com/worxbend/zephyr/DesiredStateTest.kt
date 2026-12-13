@@ -83,4 +83,55 @@ class DesiredStateTest {
             ),
         )
     }
+
+    @Test
+    fun validationRunsBeforeDeduplicationAndEmptyFilteringAndSanitizesC1Controls() {
+        // Duplicate candidate with an invalid version on the later entry must still be rejected.
+        assertNull(
+            desiredStateFromProfileOrNull(
+                ToolchainProfile(
+                    "DuplicateBad",
+                    listOf(
+                        InstallTarget("java", "21-tem"),
+                        InstallTarget("java", "21;bad"),
+                    ),
+                ),
+            ),
+        )
+        // Snapshot entry with empty installed versions and invalid candidate name must be rejected before filtering.
+        assertNull(
+            desiredStateFromSnapshotOrNull(
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates =
+                        listOf(
+                            SnapshotCandidate("../bad", null, emptyList()),
+                            SnapshotCandidate("java", "21-tem", listOf("21-tem")),
+                        ),
+                ),
+            ),
+        )
+        // Duplicate snapshot candidate with an invalid installed version on the second entry must be rejected.
+        assertNull(
+            desiredStateFromSnapshotOrNull(
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates =
+                        listOf(
+                            SnapshotCandidate("java", "21-tem", listOf("21-tem")),
+                            SnapshotCandidate("java", null, listOf("17;bad")),
+                        ),
+                ),
+            ),
+        )
+
+        val desiredWithC1 =
+            desiredStateFromProfile(
+                ToolchainProfile(
+                    "Backend\u0085Team\u009B1",
+                    listOf(InstallTarget("java", "21-tem")),
+                ),
+            )
+        assertEquals("Backend Team 1", desiredWithC1.sourceLabel)
+    }
 }

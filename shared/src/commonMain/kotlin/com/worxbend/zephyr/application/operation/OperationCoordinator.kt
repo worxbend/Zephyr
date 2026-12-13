@@ -1,6 +1,8 @@
 package com.worxbend.zephyr.application.operation
 
 import com.worxbend.zephyr.data.OperationStore
+import com.worxbend.zephyr.data.SdkmanCommandExecutor
+import com.worxbend.zephyr.data.SdkmanPostconditionVerifier
 import com.worxbend.zephyr.data.SdkmanRepository
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus
@@ -71,18 +73,36 @@ data class OperationCoordinatorState(
  * This is not an exactly-once guarantee across external effects and process crashes.
  */
 class OperationCoordinator(
-    repository: SdkmanRepository,
+    executor: SdkmanCommandExecutor,
+    verifier: SdkmanPostconditionVerifier,
     private val store: OperationStore,
     dispatcher: CoroutineDispatcher,
     private val clock: () -> Long,
     private val onCompletion: (OperationJournalEntry) -> Unit = {},
     private val receiptTimeoutMillis: Long = 5_000L,
 ) {
+    constructor(
+        repository: SdkmanRepository,
+        store: OperationStore,
+        dispatcher: CoroutineDispatcher,
+        clock: () -> Long,
+        onCompletion: (OperationJournalEntry) -> Unit = {},
+        receiptTimeoutMillis: Long = 5_000L,
+    ) : this(
+        executor = repository,
+        verifier = repository,
+        store = store,
+        dispatcher = dispatcher,
+        clock = clock,
+        onCompletion = onCompletion,
+        receiptTimeoutMillis = receiptTimeoutMillis,
+    )
+
     private val job = SupervisorJob()
     private val scope = CoroutineScope(job + dispatcher)
     private val lifecycle = Mutex()
-    private val execution = OperationExecution(repository)
-    private val recovery = OperationRecovery(repository, clock)
+    private val execution = OperationExecution(executor)
+    private val recovery = OperationRecovery(verifier, clock)
     private val _state = MutableStateFlow(OperationCoordinatorState())
     val state: StateFlow<OperationCoordinatorState> = _state.asStateFlow()
     private var nextId = 1L
@@ -122,7 +142,12 @@ class OperationCoordinator(
         }
 
     /** The returned deferred acknowledges admission, not completion. This scope owns execution. */
-    fun submit(transaction: SdkmanTransaction): Deferred<OperationAdmission> {
+    fun submit(transaction: SdkmanTransaction): Deferred<OperationAdmission> = submit(transaction) {}
+
+    internal fun submit(
+        transaction: SdkmanTransaction,
+        onAdmitted: (Long) -> Unit,
+    ): Deferred<OperationAdmission> {
         val admission = CompletableDeferred<OperationAdmission>()
         if (!_state.value.accepting) {
             admission.complete(OperationAdmission.Rejected("Operation coordinator is shutting down."))
@@ -131,7 +156,7 @@ class OperationCoordinator(
         val owner =
             scope.launch {
                 lifecycle.withLock {
-                    runSubmittedOperation(transaction, admission)
+                    runSubmittedOperation(transaction, admission, onAdmitted)
                 }
             }
         owner.invokeOnCompletion {
@@ -145,6 +170,7 @@ class OperationCoordinator(
     private suspend fun runSubmittedOperation(
         transaction: SdkmanTransaction,
         admission: CompletableDeferred<OperationAdmission>,
+        onAdmitted: (Long) -> Unit,
     ) {
         val rejection = readinessRejection()
         if (rejection != null) {
@@ -156,7 +182,11 @@ class OperationCoordinator(
         try {
             if (!admitEntry(id, transaction, admission)) return
             admitted = true
-            admission.complete(OperationAdmission.Accepted(id))
+            try {
+                onAdmitted(id)
+            } finally {
+                admission.complete(OperationAdmission.Accepted(id))
+            }
             execute(id, transaction)
         } catch (cancelled: CancellationException) {
             handleOperationCancellation(id, admitted)
@@ -426,17 +456,20 @@ class OperationCoordinator(
     private fun entry(id: Long) = _state.value.entries.first { it.id == id }
 
     private fun replace(entry: OperationJournalEntry) {
-        _state.update { it.copy(entries = it.entries.map { current -> if (current.id == entry.id) entry else current }) }
+        _state.update { it.copy(entries = replaceEntry(it.entries, entry)) }
     }
+
+    private fun replaceEntry(
+        entries: List<OperationJournalEntry>,
+        entry: OperationJournalEntry,
+    ): List<OperationJournalEntry> = entries.map { current -> if (current.id == entry.id) entry else current }
 
     /** A live target is rejected before any suspending evidence read; otherwise recovery is serialized. */
     suspend fun reviewRemaining(id: Long): OperationReview {
         if (id in _state.value.liveOperationIds) return OperationReview.Busy
         return lifecycle.withLock {
             if (id in _state.value.liveOperationIds) return@withLock OperationReview.Busy
-            if (!_state.value.accepting || !readable || _state.value.ledgerFailure != null) {
-                return@withLock OperationReview.Rejected(_state.value.ledgerFailure ?: "Operation coordinator is not ready.")
-            }
+            readinessRejection()?.let { return@withLock OperationReview.Rejected(it) }
             val current =
                 _state.value.entries.firstOrNull { it.id == id }
                     ?: return@withLock OperationReview.Rejected("Task not found.")
@@ -444,8 +477,14 @@ class OperationCoordinator(
             if (!_state.value.accepting) {
                 return@withLock OperationReview.Rejected("Operation coordinator is shutting down.")
             }
-            replace(reconciled)
-            if (!persistLedger()) return@withLock OperationReview.Rejected("Task reconciliation could not be saved.")
+            if (reconciled == current) {
+                return@withLock OperationReview.Reviewed(reconciled, reconciled.resumeTransaction())
+            }
+            val candidateEntries = replaceEntry(_state.value.entries, reconciled)
+            if (!persistSnapshot(candidateEntries)) {
+                return@withLock OperationReview.Rejected("Task reconciliation could not be saved.")
+            }
+            _state.update { it.copy(entries = candidateEntries) }
             OperationReview.Reviewed(reconciled, reconciled.resumeTransaction())
         }
     }
@@ -461,9 +500,9 @@ class OperationCoordinator(
 
     private suspend fun persistPreAdmission(): Boolean = persistSnapshot()
 
-    private suspend fun persistSnapshot(): Boolean =
+    private suspend fun persistSnapshot(entries: List<OperationJournalEntry> = _state.value.entries): Boolean =
         try {
-            store.save(_state.value.entries)
+            store.save(entries)
             unpersistedChanges.value = false
             _state.update { it.copy(ledgerFailure = null) }
             true

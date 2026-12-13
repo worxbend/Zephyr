@@ -104,22 +104,10 @@ internal fun ToolchainProfilesScreen(
                         val missingCount = activationPlan.count { it.action == SdkmanCommandAction.Install }
                         val defaultChangeCount = activationPlan.count { it.action == SdkmanCommandAction.SetDefault }
                         val targetBadges =
-                            profile.targets.map { target ->
-                                val current = candidatesByName[target.candidate]
-                                val installed =
-                                    current
-                                        ?.installedVersions
-                                        .orEmpty()
-                                        .any { it.isInstalled && it.version == target.version }
-                                val isDefault = current?.defaultVersion == target.version
+                            compareProjectToolchain(profile.targets, candidatesByName).map { diff ->
                                 ProfileTargetBadge(
-                                    label = "${target.candidate} ${target.version}",
-                                    tone =
-                                        when {
-                                            isDefault -> BadgeTone.Success
-                                            !installed -> BadgeTone.Warning
-                                            else -> BadgeTone.Primary
-                                        },
+                                    label = "${diff.target.candidate} ${diff.target.version}",
+                                    tone = diff.status.badgeTone(),
                                 )
                             }
                         ToolchainProfilePresentation(
@@ -264,3 +252,10 @@ private data class ToolchainProfilePresentation(
     val defaultChangeCount: Int,
     val targetBadges: List<ProfileTargetBadge>,
 )
+
+internal fun ProjectTargetStatus.badgeTone(): BadgeTone =
+    when (this) {
+        ProjectTargetStatus.Current -> BadgeTone.Success
+        ProjectTargetStatus.DefaultChange -> BadgeTone.Primary
+        ProjectTargetStatus.Install -> BadgeTone.Warning
+    }

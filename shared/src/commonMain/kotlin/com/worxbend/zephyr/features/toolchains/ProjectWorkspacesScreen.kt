@@ -44,6 +44,7 @@ internal fun ProjectWorkspacesScreen(
     val errors = workflow.errors
     val launchMessages = workflow.launchMessages
     val failedLaunchKeys = workflow.failedLaunchKeys
+    val launchingKeys = workflow.launchingKeys
     val loading = workflow.loading
     val pinning = workflow.pinning
     val candidatesByName = remember(state.candidates) { state.candidates.associateBy(Candidate::name) }
@@ -73,7 +74,10 @@ internal fun ProjectWorkspacesScreen(
             )
         }
         launchMessages[PIN_WORKSPACE_MESSAGE_KEY]?.let {
-            Text(it, color = MaterialTheme.colorScheme.error)
+            InlineFeedbackText(
+                message = it,
+                isError = PIN_WORKSPACE_MESSAGE_KEY in failedLaunchKeys,
+            )
         }
         if (settings.projectWorkspaces.isEmpty()) {
             EmptyState(
@@ -105,6 +109,7 @@ internal fun ProjectWorkspacesScreen(
                 val diff = comparison.diff
                 val status = comparison.status
                 val missing = comparison.missing
+                val launching = reference.sdkmanRcPath in launchingKeys
                 ZephyrPanel(Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
@@ -175,7 +180,7 @@ internal fun ProjectWorkspacesScreen(
                                 },
                             )
                         }
-                        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                        error?.let { InlineFeedbackText(message = it, isError = true) }
                         document?.let { workspace ->
                             if (workspace.warnings.isNotEmpty()) {
                                 Text(
@@ -191,11 +196,7 @@ internal fun ProjectWorkspacesScreen(
                                 diff.forEach { item ->
                                     Badge(
                                         "${item.target.candidate} ${item.target.version}",
-                                        when (item.status) {
-                                            ProjectTargetStatus.Current -> BadgeTone.Success
-                                            ProjectTargetStatus.DefaultChange -> BadgeTone.Primary
-                                            ProjectTargetStatus.Install -> BadgeTone.Warning
-                                        },
+                                        item.status.badgeTone(),
                                     )
                                 }
                             }
@@ -214,23 +215,18 @@ internal fun ProjectWorkspacesScreen(
                                     )
                                 }
                                 ZephyrToolbarButton(
-                                    "Open scoped terminal",
+                                    label = if (launching) "Opening…" else "Open scoped terminal",
                                     enabled =
-                                        missing.isEmpty() &&
+                                        !launching &&
+                                            missing.isEmpty() &&
                                             workspace.targets.isNotEmpty() &&
                                             !state.sdkmanStatus.home.isNullOrBlank(),
                                     onClick = { presenter.launch(state.sdkmanStatus.home.orEmpty(), workspace) },
                                 )
                                 launchMessages[reference.sdkmanRcPath]?.let { message ->
-                                    Text(
-                                        message,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color =
-                                            if (reference.sdkmanRcPath in failedLaunchKeys) {
-                                                MaterialTheme.colorScheme.error
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
+                                    InlineFeedbackText(
+                                        message = message,
+                                        isError = reference.sdkmanRcPath in failedLaunchKeys,
                                     )
                                 }
                             }

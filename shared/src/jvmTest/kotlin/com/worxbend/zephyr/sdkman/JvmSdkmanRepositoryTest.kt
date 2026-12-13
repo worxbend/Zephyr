@@ -2,6 +2,7 @@ package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.InMemoryPreferences
 import com.worxbend.zephyr.data.CandidateMetadataCache
+import com.worxbend.zephyr.data.CommandSatisfaction
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CommandOutcomeStatus
 import com.worxbend.zephyr.domain.ConnectivityDiagnostic
@@ -13,8 +14,10 @@ import com.worxbend.zephyr.domain.EstimateConfidence
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.IntegrityCheckId
 import com.worxbend.zephyr.domain.IntegrityStatus
+import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.RemoteEvidenceState
+import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageCleanupDisposition
@@ -717,6 +720,36 @@ class JvmSdkmanRepositoryTest {
     }
 
     @Test
+    fun preferencesProtectedVersionStoreRollsBackAndSuppressesRollbackFailureOnFlushError() {
+        val preferences = InMemoryPreferences()
+        val store = PreferencesProtectedVersionStore(preferences)
+        val first = setOf(ProtectedVersion("java", "21.0.5-tem"))
+        val second = setOf(ProtectedVersion("java", "21.0.5-tem"), ProtectedVersion("gradle", "9.0.0"))
+
+        // Previously absent key must be removed on flush failure.
+        preferences.failOnFlush = 1
+        assertFailsWith<java.util.prefs.BackingStoreException> { store.save(first) }
+        assertEquals(null, preferences.get("protected-versions", null))
+        assertEquals(emptySet(), store.load())
+
+        // Persist initial value, then fail next flush and verify prior value is restored.
+        preferences.failOnFlush = 0
+        store.save(first)
+        assertEquals(first, store.load())
+
+        preferences.failOnFlush = preferences.flushCalls + 1
+        assertFailsWith<java.util.prefs.BackingStoreException> { store.save(second) }
+        assertEquals(first, store.load())
+
+        // When rollback flush also fails, primary failure retains it as suppressed and in-memory value is still restored.
+        preferences.failOnFlush = 0
+        preferences.failFlush = true
+        val failure = assertFailsWith<java.util.prefs.BackingStoreException> { store.save(second) }
+        assertEquals(1, failure.suppressed.size)
+        assertEquals(first, store.load())
+    }
+
+    @Test
     fun setVersionProtectedHandlesLoadFailureAndRethrowsCancellation() =
         runBlocking {
             val failingLoadStore =
@@ -1124,6 +1157,268 @@ class JvmSdkmanRepositoryTest {
         )
     }
 
+    @Test
+    fun ioExceptionsFailClosedAcrossDetectDiscoveryAndDefaultVerification() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-io-failclosed-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val canonicalHome = FileSystem.SYSTEM.canonicalize(home)
+                val candidatesPath = canonicalHome / "candidates"
+                val javaPath = candidatesPath / "java"
+                val currentPath = javaPath / "current"
+                val targetVersionPath = javaPath / "21.0.5-tem"
+
+                // 1. detect() reports isInstalled=false instead of throwing raw IOException.
+                val failingBinFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (path == canonicalHome / "bin") throw IOException("bin unreadable")
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val failingBinStatus = JvmSdkmanRepository(failingBinFs, { home }) { RecordingRunner() }.detect()
+                assertFalse(failingBinStatus.isInstalled)
+
+                // 2. safeRoot() IOException surfaces IllegalStateException(cause) in installedCandidates() and fails detect().
+                val failingCandidatesMetaFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (path == candidatesPath) throw IOException("candidates stat denied")
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val failingRootRepo = JvmSdkmanRepository(failingCandidatesMetaFs, { home }) { RecordingRunner() }
+                assertFalse(failingRootRepo.detect().isInstalled)
+                val rootDiscoveryFailure = assertFailsWith<IllegalStateException> { failingRootRepo.installedCandidates() }
+                assertTrue(
+                    generateSequence<Throwable>(rootDiscoveryFailure) { it.cause }.any { it is IOException },
+                    "Expected IOException cause in chain: $rootDiscoveryFailure",
+                )
+
+                // 3. safeCandidate() IOException surfaces IllegalStateException(cause) in installedVersionsFor()/mergedCandidate().
+                val failingCandidateMetaFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (path == javaPath) throw IOException("candidate stat denied")
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val failingCandidateRepo = JvmSdkmanRepository(failingCandidateMetaFs, { home }) { RecordingRunner() }
+                val candidateDiscoveryFailure = assertFailsWith<IllegalStateException> { failingCandidateRepo.mergedCandidate("java") }
+                assertTrue(
+                    generateSequence<Throwable>(candidateDiscoveryFailure) { it.cause }.any { it is IOException },
+                    "Expected IOException cause in chain: $candidateDiscoveryFailure",
+                )
+
+                // 4. IOException on current metadata or canonicalize yields Indeterminate for defaultPostcondition, uninstall, cleanLocalOnly.
+                val failingCurrentMetaFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (path == currentPath) throw IOException("current stat denied")
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val failingCurrentRunner = RecordingRunner(home)
+                val failingCurrentRepo = JvmSdkmanRepository(failingCurrentMetaFs, { home }) { failingCurrentRunner }
+                assertEquals(
+                    CommandSatisfaction.Indeterminate,
+                    failingCurrentRepo.commandSatisfaction(
+                        PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21.0.5-tem"),
+                    ),
+                )
+                assertEquals(CommandOutcomeStatus.Indeterminate, failingCurrentRepo.uninstall("java", "17.0.1-tem").status)
+                assertEquals(CommandOutcomeStatus.Indeterminate, failingCurrentRepo.cleanLocalOnly("java", listOf("17.0.1-tem")).status)
+                assertEquals(CommandOutcomeStatus.Indeterminate, failingCurrentRepo.setDefault("java", "17.0.1-tem").status)
+                assertTrue(failingCurrentRunner.commands.isEmpty(), "Unverifiable default must block mutations before invoking SDKMAN")
+
+                val failingCanonicalizeFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun canonicalize(path: Path): Path {
+                            if (path == targetVersionPath) throw IOException("canonicalize I/O error")
+                            return super.canonicalize(path)
+                        }
+                    }
+                val failingCanonicalizeRepo = JvmSdkmanRepository(failingCanonicalizeFs, { home }) { RecordingRunner(home) }
+                assertEquals(
+                    CommandSatisfaction.Indeterminate,
+                    failingCanonicalizeRepo.commandSatisfaction(
+                        PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21.0.5-tem"),
+                    ),
+                )
+                assertEquals(CommandOutcomeStatus.Indeterminate, failingCanonicalizeRepo.uninstall("java", "17.0.1-tem").status)
+                assertEquals(
+                    CommandOutcomeStatus.Indeterminate,
+                    failingCanonicalizeRepo.cleanLocalOnly("java", listOf("17.0.1-tem")).status,
+                )
+
+                // 5. Non-symlink regular directory at `current` yields Indeterminate and fails DefaultLinks integrity.
+                FileSystem.SYSTEM.delete(currentPath)
+                FileSystem.SYSTEM.createDirectories(currentPath)
+                val nonSymlinkRunner = RecordingRunner(home)
+                val nonSymlinkRepo = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { nonSymlinkRunner }
+                assertEquals(
+                    CommandSatisfaction.Indeterminate,
+                    nonSymlinkRepo.commandSatisfaction(
+                        PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21.0.5-tem"),
+                    ),
+                )
+                assertEquals(CommandOutcomeStatus.Indeterminate, nonSymlinkRepo.uninstall("java", "17.0.1-tem").status)
+                assertEquals(CommandOutcomeStatus.Indeterminate, nonSymlinkRepo.cleanLocalOnly("java", listOf("17.0.1-tem")).status)
+                assertEquals(
+                    IntegrityStatus.Failed,
+                    nonSymlinkRepo.integrityChecks().associateBy { it.id }[IntegrityCheckId.DefaultLinks]?.status,
+                )
+                assertTrue(nonSymlinkRunner.commands.isEmpty())
+
+                // 6. Broken symlink (missing target) is Unsatisfied (not Indeterminate) and fails DefaultLinks integrity.
+                FileSystem.SYSTEM.deleteRecursively(currentPath)
+                FileSystem.SYSTEM.createSymlink(currentPath, javaPath / "99.0.0-missing")
+                val brokenLinkRepo = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { RecordingRunner(home) }
+                assertEquals(
+                    CommandSatisfaction.Unsatisfied,
+                    brokenLinkRepo.commandSatisfaction(
+                        PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21.0.5-tem"),
+                    ),
+                )
+                assertEquals(
+                    IntegrityStatus.Failed,
+                    brokenLinkRepo.integrityChecks().associateBy { it.id }[IntegrityCheckId.DefaultLinks]?.status,
+                )
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun selfUpdateFailsOnIncompleteOrTruncatedOutput() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-selfupdate-incomplete-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val incompleteRunner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            SdkmanCommandResult(
+                                exitCode = 0,
+                                stdout = "Updating SDKMAN...",
+                                stderr = "",
+                                outputIncomplete = true,
+                            )
+                    }
+                val truncatedMarkerRunner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            SdkmanCommandResult(
+                                exitCode = 0,
+                                stdout = "Updating SDKMAN...",
+                                stderr = "Command output was truncated.",
+                                outputIncomplete = false,
+                            )
+                    }
+
+                val incompleteStatus = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { incompleteRunner }.selfUpdate()
+                val truncatedStatus = JvmSdkmanRepository(FileSystem.SYSTEM, { home }) { truncatedMarkerRunner }.selfUpdate()
+
+                assertIs<SdkmanSelfUpdateStatus.Failed>(incompleteStatus)
+                assertTrue(incompleteStatus.message.contains("incomplete", ignoreCase = true))
+                assertIs<SdkmanSelfUpdateStatus.Failed>(truncatedStatus)
+                assertTrue(truncatedStatus.message.contains("incomplete", ignoreCase = true))
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
+    @Test
+    fun concurrentCatalogDiskCacheSavesSerializeAndPreventStaleOverwrite() =
+        runBlocking {
+            val home = sdkmanTestDirectory("zephyr-sdkman-disk-cache-order-").toString().toPath()
+            try {
+                createSdkmanHome(home)
+                val firstSaveEntered = CompletableDeferred<Unit>()
+                val secondListReturned = CompletableDeferred<Unit>()
+                val releaseFirstSave = CompletableDeferred<Unit>()
+                val activeWriters = AtomicInteger(0)
+                val maxConcurrentWriters = AtomicInteger(0)
+                val persistedSnapshots = mutableListOf<List<String>>()
+                val latestPersisted = AtomicReference<List<String>>(emptyList())
+                val cacheStore =
+                    object : CandidateMetadataCacheStore {
+                        override fun load(): CandidateMetadataCache? = null
+
+                        override fun save(items: List<CandidateCatalogItem>) {
+                            val active = activeWriters.incrementAndGet()
+                            maxConcurrentWriters.accumulateAndGet(active, ::maxOf)
+                            try {
+                                val names = items.map(CandidateCatalogItem::name)
+                                if (names == listOf("ant")) {
+                                    firstSaveEntered.complete(Unit)
+                                    runBlocking { releaseFirstSave.await() }
+                                }
+                                synchronized(persistedSnapshots) {
+                                    persistedSnapshots += names
+                                }
+                                latestPersisted.set(names)
+                            } finally {
+                                activeWriters.decrementAndGet()
+                            }
+                        }
+                    }
+
+                val catalogCalls = AtomicInteger(0)
+                val runner =
+                    object : SdkmanCommandRunner {
+                        override suspend fun run(
+                            command: SdkmanCommand,
+                            timeout: kotlin.time.Duration,
+                        ): SdkmanCommandResult =
+                            when (command) {
+                                SdkmanCommand.ListCandidates -> {
+                                    val call = catalogCalls.incrementAndGet()
+                                    val stdout = if (call == 1) CATALOG_OUTPUT else SECOND_CATALOG_OUTPUT
+                                    if (call == 2) secondListReturned.complete(Unit)
+                                    SdkmanCommandResult(exitCode = 0, stdout = stdout, stderr = "")
+                                }
+
+                                SdkmanCommand.UpdateCandidateMetadata -> {
+                                    SdkmanCommandResult(exitCode = 0, stdout = "Updated", stderr = "")
+                                }
+
+                                else -> {
+                                    SdkmanCommandResult(exitCode = 0, stdout = "", stderr = "")
+                                }
+                            }
+                    }
+
+                val repository =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home },
+                        candidateCacheStore = cacheStore,
+                    ) { runner }
+
+                val olderCatalog = async(Dispatchers.Default) { repository.catalog(refreshMetadata = false) }
+                firstSaveEntered.await()
+                val newerCatalog = async(Dispatchers.Default) { repository.catalog(refreshMetadata = true) }
+                secondListReturned.await()
+                releaseFirstSave.complete(Unit)
+                olderCatalog.await()
+                newerCatalog.await()
+
+                assertEquals(1, maxConcurrentWriters.get(), "Disk cache writes must be strictly serialized")
+                assertEquals(listOf("gradle"), latestPersisted.get(), "Newer catalog snapshot must win on disk")
+                assertEquals(listOf(listOf("ant"), listOf("gradle")), persistedSnapshots)
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+            }
+        }
+
     private fun createSdkmanHome(home: Path) {
         val fileSystem = FileSystem.SYSTEM
         fileSystem.createDirectories(home / "bin")
@@ -1224,6 +1519,17 @@ class JvmSdkmanRepositoryTest {
             Apache Ant is a Java library and command-line tool.
 
                                                                    ${'$'} sdk install ant
+        """
+
+        const val SECOND_CATALOG_OUTPUT = """
+            ================================================================================
+            Available Candidates
+            ================================================================================
+            Gradle (9.0.0)                                           https://gradle.org/
+
+            Gradle is a build tool.
+
+                                                                   ${'$'} sdk install gradle
         """
 
         const val JAVA_VERSIONS_OUTPUT = """

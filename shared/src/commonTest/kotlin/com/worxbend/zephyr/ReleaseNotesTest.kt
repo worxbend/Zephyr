@@ -35,4 +35,37 @@ class ReleaseNotesTest {
         assertNull(releaseNotesUrl("gradle", "bad/version"))
         assertNull(releaseNotesUrl("unknown", "1.0"))
     }
+
+    @Test
+    fun httpsUrlValidatorEnforcesLengthAuthorityWhitespaceAndControlBoundaries() {
+        val base = "https://example.com/"
+        val exactMaxLength = base + "a".repeat(2_048 - base.length)
+        val overMaxLength = exactMaxLength + "a"
+        assertEquals(2_048, exactMaxLength.length)
+        assertEquals(2_049, overMaxLength.length)
+        assertTrue(isValidHttpsUrl(exactMaxLength))
+        assertTrue(isValidHttpsUrl("https://example.com"))
+        assertFalse(isValidHttpsUrl(overMaxLength))
+        assertFalse(isValidHttpsUrl(""))
+
+        for (invalid in listOf(
+            "https://example.com:443/releases",
+            "https://example.com:8443",
+            "https://example.com/release notes",
+            "https://example.com/\tnotes",
+            " https://example.com/",
+            "https://example.com/ ",
+            "https://localhost/releases",
+            "https://intranet",
+            "https://",
+            "https:///path",
+            "https://.example.com/",
+            "https://example.com./",
+            "https://example.com/\u0080path",
+            "https://example.com/\u0085path",
+            "https://example.com/\u009Fpath",
+        )) {
+            assertFalse(isValidHttpsUrl(invalid), "Expected rejection for: $invalid")
+        }
+    }
 }

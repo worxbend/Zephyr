@@ -24,103 +24,61 @@ class ApacheCommonsSdkmanCommandRunner(
     override suspend fun run(
         command: SdkmanCommand,
         timeout: Duration,
-    ): SdkmanCommandResult = execute(command, timeout, sanitizedEnvironment())
+    ): SdkmanCommandResult =
+        withContext(Dispatchers.IO) {
+            executeOnIo(command, timeout, sanitizedEnvironment())
+        }
 
-    override suspend fun diagnoseConnectivity(timeout: Duration): ConnectivityDiagnostic {
-        val environment = sanitizedEnvironment()
-        val route =
-            if (!environment[CANONICAL_HTTPS_PROXY].isNullOrBlank()) {
-                ConnectivityRouteKind.Proxy
-            } else {
-                ConnectivityRouteKind.Direct
-            }
-        val startedAtNanos = System.nanoTime()
-        val result = execute(SdkmanCommand.ConnectivityProbe(route), timeout, environment)
-        val latencyMillis = boundedConnectivityLatencyMillis((System.nanoTime() - startedAtNanos) / NANOS_PER_MILLISECOND)
-        return ConnectivityDiagnostic(
-            route = route,
-            checkedAtEpochMillis = System.currentTimeMillis(),
-            latencyMillis = latencyMillis,
-            outcome = classifyConnectivity(result),
-        )
-    }
+    override suspend fun diagnoseConnectivity(timeout: Duration): ConnectivityDiagnostic =
+        withContext(Dispatchers.IO) {
+            val environment = sanitizedEnvironment()
+            val route =
+                if (!environment[CANONICAL_HTTPS_PROXY].isNullOrBlank()) {
+                    ConnectivityRouteKind.Proxy
+                } else {
+                    ConnectivityRouteKind.Direct
+                }
+            val startedAtNanos = System.nanoTime()
+            val result = executeOnIo(SdkmanCommand.ConnectivityProbe(route), timeout, environment)
+            val latencyMillis = boundedConnectivityLatencyMillis((System.nanoTime() - startedAtNanos) / NANOS_PER_MILLISECOND)
+            ConnectivityDiagnostic(
+                route = route,
+                checkedAtEpochMillis = System.currentTimeMillis(),
+                latencyMillis = latencyMillis,
+                outcome = classifyConnectivity(result),
+            )
+        }
 
-    private suspend fun execute(
+    private suspend fun executeOnIo(
         command: SdkmanCommand,
         timeout: Duration,
         environment: Map<String, String>,
-    ): SdkmanCommandResult =
-        withContext(Dispatchers.IO) {
-            validateSdkmanBeforeSourcing()?.let { violation ->
-                ZephyrLogger.warn("Refusing to source unsafe SDKMAN installation before launching Bash.")
-                return@withContext SdkmanCommandResult(
-                    exitCode = -1,
-                    stdout = "",
-                    stderr = violation,
-                )
-            }
-            val result =
-                SdkmanProcessSession()
-                    .execute(
-                        listOf(BASH_PATH, "--noprofile", "--norc", "-c", shellCommand(command)),
-                        environment,
-                        timeout,
-                    ).let { it.copy(stdout = it.stdout.stripAnsi(), stderr = it.stderr.stripAnsi()) }
-            if (result.timedOut) {
-                ZephyrLogger.warn("SDKMAN command timed out: $command")
-            } else if (!result.success) {
-                // Output can contain private paths or proxy details. Log status only.
-                ZephyrLogger.warn("SDKMAN command exited with ${result.exitCode}.")
-            }
-            result
+    ): SdkmanCommandResult {
+        validateSdkmanBeforeSourcing()?.let { violation ->
+            ZephyrLogger.warn("Refusing to source unsafe SDKMAN installation before launching Bash.")
+            return SdkmanCommandResult(
+                exitCode = -1,
+                stdout = "",
+                stderr = violation,
+            )
         }
-
-    private fun validateSdkmanBeforeSourcing(): String? {
-        val homePath =
-            try {
-                NioPath.of(sdkmanHome.toString())
-            } catch (_: InvalidPathException) {
-                return "Invalid SDKMAN home directory."
-            }
-        val binPath = homePath.resolve("bin")
-        val binAttributes =
-            readNoFollowAttributes(binPath)
-                ?: return "Missing or unreadable SDKMAN bin directory."
-        if (binAttributes.isSymbolicLink || !binAttributes.isDirectory) {
-            return "Unsafe SDKMAN bin directory."
+        val result =
+            SdkmanProcessSession()
+                .execute(
+                    listOf(BASH_PATH, "--noprofile", "--norc", "-c", shellCommand(command)),
+                    environment,
+                    timeout,
+                ).let { it.copy(stdout = it.stdout.stripAnsi(), stderr = it.stderr.stripAnsi()) }
+        if (result.timedOut) {
+            ZephyrLogger.warn("SDKMAN command timed out: $command")
+        } else if (!result.success) {
+            // Output can contain private paths or proxy details. Log status only.
+            ZephyrLogger.warn("SDKMAN command exited with ${result.exitCode}.")
         }
-        val initPath = binPath.resolve("sdkman-init.sh")
-        val initAttributes =
-            readNoFollowAttributes(initPath)
-                ?: return "Missing or unreadable SDKMAN init script."
-        if (initAttributes.isSymbolicLink || !initAttributes.isRegularFile) {
-            return "Unsafe SDKMAN init script."
-        }
-        val srcPath = homePath.resolve("src")
-        val srcAttributes =
-            try {
-                Files.readAttributes(srcPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-            } catch (_: NoSuchFileException) {
-                null
-            } catch (_: IOException) {
-                return "Unreadable SDKMAN src directory."
-            } catch (_: SecurityException) {
-                return "Unreadable SDKMAN src directory."
-            }
-        if (srcAttributes != null && (srcAttributes.isSymbolicLink || !srcAttributes.isDirectory)) {
-            return "Unsafe SDKMAN src directory."
-        }
-        return null
+        return result
     }
 
-    private fun readNoFollowAttributes(path: NioPath): BasicFileAttributes? =
-        try {
-            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        } catch (_: IOException) {
-            null
-        } catch (_: SecurityException) {
-            null
-        }
+    private fun validateSdkmanBeforeSourcing(): String? = validateSdkmanHomeForSourcing(sdkmanHome.toString())
 
     internal fun sanitizedEnvironment(baseEnvironment: Map<String, String> = System.getenv()): Map<String, String> {
         val environment = baseEnvironment.toMutableMap()
@@ -210,6 +168,115 @@ class ApacheCommonsSdkmanCommandRunner(
 private fun preferredProxy(environment: Map<String, String>): String? =
     PROXY_SELECTION_ORDER.firstNotNullOfOrNull { key ->
         environment[key]?.takeIf(String::isNotBlank)
+    }
+
+internal fun validateSdkmanHomeForSourcing(sdkmanHome: String): String? {
+    val homePath =
+        try {
+            NioPath.of(sdkmanHome)
+        } catch (_: InvalidPathException) {
+            return "Invalid SDKMAN home directory."
+        }
+    return validateSdkmanHomeForSourcing(homePath)
+}
+
+internal fun validateSdkmanHomeForSourcing(homePath: NioPath): String? {
+    val binPath = homePath.resolve("bin")
+    val binAttributes =
+        readNoFollowAttributes(binPath)
+            ?: return "Missing or unreadable SDKMAN bin directory."
+    if (binAttributes.isSymbolicLink || !binAttributes.isDirectory) {
+        return "Unsafe SDKMAN bin directory."
+    }
+    val initPath = binPath.resolve("sdkman-init.sh")
+    val initAttributes =
+        readNoFollowAttributes(initPath)
+            ?: return "Missing or unreadable SDKMAN init script."
+    if (initAttributes.isSymbolicLink || !initAttributes.isRegularFile) {
+        return "Unsafe SDKMAN init script."
+    }
+    validateOptionalScriptDirectory(homePath.resolve("src"), "src")?.let { return it }
+    validateOptionalScriptDirectory(homePath.resolve("ext"), "ext")?.let { return it }
+    validateOptionalEtcConfig(homePath.resolve("etc"))?.let { return it }
+    return null
+}
+
+private fun validateOptionalScriptDirectory(
+    directory: NioPath,
+    label: String,
+): String? {
+    val attributes =
+        try {
+            Files.readAttributes(directory, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        } catch (_: IOException) {
+            return "Unreadable SDKMAN $label directory."
+        } catch (_: SecurityException) {
+            return "Unreadable SDKMAN $label directory."
+        }
+    if (attributes.isSymbolicLink || !attributes.isDirectory) {
+        return "Unsafe SDKMAN $label directory."
+    }
+    return try {
+        Files.newDirectoryStream(directory).use { entries ->
+            for (entry in entries) {
+                val name = entry.fileName?.toString() ?: continue
+                if (!name.endsWith(".sh")) continue
+                val entryAttributes =
+                    readNoFollowAttributes(entry)
+                        ?: return "Unreadable SDKMAN $label script."
+                if (entryAttributes.isSymbolicLink || !entryAttributes.isRegularFile) {
+                    return "Unsafe SDKMAN $label script."
+                }
+            }
+            null
+        }
+    } catch (_: IOException) {
+        "Unreadable SDKMAN $label directory."
+    } catch (_: SecurityException) {
+        "Unreadable SDKMAN $label directory."
+    }
+}
+
+private fun validateOptionalEtcConfig(etcDirectory: NioPath): String? {
+    val etcAttributes =
+        try {
+            Files.readAttributes(etcDirectory, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        } catch (_: IOException) {
+            return "Unreadable SDKMAN etc directory."
+        } catch (_: SecurityException) {
+            return "Unreadable SDKMAN etc directory."
+        }
+    if (etcAttributes.isSymbolicLink || !etcAttributes.isDirectory) {
+        return "Unsafe SDKMAN etc directory."
+    }
+    val configPath = etcDirectory.resolve("config")
+    val configAttributes =
+        try {
+            Files.readAttributes(configPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        } catch (_: IOException) {
+            return "Unreadable SDKMAN etc/config file."
+        } catch (_: SecurityException) {
+            return "Unreadable SDKMAN etc/config file."
+        }
+    if (configAttributes.isSymbolicLink || !configAttributes.isRegularFile) {
+        return "Unsafe SDKMAN etc/config file."
+    }
+    return null
+}
+
+private fun readNoFollowAttributes(path: NioPath): BasicFileAttributes? =
+    try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    } catch (_: IOException) {
+        null
+    } catch (_: SecurityException) {
+        null
     }
 
 internal fun classifyConnectivity(result: SdkmanCommandResult): ConnectivityOutcome {

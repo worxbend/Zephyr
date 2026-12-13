@@ -1,43 +1,67 @@
 package com.worxbend.zephyr
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.dragAndDrop
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.rightClick
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import androidx.compose.ui.test.withKeyDown
+import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.actions.ZephyrActionIds
 import com.worxbend.zephyr.actions.ZephyrActionRequest
+import com.worxbend.zephyr.data.BrowserLauncher
 import com.worxbend.zephyr.data.SdkmanRepository
 import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
 import com.worxbend.zephyr.domain.BatchItemStatus
+import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.ConnectivityState
 import com.worxbend.zephyr.domain.ConnectivityStatus
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
+import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
@@ -46,14 +70,17 @@ import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import java.lang.reflect.Proxy
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
@@ -575,6 +602,286 @@ class ZephyrShellUiTest {
             onNode(
                 hasText(SdkmanTransaction.RefreshMetadata.title) and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading),
             ).assertExists()
+        }
+
+    @Test
+    fun narrowDrawerAndActivityOverlayIsolateBackgroundFocusAndRestoreShellFocus() =
+        runDesktopComposeUiTest(width = 500, height = 800) {
+            val viewModel = readyViewModel()
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertExists()
+
+                repeat(8) {
+                    onRoot().performKeyInput { pressKey(Key.Tab) }
+                    waitForIdle()
+                    onNodeWithContentDescription("Open navigation").assertIsNotFocused()
+                    onNodeWithContentDescription("Search / commands (Ctrl/⌘ K)").assertIsNotFocused()
+                }
+
+                onRoot().performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertDoesNotExist()
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+                onNode(hasSetTextAction()).performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").performMouseInput {
+                    click(Offset(right - 16f, centerY))
+                }
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertDoesNotExist()
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        withKeyDown(Key.ShiftLeft) {
+                            pressKey(Key.H)
+                        }
+                    }
+                }
+                waitForIdle()
+                assertEquals(ZephyrRoute.History, (viewModel.state.value as ZephyrUiState.Ready).route)
+
+                runOnIdle { viewModel.toggleActivityCenter() }
+                waitForIdle()
+                onNode(hasText("Activity") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertExists()
+
+                repeat(6) {
+                    onRoot().performKeyInput { pressKey(Key.Tab) }
+                    waitForIdle()
+                    onNodeWithContentDescription("Open navigation").assertIsNotFocused()
+                    onNodeWithContentDescription("Search / commands (Ctrl/⌘ K)").assertIsNotFocused()
+                }
+
+                onRoot().performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+                assertFalse((viewModel.state.value as ZephyrUiState.Ready).activityCenterOpen)
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun updateCenterScrollsMultiStepProgressAndGuardsConcurrentReleaseNotesLaunches() =
+        runDesktopComposeUiTest(width = 1100, height = 460) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            val launchCount = AtomicInteger(0)
+            val gate = CompletableDeferred<Boolean>()
+            val launcher =
+                object : BrowserLauncher {
+                    override fun openHttps(url: String): Boolean = error("Expected openHttpsAsync to be invoked")
+
+                    override suspend fun openHttpsAsync(url: String): Boolean {
+                        launchCount.incrementAndGet()
+                        return gate.await()
+                    }
+                }
+            val gradleOld =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("8.14", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "8.14",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val catalog =
+                listOf(
+                    CandidateCatalogItem(
+                        name = "gradle",
+                        displayName = "Gradle",
+                        kind = CandidateKind.Sdk,
+                        description = "Build tool",
+                        stableVersion = "9.0",
+                        websiteUrl = null,
+                        isInstalled = true,
+                    ),
+                )
+            val progressSteps =
+                (1..12).map { step ->
+                    SnapshotRestoreProgress(
+                        command = PlannedSdkmanCommand(SdkmanCommandAction.Install, "sdk-$step", "$step.0.0"),
+                        status = if (step < 12) BatchItemStatus.Succeeded else BatchItemStatus.Running,
+                        outcome = "Completed step $step",
+                    )
+                }
+            try {
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services.copy(browserLauncher = launcher)) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            Surface(Modifier.fillMaxSize()) {
+                                UpdateCenterScreen(
+                                    state =
+                                        memoryReady(listOf(gradleOld)).copy(
+                                            catalog = catalog,
+                                            updateActivationProgress = progressSteps,
+                                        ),
+                                    viewModel = viewModel,
+                                )
+                            }
+                        }
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Update progress").assertExists()
+
+                onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+                    .performScrollToNode(hasText("Release notes"))
+                waitForIdle()
+                onNodeWithText("Gradle").assertExists()
+
+                onNodeWithText("Release notes").performClick()
+                onNodeWithText("Release notes").performClick()
+                waitUntil(timeoutMillis = 5_000) { launchCount.get() == 1 }
+                assertEquals(1, launchCount.get(), "Rapid double-clicks must not trigger concurrent browser launches")
+
+                gate.complete(true)
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("Opened upstream release notes for Gradle.").fetchSemanticsNodes().isNotEmpty()
+                }
+                assertEquals(1, launchCount.get())
+            } finally {
+                gate.complete(false)
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun contextActionAreaIgnoresSecondaryPressWhenActionsAreEmpty() =
+        runDesktopComposeUiTest(width = 800, height = 600) {
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    Box {
+                        ContextActionArea(
+                            actions = emptyList(),
+                            modifier = Modifier.testTag("empty-context-target").height(240.dp),
+                        ) {
+                            Text("Static card", Modifier.padding(24.dp))
+                        }
+                    }
+                }
+            }
+            val initialRootCount = onAllNodes(isRoot()).fetchSemanticsNodes().size
+            onNodeWithTag("empty-context-target").performMouseInput { rightClick() }
+            waitForIdle()
+            assertEquals(
+                initialRootCount,
+                onAllNodes(isRoot()).fetchSemanticsNodes().size,
+                "Secondary click with empty actions must not open a context menu popup",
+            )
+            onNodeWithText("Static card").assertExists()
+        }
+
+    @Test
+    fun globalSearchClearButtonActivatesOnEnterInsteadOfSelectingResultAndShowsCommandPaletteHint() =
+        runDesktopComposeUiTest(width = 1000, height = 800) {
+            var selected: GlobalSearchTarget? = null
+            var mode by mutableStateOf(SearchOverlayMode.GlobalSearch)
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    GlobalSearchDialog(
+                        state = memoryReady(),
+                        mode = mode,
+                        onDismiss = {},
+                        onSelect = { selected = it },
+                        onSwitchMode = { mode = it },
+                    )
+                }
+            }
+
+            onNode(hasSetTextAction()).performTextInput("overview")
+            waitForIdle()
+            onNodeWithContentDescription("Clear search").assertExists()
+
+            onNode(hasSetTextAction()).performKeyInput { pressKey(Key.Tab) }
+            waitForIdle()
+            onNodeWithContentDescription("Clear search").assertIsFocused()
+
+            onNodeWithContentDescription("Clear search").performKeyInput { pressKey(Key.Enter) }
+            waitForIdle()
+            assertNull(selected, "Pressing Enter on Clear search must not activate a search result")
+            onNodeWithContentDescription("Clear search").assertDoesNotExist()
+            onNodeWithText("Quick access").assertExists()
+
+            runOnIdle { mode = SearchOverlayMode.CommandPalette }
+            waitForIdle()
+            onNodeWithText("↑↓ Move  •  Enter Run  •  Ctrl/⌘ K Search  •  Esc Close").assertExists()
+        }
+
+    @Test
+    fun badgeMergesSemanticsIntoSingleAccessibleNodeAndOverviewFavoritesHideDecorativeStars() =
+        runDesktopComposeUiTest(width = 1100, height = 800) {
+            val viewModel = idleViewModel()
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            Column {
+                                Badge("Healthy", BadgeTone.Success)
+                                OverviewScreen(
+                                    state = memoryReady(),
+                                    viewModel = viewModel,
+                                    settings =
+                                        AppSettings(
+                                            favoriteCandidates = setOf("gradle"),
+                                            favoriteJdkVendors = setOf("tem"),
+                                        ),
+                                    onSettingsChange = {},
+                                )
+                            }
+                        }
+                    }
+                }
+                waitForIdle()
+                onAllNodesWithText("Healthy").assertCountEquals(1)
+                onAllNodesWithContentDescription("Success: Healthy").assertCountEquals(1)
+                onNode(hasText("Healthy") and hasContentDescription("Success: Healthy")).assertExists()
+                onNodeWithText("★").assertDoesNotExist()
+                onNodeWithText("Gradle").assertExists()
+            } finally {
+                viewModel.close()
+            }
         }
 
     @Test

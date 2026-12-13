@@ -175,6 +175,51 @@ class SensitiveTextRedactorTest {
     }
 
     @Test
+    fun redactsNestedUrlCredentialsAndUnencodedUserinfoDelimiters() {
+        val redactor = SensitiveTextRedactor(emptyList())
+
+        val nestedRedirect =
+            "Redirect https://proxy.example.com/auth?next=https://alice:top-secret@internal.example.com:8443/v1"
+        val redactedNested = redactor.redact(nestedRedirect)
+        kotlin.test.assertEquals(
+            "Redirect https://proxy.example.com/auth?next=https://<redacted-credentials>@internal.example.com:8443/v1",
+            redactedNested,
+        )
+        kotlin.test.assertEquals(redactedNested, redactor.redact(redactedNested))
+
+        val outerAndMultipleNested =
+            "Chain https://u1:p1@outer.test/go?next=http://u2:p2@inner.test/api&fallback=https://u3:p3@backup.test&contact=bob@example.com"
+        val redactedChain = redactor.redact(outerAndMultipleNested)
+        kotlin.test.assertEquals(
+            "Chain https://<redacted-credentials>@outer.test/go" +
+                "?next=http://<redacted-credentials>@inner.test/api" +
+                "&fallback=https://<redacted-credentials>@backup.test" +
+                "&contact=bob@example.com",
+            redactedChain,
+        )
+        kotlin.test.assertEquals(redactedChain, redactor.redact(redactedChain))
+
+        val cleanNestedWithTrailingEmail =
+            "See https://outer.test/go?next=https://clean.example.test&contact=bob@example.com"
+        kotlin.test.assertEquals(cleanNestedWithTrailingEmail, redactor.redact(cleanNestedWithTrailingEmail))
+
+        val delimiterCases =
+            listOf(
+                "http://alice:p;ssword@proxy.example.com:8080/path" to "http://<redacted-credentials>@proxy.example.com:8080/path",
+                "http://alice:p,ss|w)rd@proxy.example.com:8080/path" to "http://<redacted-credentials>@proxy.example.com:8080/path",
+                "https://alice:p]s}s<w>\"d@proxy.example.com/api" to "https://<redacted-credentials>@proxy.example.com/api",
+                "http://alice:p@ss;1@proxy.example.com/path" to "http://<redacted-credentials>@proxy.example.com/path",
+                "https://outer.test/go?next=https://alice:p;ss@inner.test/v1" to
+                    "https://outer.test/go?next=https://<redacted-credentials>@inner.test/v1",
+            )
+        delimiterCases.forEach { (input, expected) ->
+            val actual = redactor.redact("Failed via $input today")
+            kotlin.test.assertEquals("Failed via $expected today", actual, "input=$input")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
+
+    @Test
     fun handlesUnclosedQuotedApostropheInputsInLinearTime() {
         val redactor = SensitiveTextRedactor(emptyList())
         val adversarialInputs =

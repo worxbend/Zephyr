@@ -15,8 +15,10 @@ import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
 import kotlin.io.path.readText
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -138,10 +140,16 @@ class JvmDiagnosticsExporterTest {
                     )
 
                 val result = exporter.export(snapshot)
-                val report =
+                val exportedPath =
                     java.nio.file.Path
                         .of(result.path)
-                        .readText()
+                if (Files.getFileStore(exportedPath).supportsFileAttributeView("posix")) {
+                    assertEquals(
+                        setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                        Files.getPosixFilePermissions(exportedPath),
+                    )
+                }
+                val report = exportedPath.readText()
 
                 assertTrue(report.contains("Zephyr Support Bundle"))
                 assertTrue(report.contains("Integrity"))

@@ -77,6 +77,7 @@ internal fun GlobalSearchDialog(
     var selectedIndex by remember(query, mode) { mutableIntStateOf(0) }
     val clampedSelectedIndex = selectedIndex.coerceIn(0, (results.size - 1).coerceAtLeast(0))
     val focusRequester = remember { FocusRequester() }
+    var clearSearchFocused by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val metrics = LocalZephyrMetrics.current
 
@@ -138,7 +139,7 @@ internal fun GlobalSearchDialog(
                                     true
                                 }
 
-                                event.key == Key.Enter || event.key == Key.NumPadEnter -> {
+                                (event.key == Key.Enter || event.key == Key.NumPadEnter) && !clearSearchFocused -> {
                                     val targetIndex = selectedIndex.coerceIn(0, (results.size - 1).coerceAtLeast(0))
                                     results.getOrNull(targetIndex)?.let { onSelect(it.target) }
                                     true
@@ -177,11 +178,16 @@ internal fun GlobalSearchDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    ZephyrKeycap("Esc")
+                    ZephyrKeycap(ZephyrShortcutKeys.ESCAPE)
                 }
                 SearchField(
                     value = query,
-                    onValueChange = { query = it },
+                    onValueChange = { next ->
+                        query = next
+                        if (next.isEmpty() && clearSearchFocused) {
+                            focusRequester.requestFocus()
+                        }
+                    },
                     placeholder =
                         if (mode == SearchOverlayMode.CommandPalette) {
                             "Search commands and destinations"
@@ -189,6 +195,7 @@ internal fun GlobalSearchDialog(
                             "Candidates, versions, settings, and actions"
                         },
                     modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
+                    onClearFocusChanged = { clearSearchFocused = it },
                 )
                 Text(
                     if (query.isBlank()) {
@@ -244,9 +251,9 @@ internal fun GlobalSearchDialog(
                 Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)))
                 Text(
                     if (mode == SearchOverlayMode.CommandPalette) {
-                        "↑↓ Move  •  Enter Run  •  Esc Close"
+                        "↑↓ Move  •  Enter Run  •  ${ZephyrShortcutKeys.GLOBAL_SEARCH} Search  •  ${ZephyrShortcutKeys.ESCAPE} Close"
                     } else {
-                        "↑↓ Move  •  Enter Open  •  Ctrl/⌘ Shift P Commands  •  Esc Close"
+                        "↑↓ Move  •  Enter Open  •  ${ZephyrShortcutKeys.COMMAND_PALETTE} Commands  •  ${ZephyrShortcutKeys.ESCAPE} Close"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

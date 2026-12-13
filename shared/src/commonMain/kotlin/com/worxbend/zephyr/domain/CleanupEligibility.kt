@@ -29,10 +29,12 @@ fun cleanupEligibility(
     val eligible = mutableListOf<String>()
     val blocked = linkedMapOf<String, CleanupBlockReason>()
     val installedByVersion = candidate.installedVersions.associateBy(CandidateVersion::version)
+    val candidateValid = isValidSdkmanCandidateName(candidate.name)
     for (version in candidate.localOnlyVersions.distinct()) {
         val installed = installedByVersion[version]
         val reason =
             when {
+                !candidateValid || !isValidSdkmanVersion(version) -> CleanupBlockReason.NotInstalledLocalOnly
                 !evidenceTrusted || candidate.remoteEvidence != RemoteEvidenceState.LiveComplete -> CleanupBlockReason.Unverified
                 version == candidate.defaultVersion || installed?.isDefault == true -> CleanupBlockReason.Default
                 protectedVersions.containsTarget(candidate.name, version) -> CleanupBlockReason.Protected

@@ -60,12 +60,12 @@ val jvmCoverageReport by tasks.registering(JacocoReport::class) {
 
 tasks.named("check") { dependsOn(jvmCoverageReport) }
 
-val testCompilation =
-    kotlin.targets
-        .getByName("jvm")
-        .compilations
-        .getByName("test")
 tasks.register<JavaExec>("performanceProbe") {
+    val testCompilation =
+        kotlin.targets
+            .getByName("jvm")
+            .compilations
+            .getByName("test")
     val performanceTemp = layout.buildDirectory.dir("tmp/performanceProbe")
     group = "verification"
     description = "Report synthetic filtering, search, bounded-read, and inventory baselines without timing gates."

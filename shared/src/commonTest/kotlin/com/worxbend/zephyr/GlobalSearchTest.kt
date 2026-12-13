@@ -90,8 +90,16 @@ class GlobalSearchTest {
         assertTrue(commands.all { it.kind == GlobalSearchKind.Action || it.kind == GlobalSearchKind.Page })
         assertTrue(commands.none { it.kind == GlobalSearchKind.Candidate || it.kind == GlobalSearchKind.Version })
         assertEquals(
-            "Ctrl/⌘ Shift R",
+            ZephyrShortcutKeys.REFRESH_INSTALLED,
             commands.single { it.title == "Refresh installed state" }.shortcut,
+        )
+        assertEquals(
+            ZephyrShortcutKeys.UPDATE_CENTER,
+            commands.single { it.title == "Update Center" }.shortcut,
+        )
+        assertEquals(
+            ZephyrShortcutKeys.TASK_CENTER,
+            commands.single { it.title == "Task Center" }.shortcut,
         )
     }
 

@@ -139,8 +139,8 @@ internal fun EnvironmentSnapshotScreen(
                 enabled = !busy && current.candidates.isNotEmpty(),
             )
         }
-        message?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        message?.let { InlineFeedbackText(message = it, tone = InlineFeedbackTone.Accent) }
+        error?.let { InlineFeedbackText(message = it, isError = true) }
         restoreSnapshot?.let {
             ZephyrPanel(Modifier.fillMaxWidth()) {
                 Column(

@@ -4,6 +4,9 @@ import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.portablePreferences
 import com.worxbend.zephyr.storage.UserDocumentFiles
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
@@ -100,6 +103,57 @@ class JvmDocumentWorkflowsTest {
                     assertFailsWith<java.io.IOException> { workflow.write() }
                     assertEquals("previous bytes", Files.readString(path), workflow.name)
                     Files.list(root).use { assertEquals(listOf(path), it.toList()) }
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun cancellationDuringSaveDialogStopsBeforeOverwriteConfirmationOrWrite() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-document-cancel-save-")
+            try {
+                val path = root.resolve(".sdkmanrc")
+                Files.writeString(path, "previous bytes")
+                val services =
+                    listOf<Pair<String, suspend (DocumentDialogs) -> Any?>>(
+                        "snapshot" to { dialogs -> JvmEnvironmentSnapshotService(dialogs).chooseAndWrite(snapshot) },
+                        "preferences" to { dialogs -> JvmPortablePreferencesService(dialogs).chooseAndWrite(preferences) },
+                    )
+                for ((name, writeAction) in services) {
+                    val dialogEntered = CompletableDeferred<Unit>()
+                    val releaseDialog = CompletableDeferred<Unit>()
+                    var confirmations = 0
+                    val dialogs =
+                        object : DocumentDialogs {
+                            override fun chooseOpen(
+                                title: String,
+                                extension: String,
+                            ): Path? = null
+
+                            override fun chooseSave(
+                                title: String,
+                                suggestedName: String,
+                                extension: String,
+                            ): Path {
+                                dialogEntered.complete(Unit)
+                                runBlocking { releaseDialog.await() }
+                                return path
+                            }
+
+                            override fun confirmOverwrite(path: Path): Boolean {
+                                confirmations++
+                                return true
+                            }
+                        }
+                    val deferred = async { writeAction(dialogs) }
+                    dialogEntered.await()
+                    deferred.cancel()
+                    releaseDialog.complete(Unit)
+                    assertFailsWith<CancellationException>(name) { deferred.await() }
+                    assertEquals(0, confirmations, "$name should not prompt overwrite after cancellation")
+                    assertEquals("previous bytes", Files.readString(path), name)
                 }
             } finally {
                 root.toFile().deleteRecursively()

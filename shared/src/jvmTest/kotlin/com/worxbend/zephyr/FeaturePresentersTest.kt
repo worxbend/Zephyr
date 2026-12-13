@@ -198,4 +198,60 @@ class FeaturePresentersTest {
             assertEquals(null, presenter.state.value.error)
             presenter.close()
         }
+
+    @Test
+    fun preDispatchCancellationClearsBusyFlagsAcrossFeaturePresenters() =
+        runTest {
+            val ports = MemoryRouteServices()
+            var proxyLoads = 0
+            ports.proxyLoad = {
+                proxyLoads++
+                ports.configuration
+            }
+
+            val settings = SettingsPresenter(ports.proxy, ports.sdkmanHome, ports.preferences, backgroundScope)
+            assertTrue(settings.state.value.busy)
+            settings.close()
+
+            val snapshotImport = EnvironmentSnapshotPresenter(ports.snapshots, backgroundScope)
+            snapshotImport.importRestore()
+            assertTrue(snapshotImport.state.value.choosing)
+            snapshotImport.close()
+
+            val snapshotExport = EnvironmentSnapshotPresenter(ports.snapshots, backgroundScope)
+            snapshotExport.export()
+            assertTrue(snapshotExport.state.value.exporting)
+            snapshotExport.close()
+
+            val toolchain = ProjectToolchainPresenter(ports.projects, backgroundScope)
+            toolchain.chooseDocument()
+            assertTrue(toolchain.state.value.busy)
+            toolchain.close()
+
+            val workspaces = ProjectWorkspacesPresenter(ports.projects, ports.terminal, backgroundScope)
+            workspaces.refresh(listOf(ProjectWorkspaceReference("demo", "demo.sdkmanrc")))
+            assertTrue(workspaces.state.value.loading)
+            workspaces.close()
+
+            runCurrent()
+
+            assertEquals(0, proxyLoads)
+            assertEquals(0, ports.projectChooseCount)
+            assertTrue(ports.snapshotWrites.isEmpty())
+            assertFalse(settings.state.value.busy)
+            assertFalse(snapshotImport.state.value.choosing)
+            assertFalse(snapshotImport.state.value.exporting)
+            assertFalse(snapshotExport.state.value.exporting)
+            assertFalse(toolchain.state.value.busy)
+            assertFalse(workspaces.state.value.loading)
+
+            snapshotImport.importRestore()
+            snapshotExport.export()
+            toolchain.export(ports.project.targets)
+            workspaces.refresh(listOf(ProjectWorkspaceReference("demo", "demo.sdkmanrc")))
+            assertFalse(snapshotImport.state.value.choosing)
+            assertFalse(snapshotExport.state.value.exporting)
+            assertFalse(toolchain.state.value.busy)
+            assertFalse(workspaces.state.value.loading)
+        }
 }

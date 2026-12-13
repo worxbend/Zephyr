@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.logging.registerLogSensitivePathsProvider
 import com.worxbend.zephyr.sdkman.ApacheCommonsSdkmanCommandRunner
 import com.worxbend.zephyr.sdkman.JvmCandidateMetadataCacheStore
 import com.worxbend.zephyr.sdkman.JvmSdkmanRepository
@@ -17,19 +18,52 @@ fun createSdkmanRepository(
     proxyConfigurationService: ProxyConfigurationService,
     sdkmanHomeConfigurationService: SdkmanHomeConfigurationService,
 ): SdkmanRepository {
-    val jvmProxy =
-        requireNotNull(proxyConfigurationService as? JvmProxyConfigurationService) {
-            "JVM SDKMAN repository requires a JVM proxy configuration service created by createProxyConfigurationService()."
+    val proxyEnvironmentProvider =
+        requireNotNull(proxyConfigurationService as? ProxyEnvironmentProvider) {
+            "JVM SDKMAN repository requires a ProxyConfigurationService implementing ProxyEnvironmentProvider."
         }
-    val jvmSdkmanHome =
-        requireNotNull(sdkmanHomeConfigurationService as? JvmSdkmanHomeConfigurationService) {
-            "JVM SDKMAN repository requires a JVM SDKMAN home configuration service created by createSdkmanHomeConfigurationService()."
+    val sdkmanHomePathResolver =
+        requireNotNull(sdkmanHomeConfigurationService as? SdkmanHomePathResolver) {
+            "JVM SDKMAN repository requires an SdkmanHomeConfigurationService implementing SdkmanHomePathResolver."
         }
-    return JvmSdkmanRepository(
+    return createSdkmanRepository(
+        proxyEnvironmentProvider = proxyEnvironmentProvider,
+        sdkmanHomePathResolver = sdkmanHomePathResolver,
+    )
+}
+
+fun createSdkmanRepository(
+    proxyEnvironmentProvider: ProxyEnvironmentProvider,
+    sdkmanHomePathResolver: SdkmanHomePathResolver,
+): SdkmanRepository =
+    JvmSdkmanRepository(
         fileSystem = FileSystem.SYSTEM,
-        sdkmanHomeResolver = { jvmSdkmanHome.resolveHome().toString().toPath() },
+        sdkmanHomeResolver = { sdkmanHomePathResolver.resolveHome().toString().toPath() },
         protectedVersionStore = PreferencesProtectedVersionStore(),
         candidateCacheStore = JvmCandidateMetadataCacheStore(),
-        commandRunnerFactory = { home -> ApacheCommonsSdkmanCommandRunner(home, jvmProxy::environment) },
+        commandRunnerFactory = { home -> ApacheCommonsSdkmanCommandRunner(home, proxyEnvironmentProvider::environment) },
     )
+
+fun createOperationJournalExporter(sdkmanHomePathResolver: SdkmanHomePathResolver): OperationJournalExporter =
+    JvmOperationJournalExporter(
+        sensitivePaths = { defaultSensitiveExportPaths(sdkmanHomePathResolver) },
+    )
+
+fun createDiagnosticsExporter(sdkmanHomePathResolver: SdkmanHomePathResolver): DiagnosticsExporter =
+    JvmDiagnosticsExporter(
+        sensitivePaths = { defaultSensitiveExportPaths(sdkmanHomePathResolver) },
+    )
+
+fun createOperationStore(sdkmanHomePathResolver: SdkmanHomePathResolver): OperationStore =
+    JvmOperationStore(
+        sensitivePaths = { defaultSensitiveExportPaths(sdkmanHomePathResolver) },
+    )
+
+fun createActivityStore(sdkmanHomePathResolver: SdkmanHomePathResolver): ActivityStore =
+    JvmActivityStore(
+        sensitivePaths = { defaultSensitiveExportPaths(sdkmanHomePathResolver) },
+    )
+
+fun configureSensitiveLogPaths(sdkmanHomePathResolver: SdkmanHomePathResolver) {
+    registerLogSensitivePathsProvider { defaultSensitiveExportPaths(sdkmanHomePathResolver) }
 }

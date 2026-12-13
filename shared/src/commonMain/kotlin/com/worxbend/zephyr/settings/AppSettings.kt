@@ -42,7 +42,13 @@ data class LocalOnlyObservation(
     val candidate: String,
     val version: String,
     val firstSeenEpochMillis: Long,
-)
+) {
+    init {
+        require(candidate.isNotBlank()) { "Observation candidate must not be blank." }
+        require(version.isNotBlank()) { "Observation version must not be blank." }
+        require(firstSeenEpochMillis >= 0) { "Observation time must not be negative." }
+    }
+}
 
 fun AppSettings.reconcileLocalOnlyObservations(
     current: Set<ProtectedVersion>,
@@ -54,12 +60,19 @@ fun AppSettings.reconcileLocalOnlyObservations(
     }
     require(nowEpochMillis >= 0) { "Observation time must not be negative." }
     require(current.all { it.candidate in verifiedCandidates }) { "Observations require verified candidate evidence." }
-    val existing = localOnlyObservations.associateBy { it.candidate to it.version }
+    val earliestByTarget = linkedMapOf<Pair<String, String>, LocalOnlyObservation>()
+    for (observation in localOnlyObservations) {
+        val key = observation.candidate to observation.version
+        val prior = earliestByTarget[key]
+        if (prior == null || observation.firstSeenEpochMillis < prior.firstSeenEpochMillis) {
+            earliestByTarget[key] = observation
+        }
+    }
     // An empty or failed audit is not evidence of removal. Replace only verified candidates.
-    val preserved = localOnlyObservations.filter { it.candidate !in verifiedCandidates }
+    val preserved = earliestByTarget.values.filter { it.candidate !in verifiedCandidates }
     val observed =
         current.map { target ->
-            existing[target.candidate to target.version]
+            earliestByTarget[target.candidate to target.version]
                 ?: LocalOnlyObservation(target.candidate, target.version, nowEpochMillis)
         }
     val next =
@@ -69,11 +82,14 @@ fun AppSettings.reconcileLocalOnlyObservations(
 }
 
 fun AppSettings.reviewDueLocalOnly(nowEpochMillis: Long): Set<ProtectedVersion> {
+    require(nowEpochMillis >= 0) { "Observation time must not be negative." }
     val graceMillis = cleanupGracePeriod.graceMillis ?: return emptySet()
     return localOnlyObservations
         .asSequence()
-        .filter { nowEpochMillis - it.firstSeenEpochMillis >= graceMillis }
-        .filter { isValidSdkmanCandidateName(it.candidate) && isValidSdkmanVersion(it.version) }
+        .filter {
+            nowEpochMillis >= it.firstSeenEpochMillis &&
+                nowEpochMillis - it.firstSeenEpochMillis >= graceMillis
+        }.filter { isValidSdkmanCandidateName(it.candidate) && isValidSdkmanVersion(it.version) }
         .map { ProtectedVersion(it.candidate, it.version) }
         .toSet()
 }

@@ -19,12 +19,17 @@ import java.util.Base64
 import java.util.UUID
 import java.util.prefs.Preferences
 
+fun interface ProxyEnvironmentProvider {
+    fun environment(): Map<String, String>
+}
+
 /** Coordinates a single settings snapshot and identity-bound staged secrets. Not a cross-process transaction. */
 internal class JvmProxyConfigurationService(
     private val preferences: Preferences = Preferences.userNodeForPackage(JvmProxyConfigurationService::class.java),
     private val secrets: ProxySecretStore = SecretToolProxyStore(),
     private val lock: Mutex = Mutex(),
-) : ProxyConfigurationService {
+) : ProxyConfigurationService,
+    ProxyEnvironmentProvider {
     override suspend fun load(): ProxyConfiguration =
         withContext(Dispatchers.IO) {
             lock.withLock {
@@ -160,9 +165,15 @@ internal class JvmProxyConfigurationService(
 
     private fun persist(snapshot: Snapshot) {
         val encoded = encode(snapshot)
+        val priorEncoded = preferences.get(SNAPSHOT, null)
         preferences.put(SNAPSHOT, encoded)
-        preferences.flush()
-        check(preferences.get(SNAPSHOT, null) == encoded)
+        try {
+            preferences.flush()
+            check(preferences.get(SNAPSHOT, null) == encoded)
+        } catch (primaryFailure: Throwable) {
+            preferences.restoreKeyAfterFailure(SNAPSHOT, priorEncoded, primaryFailure)
+            throw primaryFailure
+        }
     }
 
     override suspend fun clearPassword(): ProxySaveResult =
@@ -218,7 +229,7 @@ internal class JvmProxyConfigurationService(
         }
 
     /** Synchronous factory callback stays source compatible, but backend work remains deadline-bound. */
-    internal fun environment(): Map<String, String> =
+    override fun environment(): Map<String, String> =
         runBlocking(Dispatchers.IO) {
             lock.withLock {
                 val snapshot = readSnapshot()
@@ -260,13 +271,21 @@ internal class JvmProxyConfigurationService(
         val encoded = preferences.get(SNAPSHOT, null)
         if (encoded == null) {
             // Legacy global vault entries have no trustworthy identity. Never attach them to these coordinates.
-            return Snapshot(
+            val legacyConfiguration =
                 ProxyConfiguration(
                     enabled = preferences.getBoolean("proxy-enabled", false),
                     host = preferences.get("proxy-host", ""),
                     port = preferences.getInt("proxy-port", 8080),
                     username = preferences.get("proxy-username", ""),
-                ),
+                )
+            val sanitizedConfiguration =
+                if (legacyConfiguration.validationError() == null) {
+                    legacyConfiguration
+                } else {
+                    ProxyConfiguration()
+                }
+            return Snapshot(
+                sanitizedConfiguration,
                 null,
                 if (preferences.get("proxy-host", null) != null) listOf(ProxyCredentialBinding.Legacy) else emptyList(),
             )
@@ -302,6 +321,9 @@ internal class JvmProxyConfigurationService(
     }
 
     private fun encode(snapshot: Snapshot): String {
+        check(snapshot.configuration.validationError() == null) {
+            "Cannot encode invalid proxy configuration snapshot."
+        }
         if (snapshot.pendingCleanup.size > MAX_PENDING_CLEANUP) {
             throw SnapshotStorageLimitException("Pending proxy credential cleanup count exceeds limit.")
         }

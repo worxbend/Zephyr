@@ -1,8 +1,10 @@
 package com.worxbend.zephyr.sdkman
 
-import kotlinx.coroutines.CancellationException
 import okio.FileSystem
 import okio.Path
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.nio.file.NoSuchFileException
 
 /** The configured home (including home aliases) is canonicalized once by the
  * repository. No symlink below that trust boundary is an installation ancestor.
@@ -13,48 +15,112 @@ internal class SdkmanFilesystemInspector(
     private val fileSystem: FileSystem,
     private val home: Path,
 ) {
-    fun safeRoot(): Boolean =
-        try {
-            fileSystem.canonicalize(home) == home && ordinaryDirectory(home / "candidates")
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Exception) {
-            false
+    fun safeRoot(): FilesystemInspection {
+        val canonicalHome =
+            try {
+                fileSystem.canonicalize(home)
+            } catch (exception: IOException) {
+                return if (exception.isMissingFileError()) {
+                    FilesystemInspection.Missing
+                } else {
+                    FilesystemInspection.IoError(exception)
+                }
+            }
+        if (canonicalHome != home) {
+            return FilesystemInspection.UnsafeSymlink
+        }
+        return inspectOrdinaryDirectory(home / "candidates")
+    }
+
+    fun safeCandidate(candidate: String): FilesystemInspection =
+        when (val root = safeRoot()) {
+            FilesystemInspection.Safe -> {
+                inspectCandidateDirectory(candidate)
+            }
+
+            FilesystemInspection.Missing,
+            FilesystemInspection.UnsafeSymlink,
+            FilesystemInspection.NotDirectory,
+            is FilesystemInspection.IoError,
+            -> {
+                root
+            }
         }
 
-    fun safeCandidate(candidate: String): Boolean =
-        try {
-            if (!safeRoot()) return false
-            val metadata = fileSystem.metadataOrNull(home / "candidates" / candidate)
-            metadata == null || (metadata.isDirectory && metadata.symlinkTarget == null)
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Exception) {
-            false
-        }
+    fun inspectCandidateDirectory(candidate: String): FilesystemInspection = inspectOrdinaryDirectory(home / "candidates" / candidate)
 
-    fun versionState(path: Path): PathPostcondition =
-        try {
-            val candidatePath = path.parent ?: return PathPostcondition.Indeterminate
-            if (candidatePath.parent != home / "candidates" || !safeCandidate(candidatePath.name)) {
+    fun versionState(path: Path): PathPostcondition {
+        val candidatePath = path.parent ?: return PathPostcondition.Indeterminate
+        if (candidatePath.parent != home / "candidates") {
+            return PathPostcondition.Indeterminate
+        }
+        if (safeRoot() != FilesystemInspection.Safe) {
+            return PathPostcondition.Indeterminate
+        }
+        when (inspectCandidateDirectory(candidatePath.name)) {
+            FilesystemInspection.Safe -> {}
+
+            FilesystemInspection.Missing -> {
+                return PathPostcondition.Unsatisfied
+            }
+
+            FilesystemInspection.UnsafeSymlink,
+            FilesystemInspection.NotDirectory,
+            is FilesystemInspection.IoError,
+            -> {
                 return PathPostcondition.Indeterminate
             }
-            val metadata = fileSystem.metadataOrNull(path) ?: return PathPostcondition.Unsatisfied
-            if (metadata.isDirectory && metadata.symlinkTarget == null) {
-                PathPostcondition.Satisfied
-            } else {
-                PathPostcondition.Indeterminate
-            }
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Exception) {
+        }
+        val metadata =
+            try {
+                fileSystem.metadataOrNull(path)
+            } catch (exception: IOException) {
+                return if (exception.isMissingFileError()) {
+                    PathPostcondition.Unsatisfied
+                } else {
+                    PathPostcondition.Indeterminate
+                }
+            } ?: return PathPostcondition.Unsatisfied
+        return if (metadata.isDirectory && metadata.symlinkTarget == null) {
+            PathPostcondition.Satisfied
+        } else {
             PathPostcondition.Indeterminate
         }
+    }
 
-    private fun ordinaryDirectory(path: Path): Boolean =
-        fileSystem.metadataOrNull(path)?.let {
-            it.isDirectory && it.symlinkTarget == null
-        } == true
+    private fun inspectOrdinaryDirectory(path: Path): FilesystemInspection {
+        val metadata =
+            try {
+                fileSystem.metadataOrNull(path)
+            } catch (exception: IOException) {
+                return if (exception.isMissingFileError()) {
+                    FilesystemInspection.Missing
+                } else {
+                    FilesystemInspection.IoError(exception)
+                }
+            } ?: return FilesystemInspection.Missing
+        return when {
+            metadata.symlinkTarget != null -> FilesystemInspection.UnsafeSymlink
+            !metadata.isDirectory -> FilesystemInspection.NotDirectory
+            else -> FilesystemInspection.Safe
+        }
+    }
 }
+
+internal sealed interface FilesystemInspection {
+    data object Safe : FilesystemInspection
+
+    data object Missing : FilesystemInspection
+
+    data object UnsafeSymlink : FilesystemInspection
+
+    data object NotDirectory : FilesystemInspection
+
+    data class IoError(
+        val cause: IOException,
+    ) : FilesystemInspection
+}
+
+internal fun IOException.isMissingFileError(): Boolean = this is NoSuchFileException || this is FileNotFoundException
 
 internal enum class PathPostcondition { Satisfied, Unsatisfied, Indeterminate }

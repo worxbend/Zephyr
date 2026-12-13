@@ -29,6 +29,59 @@ data class PlannedSdkmanCommand(
     }
 }
 
+internal sealed interface TypedSdkmanCommand {
+    data class Install(
+        val candidate: String,
+        val version: String,
+    ) : TypedSdkmanCommand
+
+    data class Uninstall(
+        val candidate: String,
+        val version: String,
+    ) : TypedSdkmanCommand
+
+    data class SetDefault(
+        val candidate: String,
+        val version: String,
+    ) : TypedSdkmanCommand
+
+    data object UpdateMetadata : TypedSdkmanCommand
+
+    data object SelfUpdate : TypedSdkmanCommand
+}
+
+internal fun PlannedSdkmanCommand.toTypedCommand(): TypedSdkmanCommand =
+    when (action) {
+        SdkmanCommandAction.Install -> {
+            TypedSdkmanCommand.Install(
+                candidate = requireNotNull(candidate) { "Install command is missing a candidate." },
+                version = requireNotNull(version) { "Install command is missing a version." },
+            )
+        }
+
+        SdkmanCommandAction.Uninstall -> {
+            TypedSdkmanCommand.Uninstall(
+                candidate = requireNotNull(candidate) { "Uninstall command is missing a candidate." },
+                version = requireNotNull(version) { "Uninstall command is missing a version." },
+            )
+        }
+
+        SdkmanCommandAction.SetDefault -> {
+            TypedSdkmanCommand.SetDefault(
+                candidate = requireNotNull(candidate) { "SetDefault command is missing a candidate." },
+                version = requireNotNull(version) { "SetDefault command is missing a version." },
+            )
+        }
+
+        SdkmanCommandAction.UpdateMetadata -> {
+            TypedSdkmanCommand.UpdateMetadata
+        }
+
+        SdkmanCommandAction.SelfUpdate -> {
+            TypedSdkmanCommand.SelfUpdate
+        }
+    }
+
 sealed interface SdkmanTransaction {
     val title: String
     val description: String

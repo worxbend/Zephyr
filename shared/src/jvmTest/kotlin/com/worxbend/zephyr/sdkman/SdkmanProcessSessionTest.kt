@@ -20,6 +20,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.stream.Stream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -288,7 +289,7 @@ class SdkmanProcessSessionTest {
                             ): Int {
                                 if (firstRead) {
                                     firstRead = false
-                                    Thread.sleep(25)
+                                    assertTrue(delegate.waitFor(5, TimeUnit.SECONDS))
                                 }
                                 val count = super.read(b, off, len)
                                 if (count < 0) reachedEof.set(true)
@@ -428,12 +429,186 @@ class SdkmanProcessSessionTest {
             }
         }
 
+    @Test
+    fun launchTransitionIsAtomicAcrossHealthyLaunchAndCheckedLaunchFailure() =
+        runBlocking {
+            repeat(50) { iteration ->
+                val expected = "atomic-launch-$iteration"
+                val result =
+                    SdkmanProcessSession { builder ->
+                        Thread.yield()
+                        builder.start()
+                    }.execute(listOf("/bin/bash", "-c", "printf '%s' '$expected'"), emptyMap(), 5.seconds)
+                assertEquals(0, result.exitCode, "Iteration $iteration failed: ${result.stderr}")
+                assertFalse(result.timedOut)
+                assertEquals(expected, result.stdout)
+            }
+
+            val started = System.nanoTime()
+            val failureResult =
+                SdkmanProcessSession {
+                    throw IOException("simulated launch failure")
+                }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 5.seconds)
+            val elapsedMillis = (System.nanoTime() - started) / 1_000_000L
+
+            assertEquals(-1, failureResult.exitCode)
+            assertFalse(failureResult.timedOut)
+            assertTrue(failureResult.stderr.contains("Command could not be launched or completed."))
+            assertTrue(elapsedMillis < 2_000L, "Checked launch failure should complete promptly: $elapsedMillis ms")
+        }
+
+    @Test
+    fun supervisorExclusivelyOwnsTerminationAndPreservesObservedDescendantsAfterPublish() =
+        runBlocking {
+            val enteredStdinClose = CountDownLatch(1)
+            val releaseStdinClose = CountDownLatch(1)
+            val stdinCloseFinished = CountDownLatch(1)
+            val descendantObserved = CountDownLatch(1)
+            val descendantDestroyed = CountDownLatch(1)
+            val supervisorEnteredWait = CountDownLatch(1)
+            val releaseSupervisorWait = CountDownLatch(1)
+            val supervisorReleasingToFinally = AtomicBoolean(false)
+            val leaderDestroyedBeforeSupervisorFinally = AtomicBoolean(false)
+            val launched = AtomicReference<Process?>()
+
+            val session =
+                SdkmanProcessSession(isolatedGroup = false) { builder ->
+                    val delegate = builder.start()
+                    val firstStdinClose = AtomicBoolean(true)
+                    val firstWaitFor = AtomicBoolean(true)
+                    val trackedDescendant = TrackingDescendantHandle(delegate.toHandle(), descendantDestroyed)
+                    val parentHandle =
+                        OneShotDescendantProcessHandle(
+                            delegate = delegate.toHandle(),
+                            descendant = trackedDescendant,
+                            descendantObserved = descendantObserved,
+                            onDestroy = {
+                                if (!supervisorReleasingToFinally.get()) {
+                                    leaderDestroyedBeforeSupervisorFinally.set(true)
+                                }
+                            },
+                        )
+                    val gatedStdin =
+                        object : OutputStream() {
+                            override fun write(b: Int) = delegate.outputStream.write(b)
+
+                            override fun close() {
+                                if (firstStdinClose.compareAndSet(true, false)) {
+                                    enteredStdinClose.countDown()
+                                    check(releaseStdinClose.await(5, TimeUnit.SECONDS))
+                                    try {
+                                        delegate.outputStream.close()
+                                    } finally {
+                                        stdinCloseFinished.countDown()
+                                    }
+                                } else {
+                                    delegate.outputStream.close()
+                                }
+                            }
+                        }
+                    SpyProcess(
+                        delegate = delegate,
+                        customOutputStream = gatedStdin,
+                        customHandle = parentHandle,
+                        onWaitFor = { timeout, unit ->
+                            if (firstWaitFor.compareAndSet(true, false)) {
+                                supervisorEnteredWait.countDown()
+                                check(releaseSupervisorWait.await(5, TimeUnit.SECONDS))
+                                false
+                            } else {
+                                delegate.waitFor(timeout, unit)
+                            }
+                        },
+                    ).also { launched.set(it) }
+                }
+
+            val job =
+                async(Dispatchers.Default) {
+                    session.execute(listOf("/bin/bash", "-c", "sleep 30"), emptyMap(), 30.seconds)
+                }
+            try {
+                assertTrue(enteredStdinClose.await(5, TimeUnit.SECONDS), "Launch thread must publish Active and reach stdin close")
+                assertTrue(descendantObserved.await(5, TimeUnit.SECONDS), "Supervisor must snapshot descendants while active")
+                assertTrue(supervisorEnteredWait.await(5, TimeUnit.SECONDS), "Supervisor must be active in wait loop")
+
+                job.cancel()
+                releaseStdinClose.countDown()
+                assertTrue(stdinCloseFinished.await(5, TimeUnit.SECONDS), "Launch thread must finish stdin close after cancel")
+
+                supervisorReleasingToFinally.set(true)
+                releaseSupervisorWait.countDown()
+                withTimeout(5.seconds) { job.join() }
+
+                assertTrue(job.isCancelled)
+                assertFalse(
+                    leaderDestroyedBeforeSupervisorFinally.get(),
+                    "Launch thread must not terminate an already-published Active process",
+                )
+                assertTrue(
+                    descendantDestroyed.await(5, TimeUnit.SECONDS),
+                    "Supervisor finally block must terminate observed descendants",
+                )
+            } finally {
+                releaseStdinClose.countDown()
+                releaseSupervisorWait.countDown()
+                launched.get()?.destroyForcibly()
+                job.cancelAndJoin()
+            }
+        }
+
+    private class TrackingDescendantHandle(
+        private val delegate: ProcessHandle,
+        private val destroyed: CountDownLatch,
+    ) : ProcessHandle by delegate {
+        override fun isAlive(): Boolean = destroyed.count > 0L
+
+        override fun destroy(): Boolean {
+            destroyed.countDown()
+            return true
+        }
+
+        override fun destroyForcibly(): Boolean {
+            destroyed.countDown()
+            return true
+        }
+    }
+
+    private class OneShotDescendantProcessHandle(
+        private val delegate: ProcessHandle,
+        private val descendant: ProcessHandle,
+        private val descendantObserved: CountDownLatch,
+        private val onDestroy: () -> Unit,
+    ) : ProcessHandle by delegate {
+        private val firstSnapshot = AtomicBoolean(true)
+
+        override fun descendants(): Stream<ProcessHandle> =
+            if (firstSnapshot.compareAndSet(true, false)) {
+                descendantObserved.countDown()
+                Stream.of(descendant)
+            } else {
+                Stream.empty()
+            }
+
+        override fun destroy(): Boolean {
+            onDestroy()
+            return delegate.destroy()
+        }
+
+        override fun destroyForcibly(): Boolean {
+            onDestroy()
+            return delegate.destroyForcibly()
+        }
+    }
+
     private class SpyProcess(
         private val delegate: Process,
+        private val customOutputStream: OutputStream = delegate.outputStream,
         private val customInputStream: InputStream = delegate.inputStream,
         private val customErrorStream: InputStream = delegate.errorStream,
+        private val customHandle: ProcessHandle = delegate.toHandle(),
+        private val onWaitFor: ((Long, TimeUnit) -> Boolean)? = null,
     ) : Process() {
-        override fun getOutputStream(): OutputStream = delegate.outputStream
+        override fun getOutputStream(): OutputStream = customOutputStream
 
         override fun getInputStream(): InputStream = customInputStream
 
@@ -444,7 +619,7 @@ class SdkmanProcessSessionTest {
         override fun waitFor(
             timeout: Long,
             unit: TimeUnit,
-        ): Boolean = delegate.waitFor(timeout, unit)
+        ): Boolean = onWaitFor?.invoke(timeout, unit) ?: delegate.waitFor(timeout, unit)
 
         override fun exitValue(): Int = delegate.exitValue()
 
@@ -456,6 +631,6 @@ class SdkmanProcessSessionTest {
 
         override fun pid(): Long = delegate.pid()
 
-        override fun toHandle(): ProcessHandle = delegate.toHandle()
+        override fun toHandle(): ProcessHandle = customHandle
     }
 }
