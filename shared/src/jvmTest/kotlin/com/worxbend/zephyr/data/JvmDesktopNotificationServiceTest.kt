@@ -2,6 +2,8 @@ package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.RecordingDispatcher
 import com.worxbend.zephyr.awaitFile
+import com.worxbend.zephyr.testScratchDirectory
+import com.worxbend.zephyr.writeScratchExecutable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -25,8 +27,7 @@ class JvmDesktopNotificationServiceTest {
     @Test
     fun passesArgumentsWithoutShellInterpolation() =
         runBlocking {
-            val scratch = Path.of(System.getenv("TMPDIR") ?: System.getProperty("java.io.tmpdir"))
-            val directory = Files.createTempDirectory(scratch, "zephyr-notify-shell-test-")
+            val directory = testScratchDirectory("zephyr-notify-shell-test-")
             try {
                 val marker = directory.resolve("injected-marker")
                 val title = "Update; touch ${marker.toAbsolutePath()}"
@@ -45,8 +46,7 @@ class JvmDesktopNotificationServiceTest {
     @Test
     fun insertsOptionTerminatorBeforeTitleAndMessage() =
         runBlocking {
-            val scratch = Path.of(System.getenv("TMPDIR") ?: System.getProperty("java.io.tmpdir"))
-            val directory = Files.createTempDirectory(scratch, "zephyr-notify-test-")
+            val directory = testScratchDirectory("zephyr-notify-test-")
             try {
                 val args = captureNotifierArguments(directory, "--urgency=critical", "--expire-time=0")
                 assertEquals(
@@ -65,14 +65,13 @@ class JvmDesktopNotificationServiceTest {
     ): List<String> {
         val argsFile = directory.resolve("args.txt")
         val argsTempFile = directory.resolve("args.txt.tmp")
-        val notifier = directory.resolve("notify-send-fixture")
-        Files.writeString(
-            notifier,
-            "#!/bin/sh\n" +
+        val notifier =
+            writeScratchExecutable(
+                directory,
+                "notify-send-fixture",
                 "printf '%s\\n' \"\$@\" > \"${argsTempFile.toAbsolutePath()}\" && " +
-                "mv \"${argsTempFile.toAbsolutePath()}\" \"${argsFile.toAbsolutePath()}\"\n",
-        )
-        check(notifier.toFile().setExecutable(true))
+                    "mv \"${argsTempFile.toAbsolutePath()}\" \"${argsFile.toAbsolutePath()}\"",
+            )
 
         val service = JvmDesktopNotificationService(notifier.toFile())
         assertTrue(service.show(title, message))
@@ -83,12 +82,9 @@ class JvmDesktopNotificationServiceTest {
     @Test
     fun showAsyncDispatchesViaInjectedIoDispatcher() =
         runTest {
-            val scratch = Path.of(System.getenv("TMPDIR") ?: System.getProperty("java.io.tmpdir"))
-            val directory = Files.createTempDirectory(scratch, "zephyr-notify-async-test-")
+            val directory = testScratchDirectory("zephyr-notify-async-test-")
             try {
-                val notifier = directory.resolve("notify-send-fixture")
-                Files.writeString(notifier, "#!/bin/sh\nexit 0\n")
-                check(notifier.toFile().setExecutable(true))
+                val notifier = writeScratchExecutable(directory, "notify-send-fixture", "exit 0")
 
                 val ioDispatcher = RecordingDispatcher(StandardTestDispatcher(testScheduler))
                 val service =

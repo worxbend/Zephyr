@@ -1,16 +1,12 @@
 package com.worxbend.zephyr.data
 
-import java.nio.file.Files
+import com.worxbend.zephyr.testScratchDirectory
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-internal fun operationTestDirectory(prefix: String): Path =
-    Files.createTempDirectory(
-        Path.of(requireNotNull(System.getenv("TMPDIR")) { "Tests require the configured scratch directory." }),
-        prefix,
-    )
+internal fun operationTestDirectory(prefix: String): Path = testScratchDirectory(prefix)
 
 // Synthetic fixtures shared by direct, persisted-ledger, CSV and support-bundle regressions.
 internal val sensitivePathBoundaryFixtures =

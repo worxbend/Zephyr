@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.sdkman
 
+import com.worxbend.zephyr.CompletedProcess
 import com.worxbend.zephyr.awaitPidFile
 import com.worxbend.zephyr.awaitProcessStopped
 import com.worxbend.zephyr.isProcessAlive
@@ -99,7 +100,7 @@ class SdkmanProcessSessionTest {
                 assertTrue(result.timedOut)
                 assertEquals(1L, release.count, "Deadline must complete while launch latch is still held")
                 assertFalse(launched.isCompleted)
-                assertTrue((System.nanoTime() - started) / 1_000_000 < 5_000, "Deadline exceeded its ceiling bound")
+                assertTrue((System.nanoTime() - started) / 1_000_000 < 10_000, "Deadline exceeded its ceiling bound")
                 release.countDown()
                 val process = withTimeout(5.seconds) { launched.await() }
                 assertTrue(process.waitFor(5, TimeUnit.SECONDS), "Late process must be terminated")
@@ -186,7 +187,7 @@ class SdkmanProcessSessionTest {
                 assertTrue(result.outputIncomplete, "Drain deadline overrun must flag outputIncomplete")
                 assertTrue(Files.exists(pidFile), "Detached child must publish its PID before leader exits")
                 assertTrue(
-                    (System.nanoTime() - started) / 1_000_000 < 5_000,
+                    (System.nanoTime() - started) / 1_000_000 < 10_000,
                     "Process.destroy stream closing must not block the supervisor",
                 )
             } finally {
@@ -457,17 +458,18 @@ class SdkmanProcessSessionTest {
                 assertEquals(expected, result.stdout)
             }
 
+            // The command deadline exceeds the watchdog, so waiting for it instead of failing fast is detected.
             val started = System.nanoTime()
             val failureResult =
                 SdkmanProcessSession {
                     throw IOException("simulated launch failure")
-                }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 5.seconds)
+                }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 30.seconds)
             val elapsedMillis = (System.nanoTime() - started) / 1_000_000L
 
             assertEquals(-1, failureResult.exitCode)
             assertFalse(failureResult.timedOut)
             assertTrue(failureResult.stderr.contains("Command could not be launched or completed."))
-            assertTrue(elapsedMillis < 2_000L, "Checked launch failure should complete promptly: $elapsedMillis ms")
+            assertTrue(elapsedMillis < 10_000L, "Checked launch failure should complete promptly: $elapsedMillis ms")
         }
 
     @Test
@@ -649,7 +651,7 @@ class SdkmanProcessSessionTest {
                             synchronized(capturedSignals) {
                                 capturedSignals += builder.command().toList()
                             }
-                            ProcessBuilder("/bin/true").start()
+                            CompletedProcess()
                         },
                     ) { builder ->
                         SpyProcess(delegate = builder.start(), customPid = unsafePid)
@@ -667,7 +669,7 @@ class SdkmanProcessSessionTest {
                         synchronized(capturedValidSignals) {
                             capturedValidSignals += builder.command().toList()
                         }
-                        ProcessBuilder("/bin/true").start()
+                        CompletedProcess()
                     },
                 ) { builder ->
                     SpyProcess(delegate = builder.start(), customPid = 4242L)

@@ -181,10 +181,14 @@ SDKMAN/JVM services. Their Gradle scratch roots are
 `build/architecture-tests/scratch`, `build/site-builder-tests/scratch`, and
 `build/dependency-audit-tests/scratch`.
 
-`shared` JVM tests redirect Java preferences to `shared/build/test-preferences`
-and both `java.io.tmpdir` and `TMPDIR` to `shared/build/test-fixtures`. A caller
-need not supply an ambient `TMPDIR`. Explicit shell/process
-fixtures must also use isolated temporary roots and fake SDKMAN homes; those
+`shared` JVM tests redirect Java preferences to `shared/build/test-preferences/<task>`
+and both `java.io.tmpdir` and `TMPDIR` to `shared/build/test-fixtures/<task>`
+(`jvmTest` for the shared suite). These roots are internal task inputs, so cache
+keys stay relocatable. A caller need not supply an ambient `TMPDIR`: jvmTest
+`JvmTestFixtures.kt` resolves scratch directories as `TMPDIR`, `RUNNER_TEMP`,
+then `java.io.tmpdir`, so IDE and Gradle runs agree. Explicit shell/process
+fixtures use its scratch scripts with recorded-PID cleanup, in-memory exited
+processes instead of host binaries such as `/bin/true`, and fake SDKMAN homes; those
 properties do not sandbox arbitrary scripts or Secret Service calls. Retain
 warnings-as-errors, strict dependency verification, CodeQL and separate native
 packaging gates. Application race tests use injected dispatchers and
@@ -242,10 +246,12 @@ The serialized integration check executed root architecture tasks and
 shared/desktop checks with
 `env -u TMPDIR ./gradlew check :desktopApp:createDistributable --rerun-tasks --console=plain`.
 Packaging contract checks separately passed **42 tests** (13 release,
-14 Flatpak, 15 Snap). After the feature-package alignment, root
-`./gradlew check` JUnit XML reports **781 Kotlin/Compose tests in 90 suites**,
-zero failures, errors or skips. The checker has **40 passing synthetic tests**
-and scans **101 production commonMain files with zero violations**.
+14 Flatpak, 15 Snap). After the feature-package alignment and test-placement
+cleanup, root `./gradlew check` JUnit XML reports **788 Kotlin/Compose tests in
+91 suites** (`shared`: 263 commonTest tests in 47 suites and 522 jvmTest tests
+in 43 suites; `desktopApp`: 3 tests in 1 suite), zero failures, errors or skips.
+The checker has **40 passing synthetic tests** and scans **101 production
+commonMain files with zero violations**.
 
 Desktop `Main.kt` constructs every production port and one `AppRuntime` before
 composition. It provides `LocalAppServices` and invokes injected `App`.
@@ -255,8 +261,10 @@ persistence, then drains settings. Only acknowledged success exits normally.
 Failed/timeout results retain an explicit retry and an unconfirmed-exit choice.
 `AppRuntimeTest`, `AppShutdownCoordinatorTest`, `AppShutdownScreenTest` and
 `AppPolicyCoordinatorTest` cover memory-only saved/failure/timeout behavior,
-policy shutdown and blocked settings hydration. `desktopApp:test` remains
-NO-SOURCE: desktop compilation is verified, not a native whole-window E2E run.
+policy shutdown and blocked settings hydration. `desktopApp:test`
+(`MainRuntimeTest`) assembles `createRuntime()` from memory-only adapters and
+checks partial-assembly rollback with suppressed close failures; it is not a
+native whole-window E2E run.
 
 Independent review found and fixed three follow-up gaps before the final run:
 old audits could resurrect invalidated findings, indeterminate-only history

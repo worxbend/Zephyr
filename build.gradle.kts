@@ -64,12 +64,14 @@ val dependencyAuditTest =
         scratchPath = "dependency-audit-tests/scratch",
     )
 
-val ktlint by configurations.creating {
-    isCanBeConsumed = false
-    isCanBeResolved = true
-    isTransitive = false
-}
-dependencies.add(ktlint.name, "com.pinterest.ktlint:ktlint-cli:1.8.0:all")
+// Role-based configurations: ktlintTool only declares the pinned CLI, ktlint only resolves it.
+val ktlintTool = configurations.dependencyScope("ktlintTool")
+val ktlint =
+    configurations.resolvable("ktlint") {
+        extendsFrom(ktlintTool.get())
+        isTransitive = false
+    }
+dependencies.add(ktlintTool.name, "com.pinterest.ktlint:ktlint-cli:1.8.0:all")
 
 val ktlintTargetGlobs =
     listOf(
@@ -83,7 +85,7 @@ val ktlintTargetGlobs =
 val kotlinFormatCheck by tasks.registering(JavaExec::class) {
     group = "verification"
     description = "Checks all Kotlin sources and build scripts with pinned, Compose-aware ktlint."
-    classpath = ktlint
+    classpath = files(ktlint)
     mainClass.set("com.pinterest.ktlint.Main")
     workingDir(rootDir)
     args(listOf("--reporter=plain") + ktlintTargetGlobs)
@@ -92,7 +94,7 @@ val kotlinFormatCheck by tasks.registering(JavaExec::class) {
 val kotlinFormat by tasks.registering(JavaExec::class) {
     group = "formatting"
     description = "Formats Kotlin sources and build scripts; review this separately from behavioral changes."
-    classpath = ktlint
+    classpath = files(ktlint)
     mainClass.set("com.pinterest.ktlint.Main")
     workingDir(rootDir)
     args(listOf("--format") + ktlintTargetGlobs)

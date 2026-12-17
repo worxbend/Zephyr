@@ -9,7 +9,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
@@ -165,22 +164,5 @@ class PlatformJvmTest {
     private suspend fun withExecutable(
         body: String,
         test: suspend (Path) -> Unit,
-    ) {
-        val scratch = Path.of(System.getenv("TMPDIR") ?: System.getProperty("java.io.tmpdir"))
-        val directory = Files.createTempDirectory(scratch, "zephyr-gsettings-")
-        val executable = directory.resolve("gsettings-fixture")
-        Files.writeString(executable, "#!/bin/sh\n$body\n")
-        check(executable.toFile().setExecutable(true))
-        try {
-            test(executable)
-        } finally {
-            val pidFile = Path.of("$executable.pid")
-            if (Files.exists(pidFile)) {
-                Files.readString(pidFile).trim().toLongOrNull()?.let { pid ->
-                    ProcessHandle.of(pid).ifPresent { it.destroyForcibly() }
-                }
-            }
-            directory.toFile().deleteRecursively()
-        }
-    }
+    ) = withScratchExecutable("zephyr-gsettings-", "gsettings-fixture", body, test)
 }

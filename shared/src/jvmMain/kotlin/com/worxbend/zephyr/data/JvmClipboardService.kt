@@ -5,10 +5,12 @@ import kotlinx.coroutines.CancellationException
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 
-internal class JvmClipboardService : ClipboardService {
+internal class JvmClipboardService(
+    private val setContents: (String) -> Unit = ::setSystemClipboardText,
+) : ClipboardService {
     override fun copy(text: String): Boolean =
         try {
-            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
+            setContents(text)
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -16,6 +18,10 @@ internal class JvmClipboardService : ClipboardService {
             ZephyrLogger.warn("Unable to copy text to system clipboard.", failure)
             false
         }
+}
+
+private fun setSystemClipboardText(text: String) {
+    Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
 }
 
 actual fun createClipboardService(): ClipboardService = JvmClipboardService()

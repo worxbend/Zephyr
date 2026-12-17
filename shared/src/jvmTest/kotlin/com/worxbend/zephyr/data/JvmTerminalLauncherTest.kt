@@ -2,11 +2,14 @@ package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.RecordingDispatcher
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.testScratchDirectory
+import com.worxbend.zephyr.writeScratchExecutable
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import java.io.File
 import java.nio.file.Files
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -14,13 +17,23 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class JvmTerminalLauncherTest {
+    // Hermetic stand-in for terminal and bash binaries: executable, but never started because every
+    // launcher below injects its process starter.
+    private val fixtureDirectory = testScratchDirectory("zephyr-terminal-fixture-")
+    private val executable: File = writeScratchExecutable(fixtureDirectory, "terminal-fixture", "exit 0").toFile()
+
+    @AfterTest
+    fun deleteExecutableFixture() {
+        fixtureDirectory.toFile().deleteRecursively()
+    }
+
     @Test
     fun activationValuesStayOutOfTheShellScript() {
         var started: ProcessBuilder? = null
         val launcher =
             JvmTerminalLauncher(
-                terminalCandidates = listOf(File("/bin/true")),
-                bash = File("/bin/true"),
+                terminalCandidates = listOf(executable),
+                bash = executable,
                 processStarter = { started = it },
                 sdkmanHomeValidator = { null },
             )
@@ -45,8 +58,8 @@ class JvmTerminalLauncherTest {
         var started = false
         val launcher =
             JvmTerminalLauncher(
-                terminalCandidates = listOf(File("/bin/true")),
-                bash = File("/bin/true"),
+                terminalCandidates = listOf(executable),
+                bash = executable,
                 processStarter = { started = true },
                 sdkmanHomeValidator = { null },
             )
@@ -78,8 +91,8 @@ class JvmTerminalLauncherTest {
             var started: ProcessBuilder? = null
             val launcher =
                 JvmTerminalLauncher(
-                    terminalCandidates = listOf(File("/bin/true")),
-                    bash = File("/bin/true"),
+                    terminalCandidates = listOf(executable),
+                    bash = executable,
                     processStarter = { started = it },
                     sdkmanHomeValidator = { null },
                 )
@@ -122,8 +135,8 @@ class JvmTerminalLauncherTest {
             var started = false
             val launcher =
                 JvmTerminalLauncher(
-                    terminalCandidates = listOf(File("/bin/true")),
-                    bash = File("/bin/true"),
+                    terminalCandidates = listOf(executable),
+                    bash = executable,
                     processStarter = { started = true },
                 )
 
@@ -145,8 +158,8 @@ class JvmTerminalLauncherTest {
     fun launchRedactsPathsFromFailureMessagesAndDoesNotSwallowErrors() {
         val failingLauncher =
             JvmTerminalLauncher(
-                terminalCandidates = listOf(File("/bin/true")),
-                bash = File("/bin/true"),
+                terminalCandidates = listOf(executable),
+                bash = executable,
                 processStarter = { throw java.io.IOException("Failed in /home/alice/secret-project") },
                 sdkmanHomeValidator = { null },
             )
@@ -157,8 +170,8 @@ class JvmTerminalLauncherTest {
 
         val errorLauncher =
             JvmTerminalLauncher(
-                terminalCandidates = listOf(File("/bin/true")),
-                bash = File("/bin/true"),
+                terminalCandidates = listOf(executable),
+                bash = executable,
                 processStarter = { throw AssertionError("fatal terminal error") },
                 sdkmanHomeValidator = { null },
             )
@@ -175,8 +188,8 @@ class JvmTerminalLauncherTest {
             var started = false
             val launcher =
                 JvmTerminalLauncher(
-                    terminalCandidates = listOf(File("/bin/true")),
-                    bash = File("/bin/true"),
+                    terminalCandidates = listOf(executable),
+                    bash = executable,
                     processStarter = { started = true },
                 )
 
@@ -242,8 +255,8 @@ class JvmTerminalLauncherTest {
                 var starts = 0
                 val launcher =
                     JvmTerminalLauncher(
-                        terminalCandidates = listOf(File("/bin/true")),
-                        bash = File("/bin/true"),
+                        terminalCandidates = listOf(executable),
+                        bash = executable,
                         processStarter = { starts++ },
                         sdkmanHomeValidator = { null },
                         ioDispatcher = ioDispatcher,
@@ -276,8 +289,8 @@ class JvmTerminalLauncherTest {
             var started: ProcessBuilder? = null
             val rejectingLauncher =
                 JvmTerminalLauncher(
-                    terminalCandidates = listOf(File("/bin/true")),
-                    bash = File("/bin/true"),
+                    terminalCandidates = listOf(executable),
+                    bash = executable,
                     processStarter = { started = it },
                     sdkmanHomeValidator = {
                         validatorCalled = true
@@ -304,8 +317,8 @@ class JvmTerminalLauncherTest {
             val startedProcesses = mutableListOf<ProcessBuilder>()
             val normalizingLauncher =
                 JvmTerminalLauncher(
-                    terminalCandidates = listOf(File("/bin/true")),
-                    bash = File("/bin/true"),
+                    terminalCandidates = listOf(executable),
+                    bash = executable,
                     processStarter = { startedProcesses += it },
                     sdkmanHomeValidator = { path ->
                         validatedPaths += path
@@ -337,8 +350,8 @@ class JvmTerminalLauncherTest {
         var started = false
         val launcher =
             JvmTerminalLauncher(
-                terminalCandidates = listOf(File("/bin/true")),
-                bash = File("/bin/true"),
+                terminalCandidates = listOf(executable),
+                bash = executable,
                 processStarter = { started = true },
                 sdkmanHomeValidator = { null },
             )

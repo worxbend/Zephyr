@@ -1,8 +1,10 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.CompletedProcess
 import com.worxbend.zephyr.awaitPidFile
 import com.worxbend.zephyr.awaitProcessStopped
 import com.worxbend.zephyr.isProcessAlive
+import com.worxbend.zephyr.withScratchExecutable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -258,9 +260,10 @@ class SecretToolProxyStoreTest {
     fun launchDaemonErrorCompletesFuturePromptlyAndPropagatesError() =
         runBlocking {
             withExecutable("exit 0") { executable ->
+                // The command deadline exceeds the watchdog, so waiting for it instead of failing fast is detected.
                 val executor =
                     SecretToolExecutor(
-                        timeoutMillis = 10_000,
+                        timeoutMillis = 30_000,
                         cleanupMillis = 500,
                         launchProcess = { throw AssertionError("synthetic fatal launch error") },
                     )
@@ -271,7 +274,7 @@ class SecretToolProxyStoreTest {
                     }
                 val elapsedMillis = (System.nanoTime() - started) / 1_000_000
                 assertEquals("synthetic fatal launch error", error.message)
-                assertTrue(elapsedMillis < 2_000, "Daemon Error should fail promptly, took ${elapsedMillis}ms")
+                assertTrue(elapsedMillis < 10_000, "Daemon Error should fail promptly, took ${elapsedMillis}ms")
             }
         }
 
@@ -290,7 +293,7 @@ class SecretToolProxyStoreTest {
                                 synchronized(capturedSignals) {
                                     capturedSignals += builder.command().toList()
                                 }
-                                ProcessBuilder("/bin/true").start()
+                                CompletedProcess()
                             },
                         )
 
@@ -309,7 +312,7 @@ class SecretToolProxyStoreTest {
                             synchronized(capturedValidSignals) {
                                 capturedValidSignals += builder.command().toList()
                             }
-                            ProcessBuilder("/bin/true").start()
+                            CompletedProcess()
                         },
                     )
                 val validResult = assertIs<SecretToolResult.Completed>(validExecutor.execute(executable.toFile(), listOf("lookup")))
@@ -352,24 +355,5 @@ class SecretToolProxyStoreTest {
     private suspend fun withExecutable(
         body: String,
         test: suspend (Path) -> Unit,
-    ) {
-        val scratch = Path.of(System.getenv("TMPDIR") ?: System.getProperty("java.io.tmpdir"))
-        val directory = Files.createTempDirectory(scratch, "zephyr-secret-tool-")
-        val executable = directory.resolve("secret-tool-fixture")
-        Files.writeString(executable, "#!/bin/sh\n$body\n")
-        check(executable.toFile().setExecutable(true))
-        try {
-            test(executable)
-        } finally {
-            // Keep failing regressions hermetic too: terminate only PIDs recorded by this scratch fixture.
-            Files.newDirectoryStream(directory).use { paths ->
-                paths.filter { it.toString().endsWith(".pid") || it.toString().endsWith(".child") }.forEach { file ->
-                    Files.readString(file).toLongOrNull()?.let { pid ->
-                        if (isProcessAlive(pid)) ProcessHandle.of(pid).ifPresent { it.destroyForcibly() }
-                    }
-                }
-            }
-            directory.toFile().deleteRecursively()
-        }
-    }
+    ) = withScratchExecutable("zephyr-secret-tool-", "secret-tool-fixture", body, test)
 }

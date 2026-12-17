@@ -8,11 +8,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import java.nio.file.FileSystem
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class JvmDocumentWorkflowsTest {
@@ -120,40 +122,46 @@ class JvmDocumentWorkflowsTest {
                     listOf<Pair<String, suspend (DocumentDialogs) -> Any?>>(
                         "snapshot" to { dialogs -> JvmEnvironmentSnapshotService(dialogs).chooseAndWrite(snapshot) },
                         "preferences" to { dialogs -> JvmPortablePreferencesService(dialogs).chooseAndWrite(preferences) },
+                        "project" to { dialogs -> JvmProjectToolchainService(dialogs).chooseAndWrite(targets) },
                     )
                 for ((name, writeAction) in services) {
-                    val dialogEntered = CompletableDeferred<Unit>()
-                    val releaseDialog = CompletableDeferred<Unit>()
-                    var confirmations = 0
-                    val dialogs =
-                        object : DocumentDialogs {
-                            override fun chooseOpen(
-                                title: String,
-                                extension: String,
-                            ): Path? = null
-
-                            override fun chooseSave(
-                                title: String,
-                                suggestedName: String,
-                                extension: String,
-                            ): Path {
-                                dialogEntered.complete(Unit)
-                                runBlocking { releaseDialog.await() }
-                                return path
-                            }
-
-                            override fun confirmOverwrite(path: Path): Boolean {
-                                confirmations++
-                                return true
-                            }
-                        }
+                    val dialogs = BlockingDialogs(path)
                     val deferred = async { writeAction(dialogs) }
-                    dialogEntered.await()
+                    dialogs.entered.await()
                     deferred.cancel()
-                    releaseDialog.complete(Unit)
+                    dialogs.release.complete(Unit)
                     assertFailsWith<CancellationException>(name) { deferred.await() }
-                    assertEquals(0, confirmations, "$name should not prompt overwrite after cancellation")
+                    assertEquals(0, dialogs.confirmations, "$name should not prompt overwrite after cancellation")
                     assertEquals("previous bytes", Files.readString(path), name)
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun cancellationDuringOpenDialogStopsBeforeReadingTheSelection() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-document-cancel-open-")
+            try {
+                val path = root.resolve(".sdkmanrc")
+                Files.writeString(path, "java=21-tem\n")
+                val services =
+                    listOf<Pair<String, suspend (DocumentDialogs) -> Any?>>(
+                        "snapshot" to { dialogs -> JvmEnvironmentSnapshotService(dialogs).chooseAndRead() },
+                        "preferences" to { dialogs -> JvmPortablePreferencesService(dialogs).chooseAndRead() },
+                        "project" to { dialogs -> JvmProjectToolchainService(dialogs).chooseAndRead() },
+                        "workspace" to { dialogs -> JvmProjectToolchainService(dialogs).chooseWorkspace() },
+                    )
+                for ((name, readAction) in services) {
+                    val selection = WatchedSelection(path)
+                    val dialogs = BlockingDialogs(selection)
+                    val deferred = async { readAction(dialogs) }
+                    dialogs.entered.await()
+                    deferred.cancel()
+                    dialogs.release.complete(Unit)
+                    assertFailsWith<CancellationException>(name) { deferred.await() }
+                    assertFalse(selection.used, "$name must not validate or read the selection after cancellation")
                 }
             } finally {
                 root.toFile().deleteRecursively()
@@ -179,6 +187,55 @@ class JvmDocumentWorkflowsTest {
         val read: suspend () -> Any?,
         val write: suspend () -> Any?,
     )
+
+    /** Holds either dialog open until released, so cancellation lands after the user has chosen [selection]. */
+    private class BlockingDialogs(
+        private val selection: Path,
+    ) : DocumentDialogs {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+
+        @Volatile
+        var confirmations = 0
+            private set
+
+        override fun chooseOpen(
+            title: String,
+            extension: String,
+        ): Path = holdUntilReleased()
+
+        override fun chooseSave(
+            title: String,
+            suggestedName: String,
+            extension: String,
+        ): Path = holdUntilReleased()
+
+        override fun confirmOverwrite(path: Path): Boolean {
+            confirmations++
+            return true
+        }
+
+        private fun holdUntilReleased(): Path {
+            entered.complete(Unit)
+            runBlocking { release.await() }
+            return selection
+        }
+    }
+
+    /** Records whether a service starts resolving, validating or opening the chosen path. */
+    private class WatchedSelection(
+        private val delegate: Path,
+    ) : Path by delegate {
+        @Volatile
+        var used = false
+            private set
+
+        override fun isAbsolute(): Boolean = delegate.isAbsolute.also { used = true }
+
+        override fun toAbsolutePath(): Path = delegate.toAbsolutePath().also { used = true }
+
+        override fun getFileSystem(): FileSystem = delegate.fileSystem.also { used = true }
+    }
 
     private class MemoryDialogs(
         private val selected: Path?,

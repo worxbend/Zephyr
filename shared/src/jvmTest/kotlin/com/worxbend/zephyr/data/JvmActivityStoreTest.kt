@@ -4,6 +4,7 @@ import com.worxbend.zephyr.domain.ActivityAction
 import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
 import kotlinx.coroutines.runBlocking
+import java.nio.charset.MalformedInputException
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
@@ -11,6 +12,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class JvmActivityStoreTest {
@@ -154,11 +156,7 @@ class JvmActivityStoreTest {
 
     @Test
     fun rejectsUnknownActivityLedgerVersions() {
-        val failure =
-            runCatching {
-                parseActivityLedger("ZEPHYR_ACTIVITY_CENTER\t99\n")
-            }.exceptionOrNull()
-        assertTrue(failure is IllegalArgumentException)
+        assertFailsWith<IllegalArgumentException> { parseActivityLedger("ZEPHYR_ACTIVITY_CENTER\t99\n") }
     }
 
     @Test
@@ -200,11 +198,11 @@ class JvmActivityStoreTest {
                 val badBytes = byteArrayOf(0xc3.toByte(), 0x28)
                 Files.write(invalidUtf8Path, badBytes)
                 val poisoned = JvmActivityStore(invalidUtf8Path, sensitivePaths = { emptyList() })
-                assertFailsWith<Exception> { poisoned.load() }
-                assertFailsWith<Exception> { poisoned.save(emptyList()) }
+                val readFailure = assertFailsWith<MalformedInputException> { poisoned.load() }
+                assertSame(readFailure, assertFailsWith<MalformedInputException> { poisoned.save(emptyList()) })
                 assertContentEquals(badBytes, Files.readAllBytes(invalidUtf8Path))
                 Files.delete(invalidUtf8Path)
-                assertFailsWith<Exception> { poisoned.save(emptyList()) }
+                assertSame(readFailure, assertFailsWith<MalformedInputException> { poisoned.save(emptyList()) })
                 assertFalse(Files.exists(invalidUtf8Path))
             } finally {
                 directory.toFile().deleteRecursively()

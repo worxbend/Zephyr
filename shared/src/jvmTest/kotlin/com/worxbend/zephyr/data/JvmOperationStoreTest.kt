@@ -172,8 +172,8 @@ class JvmOperationStoreTest {
                         .joinToString("\n")
                 Files.writeString(destination, damaged)
                 val store = JvmOperationStore(destination, sensitivePaths = { emptyList() })
-                kotlin.test.assertFailsWith<IllegalArgumentException> { store.load() }
-                kotlin.test.assertFailsWith<IllegalArgumentException> { store.save(emptyList()) }
+                kotlin.test.assertFailsWith<CorruptOperationLedgerException> { store.load() }
+                kotlin.test.assertFailsWith<CorruptOperationLedgerException> { store.save(emptyList()) }
                 assertEquals(damaged, Files.readString(destination))
             } finally {
                 directory.toFile().deleteRecursively()
@@ -270,8 +270,8 @@ class JvmOperationStoreTest {
 
     @Test
     fun rejectsUnknownLedgerVersions() {
-        val failure = runCatching { parseOperationLedger("ZEPHYR_TASK_CENTER\t99\n") }.exceptionOrNull()
-        assertTrue(failure is IllegalArgumentException)
+        val failure = kotlin.test.assertFailsWith<UnsupportedOperationLedgerException> { parseOperationLedger("ZEPHYR_TASK_CENTER\t99\n") }
+        assertEquals("99", failure.schemaVersion)
     }
 
     @Test

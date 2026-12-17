@@ -1,12 +1,25 @@
 package com.worxbend.zephyr
 
+import com.worxbend.zephyr.data.CandidateMetadataCache
+import com.worxbend.zephyr.data.CommandSatisfaction
 import com.worxbend.zephyr.data.DesktopNotificationService
 import com.worxbend.zephyr.data.OperationStore
 import com.worxbend.zephyr.data.SdkmanRepository
+import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateCatalogItem
+import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.CommandOutcome
 import com.worxbend.zephyr.domain.ConnectivityState
 import com.worxbend.zephyr.domain.ConnectivityStatus
+import com.worxbend.zephyr.domain.DiskImpactEstimate
+import com.worxbend.zephyr.domain.IntegrityCheck
 import com.worxbend.zephyr.domain.OperationJournalEntry
+import com.worxbend.zephyr.domain.PlannedSdkmanCommand
+import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanStatus
+import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.StorageInventory
 import com.worxbend.zephyr.runtime.AppPolicyCoordinator
 import com.worxbend.zephyr.runtime.AppRuntime
 import com.worxbend.zephyr.settings.AppSettings
@@ -25,7 +38,6 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
-import java.lang.reflect.Proxy
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -236,34 +248,9 @@ class AppRuntimeTest {
         }
     }
 
-    private fun installedRepository() =
-        Proxy.newProxyInstance(
-            SdkmanRepository::class.java.classLoader,
-            arrayOf(SdkmanRepository::class.java),
-        ) { _, method, _ ->
-            when (method.name) {
-                "detect" -> SdkmanStatus(true, "/tmp/sdkman")
-                "cliVersion" -> "SDKMAN 5"
-                "installedCandidates" -> emptyList<Any>()
-                "cachedCatalog" -> null
-                "protectedVersions" -> emptySet<Any>()
-                "integrityChecks" -> emptyList<Any>()
-                "checkConnectivity" -> ConnectivityStatus(ConnectivityState.Online)
-                else -> error("Unexpected repository call: ${method.name}")
-            }
-        } as SdkmanRepository
+    private fun installedRepository(): SdkmanRepository = StartupOnlySdkmanRepository(installed = true)
 
-    private fun missingRepository() =
-        Proxy.newProxyInstance(
-            SdkmanRepository::class.java.classLoader,
-            arrayOf(SdkmanRepository::class.java),
-        ) { _, method, _ ->
-            if (method.name == "detect") {
-                SdkmanStatus(false, null, reason = "Memory-only missing SDKMAN")
-            } else {
-                error("Unexpected repository call: ${method.name}")
-            }
-        } as SdkmanRepository
+    private fun missingRepository(): SdkmanRepository = StartupOnlySdkmanRepository(installed = false)
 
     private val silentNotifications =
         object : DesktopNotificationService {
@@ -272,4 +259,77 @@ class AppRuntimeTest {
                 message: String,
             ) = true
         }
+}
+
+/**
+ * Typed SDKMAN double answering only the startup reads the runtime performs. A missing installation is only
+ * detected; every other call, including mutations, fails loudly so unexpected repository traffic surfaces.
+ */
+private class StartupOnlySdkmanRepository(
+    private val installed: Boolean,
+) : SdkmanRepository {
+    override suspend fun detect(): SdkmanStatus =
+        if (installed) SdkmanStatus(true, "/tmp/sdkman") else SdkmanStatus(false, null, reason = "Memory-only missing SDKMAN")
+
+    override suspend fun cliVersion(): String? = whenInstalled("cliVersion") { "SDKMAN 5" }
+
+    override suspend fun installedCandidates(): List<Candidate> = whenInstalled("installedCandidates") { emptyList() }
+
+    override suspend fun cachedCatalog(): CandidateMetadataCache? = whenInstalled("cachedCatalog") { null }
+
+    override suspend fun protectedVersions(): Set<ProtectedVersion> = whenInstalled("protectedVersions") { emptySet() }
+
+    override suspend fun integrityChecks(): List<IntegrityCheck> = whenInstalled("integrityChecks") { emptyList() }
+
+    override suspend fun checkConnectivity(): ConnectivityStatus =
+        whenInstalled("checkConnectivity") { ConnectivityStatus(ConnectivityState.Online) }
+
+    override suspend fun catalog(refreshMetadata: Boolean): List<CandidateCatalogItem> = unexpected("catalog")
+
+    override suspend fun versions(candidate: String): List<CandidateVersion> = unexpected("versions")
+
+    override suspend fun mergedCandidate(candidate: String): Candidate? = unexpected("mergedCandidate")
+
+    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate = unexpected("estimateDiskImpact")
+
+    override suspend fun storageInventory(candidates: List<Candidate>): StorageInventory = unexpected("storageInventory")
+
+    override suspend fun setVersionProtected(
+        candidate: String,
+        version: String,
+        protected: Boolean,
+    ): CommandOutcome = unexpected("setVersionProtected")
+
+    override suspend fun commandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction = unexpected("commandSatisfaction")
+
+    override suspend fun refreshCandidateMetadata(): CommandOutcome = unexpected("refreshCandidateMetadata")
+
+    override suspend fun selfUpdate(): SdkmanSelfUpdateStatus = unexpected("selfUpdate")
+
+    override suspend fun install(
+        candidate: String,
+        version: String,
+    ): CommandOutcome = unexpected("install")
+
+    override suspend fun uninstall(
+        candidate: String,
+        version: String,
+    ): CommandOutcome = unexpected("uninstall")
+
+    override suspend fun setDefault(
+        candidate: String,
+        version: String,
+    ): CommandOutcome = unexpected("setDefault")
+
+    override suspend fun cleanLocalOnly(
+        candidate: String,
+        versions: List<String>,
+    ): CommandOutcome = unexpected("cleanLocalOnly")
+
+    private inline fun <T> whenInstalled(
+        call: String,
+        answer: () -> T,
+    ): T = if (installed) answer() else unexpected(call)
+
+    private fun unexpected(call: String): Nothing = error("Unexpected repository call: $call")
 }

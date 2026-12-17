@@ -1,4 +1,5 @@
 import org.gradle.process.CommandLineArgumentProvider
+import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
 import org.gradle.testing.jacoco.tasks.JacocoReport
 
 plugins {
@@ -47,9 +48,19 @@ jacoco {
 val jvmCoverageReport by tasks.registering(JacocoReport::class) {
     group = "verification"
     description = "Reports measured shared JVM line and branch coverage without inventing a threshold."
-    dependsOn("jvmTest")
-    executionData(layout.buildDirectory.file("jacoco/jvmTest.exec"))
-    classDirectories.from(layout.buildDirectory.dir("classes/kotlin/jvm/main"))
+    // Both inputs carry their producing tasks, so jvmTest and the JVM main compilation run first.
+    executionData(
+        tasks.named<Test>("jvmTest").map { test ->
+            requireNotNull(test.extensions.getByType<JacocoTaskExtension>().destinationFile)
+        },
+    )
+    classDirectories.from(
+        kotlin.targets
+            .getByName("jvm")
+            .compilations
+            .getByName("main")
+            .output.classesDirs,
+    )
     sourceDirectories.from(files("src/commonMain/kotlin", "src/jvmMain/kotlin"))
     reports {
         xml.required.set(true)
@@ -84,18 +95,26 @@ tasks.register<JavaExec>("performanceProbe") {
     }
 }
 
+/**
+ * Points a test JVM's preference tree and temporary directory at task-owned scratch roots. The roots are
+ * internal: their absolute location never affects results, so build-cache keys stay relocatable.
+ */
+class TestScratchArguments(
+    @get:Internal val fixtureRoot: Provider<Directory>,
+    @get:Internal val preferencesRoot: Provider<Directory>,
+) : CommandLineArgumentProvider {
+    override fun asArguments(): Iterable<String> =
+        listOf(
+            "-Djava.util.prefs.userRoot=${preferencesRoot.get().asFile.absolutePath}",
+            "-Djava.io.tmpdir=${fixtureRoot.get().asFile.absolutePath}",
+        )
+}
+
 // Tests must never consult or mutate the developer's ambient preference tree.
 tasks.withType<Test>().configureEach {
-    val fixtureRoot = layout.buildDirectory.dir("test-fixtures")
-    val preferencesRoot = layout.buildDirectory.dir("test-preferences")
-    jvmArgumentProviders.add(
-        CommandLineArgumentProvider {
-            listOf(
-                "-Djava.util.prefs.userRoot=${preferencesRoot.get().asFile.absolutePath}",
-                "-Djava.io.tmpdir=${fixtureRoot.get().asFile.absolutePath}",
-            )
-        },
-    )
+    val fixtureRoot = layout.buildDirectory.dir("test-fixtures/$name")
+    val preferencesRoot = layout.buildDirectory.dir("test-preferences/$name")
+    jvmArgumentProviders.add(TestScratchArguments(fixtureRoot, preferencesRoot))
     // Shell fixtures and no-follow filesystem tests need the same task-owned root.
     doFirst {
         val fixtures = fixtureRoot.get().asFile

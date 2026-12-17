@@ -11,6 +11,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.application
+import com.worxbend.zephyr.data.ActivityStore
+import com.worxbend.zephyr.data.DesktopNotificationService
+import com.worxbend.zephyr.data.DiagnosticsExporter
+import com.worxbend.zephyr.data.OperationJournalExporter
+import com.worxbend.zephyr.data.OperationStore
+import com.worxbend.zephyr.data.SdkmanRepository
 import com.worxbend.zephyr.data.configureSensitiveLogPaths
 import com.worxbend.zephyr.data.createActivityStore
 import com.worxbend.zephyr.data.createBrowserLauncher
@@ -29,6 +35,7 @@ import com.worxbend.zephyr.data.createTerminalLauncher
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.runtime.AppPolicyCoordinator
 import com.worxbend.zephyr.runtime.AppRuntime
+import com.worxbend.zephyr.settings.AppSettingsRepository
 import com.worxbend.zephyr.settings.AppSettingsStore
 import com.worxbend.zephyr.settings.SettingsCloseResult
 import com.worxbend.zephyr.settings.ThemePreference
@@ -136,8 +143,20 @@ fun main() {
     }
 }
 
-/** The only production assembly point; common code receives ports, never adapter factories. */
-private fun createRuntime(): AppRuntime {
+/** Ports one [AppRuntime] is assembled from: production desktop adapters, or memory-only ports in tests. */
+internal class RuntimeAdapters(
+    val services: AppServices,
+    val settingsRepository: AppSettingsRepository,
+    val sdkmanRepository: SdkmanRepository,
+    val journalExporter: OperationJournalExporter,
+    val diagnosticsExporter: DiagnosticsExporter,
+    val operationStore: OperationStore,
+    val activityStore: ActivityStore,
+    val notifications: DesktopNotificationService,
+)
+
+/** The only place production adapters are constructed; common code receives ports, never adapter factories. */
+private fun createDesktopAdapters(): RuntimeAdapters {
     val proxyConfigurationService = createDesktopProxyConfigurationService()
     val sdkmanHomeConfigurationService = createDesktopSdkmanHomeConfigurationService()
     configureSensitiveLogPaths(sdkmanHomeConfigurationService)
@@ -163,31 +182,70 @@ private fun createRuntime(): AppRuntime {
             sdkmanHomeConfigurationService = sdkmanHomeConfigurationService,
             portablePreferencesService = createPortablePreferencesService(),
         )
-    var settings: AppSettingsStore? = null
-    var viewModel: ZephyrViewModel? = null
-    var policies: AppPolicyCoordinator? = null
+    return RuntimeAdapters(
+        services = services,
+        settingsRepository = settingsRepository,
+        sdkmanRepository = sdkmanRepository,
+        journalExporter = journalExporter,
+        diagnosticsExporter = diagnosticsExporter,
+        operationStore = operationStore,
+        activityStore = activityStore,
+        notifications = desktopNotificationService,
+    )
+}
+
+/** The only runtime assembly point. A failure part-way closes every component created so far. */
+internal fun createRuntime(adapters: RuntimeAdapters = createDesktopAdapters()): AppRuntime =
+    assembleOrRollBack {
+        val settings = closeOnFailure(AppSettingsStore(adapters.settingsRepository), AppSettingsStore::close)
+        val viewModel =
+            closeOnFailure(
+                ZephyrViewModel(
+                    repository = adapters.sdkmanRepository,
+                    journalExporter = adapters.journalExporter,
+                    diagnosticsExporter = adapters.diagnosticsExporter,
+                    operationStore = adapters.operationStore,
+                    activityStore = adapters.activityStore,
+                ),
+                ZephyrViewModel::close,
+            )
+        val policies =
+            closeOnFailure(
+                AppPolicyCoordinator(
+                    states = viewModel.state,
+                    settings = settings,
+                    notifications = adapters.notifications,
+                    refreshMetadataIfIdle = viewModel::refreshMetadataIfIdle,
+                ),
+                AppPolicyCoordinator::close,
+            )
+        AppRuntime(viewModel, settings, adapters.services, policies)
+    }
+
+/** Components created so far by one assembly; on failure they are closed newest-first. */
+internal class PartialAssembly {
+    private val closers = ArrayDeque<() -> Unit>()
+
+    fun <T> closeOnFailure(
+        component: T,
+        close: (T) -> Unit,
+    ): T {
+        closers.addFirst { close(component) }
+        return component
+    }
+
+    /** Close failures never mask [failure]; they are attached to it as suppressed exceptions. */
+    fun rollBack(failure: Throwable) {
+        closers.forEach { close -> runCatching(close).onFailure(failure::addSuppressed) }
+    }
+}
+
+internal inline fun <T> assembleOrRollBack(build: PartialAssembly.() -> T): T {
+    val assembly = PartialAssembly()
     try {
-        settings = AppSettingsStore(settingsRepository)
-        viewModel =
-            ZephyrViewModel(
-                repository = sdkmanRepository,
-                journalExporter = journalExporter,
-                diagnosticsExporter = diagnosticsExporter,
-                operationStore = operationStore,
-                activityStore = activityStore,
-            )
-        policies =
-            AppPolicyCoordinator(
-                states = viewModel.state,
-                settings = settings,
-                notifications = desktopNotificationService,
-                refreshMetadataIfIdle = viewModel::refreshMetadataIfIdle,
-            )
-        return AppRuntime(viewModel, settings, services, policies)
+        return assembly.build()
     } catch (failure: Throwable) {
-        runCatching { policies?.close() }.onFailure(failure::addSuppressed)
-        runCatching { viewModel?.close() }.onFailure(failure::addSuppressed)
-        runCatching { settings?.close() }.onFailure(failure::addSuppressed)
+        assembly.rollBack(failure)
         throw failure
     }
 }
