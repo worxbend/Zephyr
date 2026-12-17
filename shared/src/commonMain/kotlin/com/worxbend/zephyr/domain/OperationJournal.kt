@@ -47,10 +47,8 @@ fun OperationJournalEntry.resumableCommands(): List<PlannedSdkmanCommand> {
     val unverifiedInstallTargets =
         steps
             .asSequence()
-            .filter {
-                it.status == OperationStepStatus.Indeterminate ||
-                    it.status == OperationStepStatus.Running
-            }.mapNotNull { step ->
+            .filter { it.status.blocksDependentDefault() }
+            .mapNotNull { step ->
                 when (val typed = step.command.toTypedCommand()) {
                     is TypedSdkmanCommand.Install -> typed.candidate to typed.version
 
@@ -62,12 +60,8 @@ fun OperationJournalEntry.resumableCommands(): List<PlannedSdkmanCommand> {
                 }
             }.toSet()
     return steps
-        .filter {
-            it.status == OperationStepStatus.Pending ||
-                it.status == OperationStepStatus.Failed ||
-                it.status == OperationStepStatus.Interrupted ||
-                it.status == OperationStepStatus.Skipped
-        }.filterNot { step ->
+        .filter { it.status.isResumable() }
+        .filterNot { step ->
             when (val typed = step.command.toTypedCommand()) {
                 is TypedSdkmanCommand.SetDefault -> (typed.candidate to typed.version) in unverifiedInstallTargets
 
@@ -80,6 +74,34 @@ fun OperationJournalEntry.resumableCommands(): List<PlannedSdkmanCommand> {
         }.sortedBy(OperationStep::index)
         .map(OperationStep::command)
 }
+
+private fun OperationStepStatus.blocksDependentDefault(): Boolean =
+    when (this) {
+        OperationStepStatus.Running,
+        OperationStepStatus.Indeterminate,
+        -> true
+
+        OperationStepStatus.Pending,
+        OperationStepStatus.Succeeded,
+        OperationStepStatus.Failed,
+        OperationStepStatus.Interrupted,
+        OperationStepStatus.Skipped,
+        -> false
+    }
+
+private fun OperationStepStatus.isResumable(): Boolean =
+    when (this) {
+        OperationStepStatus.Pending,
+        OperationStepStatus.Failed,
+        OperationStepStatus.Interrupted,
+        OperationStepStatus.Skipped,
+        -> true
+
+        OperationStepStatus.Running,
+        OperationStepStatus.Succeeded,
+        OperationStepStatus.Indeterminate,
+        -> false
+    }
 
 fun OperationJournalEntry.hasIndeterminateSteps(): Boolean = steps.any { it.status == OperationStepStatus.Indeterminate }
 

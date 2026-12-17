@@ -36,17 +36,23 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -114,13 +120,15 @@ internal fun ZephyrClickablePanel(
     val focused by interactions.collectIsFocusedAsState()
     val pressed by interactions.collectIsPressedAsState()
     val fill =
-        zephyrAnimatedColor(
+        zephyrAnimatedColorState(
             when {
                 pressed -> MaterialTheme.colorScheme.primaryContainer
                 hovered || focused -> MaterialTheme.colorScheme.surfaceContainerHigh
                 else -> MaterialTheme.colorScheme.surfaceContainerLow
             },
         )
+    val contentColor =
+        if (pressed) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
     Surface(
         modifier = modifier.hoverable(interactions),
         onClick = onClick,
@@ -131,10 +139,17 @@ internal fun ZephyrClickablePanel(
                 if (focused || hovered) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
             ),
         shape = RoundedCornerShape(metrics.cornerRadius),
-        color = fill,
+        color = Color.Transparent,
+        contentColor = contentColor,
         tonalElevation = 0.dp,
-        content = content,
-    )
+    ) {
+        Box(
+            modifier = Modifier.drawBehind { drawRect(fill.value) },
+            propagateMinConstraints = true,
+        ) {
+            content()
+        }
+    }
 }
 
 @Composable
@@ -166,7 +181,7 @@ internal fun ZephyrNavigationItem(
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(metrics.cornerRadius)
     val background =
-        zephyrAnimatedColor(
+        zephyrAnimatedColorState(
             when {
                 selected -> MaterialTheme.colorScheme.primaryContainer
                 hovered -> MaterialTheme.colorScheme.surfaceContainerHigh
@@ -179,7 +194,7 @@ internal fun ZephyrNavigationItem(
             modifier
                 .fillMaxWidth()
                 .heightIn(min = metrics.controlHeight)
-                .background(background, shape)
+                .drawAnimatedBackground(background, shape)
                 .border(
                     2.dp,
                     if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
@@ -240,7 +255,7 @@ internal fun ZephyrToolbarButton(
     val pressed by interactionSource.collectIsPressedAsState()
     var focused by remember { mutableStateOf(false) }
     val fill =
-        zephyrAnimatedColor(
+        zephyrAnimatedColorState(
             when {
                 enabled && pressed -> MaterialTheme.colorScheme.primaryContainer
                 suggested -> MaterialTheme.colorScheme.primary
@@ -260,6 +275,7 @@ internal fun ZephyrToolbarButton(
                 .heightIn(min = metrics.controlHeight)
                 .alpha(if (enabled) 1f else 0.5f)
                 .clip(MaterialTheme.shapes.small)
+                .drawBehind { drawRect(fill.value) }
                 .hoverable(interactionSource, enabled)
                 .onFocusChanged { focused = it.isFocused }
                 .clickable(
@@ -269,7 +285,8 @@ internal fun ZephyrToolbarButton(
                     role = Role.Button,
                     onClick = onClick,
                 ),
-        color = fill,
+        color = Color.Transparent,
+        contentColor = foregroundColor,
         shape = MaterialTheme.shapes.small,
         border =
             BorderStroke(
@@ -420,7 +437,7 @@ internal fun <T> ZephyrSegmentedControl(
                 val active = option == selected
                 var focused by remember { mutableStateOf(false) }
                 val fill =
-                    zephyrAnimatedColor(
+                    zephyrAnimatedColorState(
                         if (active) MaterialTheme.colorScheme.surface else Color.Transparent,
                     )
                 Box(
@@ -428,7 +445,7 @@ internal fun <T> ZephyrSegmentedControl(
                         Modifier
                             .heightIn(min = metrics.controlHeight - 4.dp)
                             .clip(optionShape)
-                            .background(fill)
+                            .drawBehind { drawRect(fill.value) }
                             .border(2.dp, if (focused) MaterialTheme.colorScheme.primary else Color.Transparent, optionShape)
                             .onFocusChanged { focused = it.isFocused }
                             .selectable(selected = active, role = Role.RadioButton) { onSelected(option) }
@@ -539,11 +556,28 @@ internal fun statusColor(tone: StatusTone): Color =
 
 /** Only user-driven color transitions animate; reduced motion switches immediately. */
 @Composable
-internal fun zephyrAnimatedColor(target: Color): Color {
-    val color by animateColorAsState(
-        targetValue = target,
-        animationSpec = tween(if (LocalReducedMotion.current) 0 else 140),
-        label = "Control feedback",
-    )
-    return color
-}
+internal fun zephyrAnimatedColorState(target: Color): State<Color> =
+    if (LocalReducedMotion.current) {
+        rememberUpdatedState(target)
+    } else {
+        animateColorAsState(
+            targetValue = target,
+            animationSpec = tween(140),
+            label = "Control feedback",
+        )
+    }
+
+/** Only user-driven color transitions animate; reduced motion switches immediately. */
+@Composable
+internal fun zephyrAnimatedColor(target: Color): Color = zephyrAnimatedColorState(target).value
+
+internal fun Modifier.drawAnimatedBackground(
+    colorState: State<Color>,
+    shape: Shape,
+): Modifier =
+    drawWithCache {
+        val outline = shape.createOutline(size, layoutDirection, this)
+        onDrawBehind {
+            drawOutline(outline = outline, color = colorState.value)
+        }
+    }

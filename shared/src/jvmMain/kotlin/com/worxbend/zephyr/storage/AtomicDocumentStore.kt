@@ -18,6 +18,7 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.prefs.Preferences
 
 /** Single-process storage boundary; no cross-process compare-and-swap guarantee. */
 internal class AtomicDocumentStore(
@@ -156,19 +157,23 @@ internal fun resolveValidatedParentDirectory(
     return current
 }
 
-internal fun writeFileAtomically(
+internal inline fun writeFileAtomically(
     resolvedDirectory: Path,
     fileName: Path,
     bytes: ByteArray,
     temporaryPrefix: String,
-    move: (Path, Path) -> Unit,
-    deleteTemporary: (Path) -> Boolean = Files::deleteIfExists,
+    noinline move: (Path, Path) -> Unit,
+    noinline deleteTemporary: (Path) -> Boolean = Files::deleteIfExists,
+    enforceOwnerOnly: Boolean = true,
     beforeMove: () -> Unit = {},
 ) {
     val temporary = Files.createTempFile(resolvedDirectory, temporaryPrefix, ".tmp")
+    var moved = false
     var primaryFailure: Throwable? = null
     try {
-        ownerOnly(temporary, directory = false)
+        if (enforceOwnerOnly) {
+            ownerOnly(temporary, directory = false)
+        }
         FileChannel
             .open(
                 temporary,
@@ -183,12 +188,34 @@ internal fun writeFileAtomically(
         beforeMove()
         // No non-atomic fallback: an unsupported replacement leaves the old document intact.
         move(temporary, resolvedDirectory.resolve(fileName))
+        moved = true
         syncDirectoryBestEffort(resolvedDirectory)
     } catch (failure: Throwable) {
         primaryFailure = failure
         throw failure
     } finally {
-        deleteTemporaryFileSafely(temporary, primaryFailure, deleteTemporary)
+        if (!moved) {
+            deleteTemporaryFileSafely(temporary, primaryFailure, deleteTemporary)
+        }
+    }
+}
+
+internal fun Preferences.restoreKeyAfterFailure(
+    key: String,
+    priorValue: String?,
+    primaryFailure: Throwable,
+) {
+    try {
+        if (priorValue == null) {
+            remove(key)
+        } else {
+            put(key, priorValue)
+        }
+        flush()
+    } catch (rollbackFailure: Throwable) {
+        if (rollbackFailure !== primaryFailure) {
+            primaryFailure.addSuppressed(rollbackFailure)
+        }
     }
 }
 

@@ -164,7 +164,9 @@ class LocalOnlyAudit(
                                         onFailure = { failure ->
                                             failedProgress(
                                                 candidateName,
-                                                failure.message ?: failure::class.simpleName ?: "Candidate read failed.",
+                                                failure.message?.takeIf(String::isNotBlank)
+                                                    ?: failure::class.simpleName?.takeIf(String::isNotBlank)
+                                                    ?: "Candidate read failed.",
                                             )
                                         },
                                     )

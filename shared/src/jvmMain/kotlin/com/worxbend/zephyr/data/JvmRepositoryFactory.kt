@@ -10,8 +10,17 @@ import okio.Path.Companion.toPath
 
 actual fun createSdkmanRepository(): SdkmanRepository =
     createSdkmanRepository(
-        proxyConfigurationService = createProxyConfigurationService(),
-        sdkmanHomeConfigurationService = createSdkmanHomeConfigurationService(),
+        proxyConfigurationService = createDesktopProxyConfigurationService(),
+        sdkmanHomeConfigurationService = createDesktopSdkmanHomeConfigurationService(),
+    )
+
+fun createSdkmanRepository(
+    proxyConfigurationService: DesktopProxyConfigurationService,
+    sdkmanHomeConfigurationService: DesktopSdkmanHomeConfigurationService,
+): SdkmanRepository =
+    createSdkmanRepository(
+        proxyEnvironmentProvider = proxyConfigurationService,
+        sdkmanHomePathResolver = sdkmanHomeConfigurationService,
     )
 
 fun createSdkmanRepository(
@@ -41,7 +50,13 @@ fun createSdkmanRepository(
         sdkmanHomeResolver = { sdkmanHomePathResolver.resolveHome().toString().toPath() },
         protectedVersionStore = PreferencesProtectedVersionStore(),
         candidateCacheStore = JvmCandidateMetadataCacheStore(),
-        commandRunnerFactory = { home -> ApacheCommonsSdkmanCommandRunner(home, proxyEnvironmentProvider::environment) },
+        commandRunnerFactory = { home ->
+            ApacheCommonsSdkmanCommandRunner(
+                sdkmanHome = home,
+                proxyEnvironment = proxyEnvironmentProvider::environment,
+                proxyEnvironmentAsync = proxyEnvironmentProvider::environmentAsync,
+            )
+        },
     )
 
 fun createOperationJournalExporter(sdkmanHomePathResolver: SdkmanHomePathResolver): OperationJournalExporter =

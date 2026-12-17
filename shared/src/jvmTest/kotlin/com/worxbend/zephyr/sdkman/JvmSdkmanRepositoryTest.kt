@@ -1295,6 +1295,160 @@ class JvmSdkmanRepositoryTest {
         }
 
     @Test
+    fun inspectCurrentLinkRejectsParentTraversalSegmentsAndPreservesTrustedHomeAlias() =
+        runBlocking {
+            val root = sdkmanTestDirectory("zephyr-sdkman-current-dotdot-").toString().toPath()
+            val home = root / "real-sdkman"
+            val homeAlias = root / "sdkman-alias"
+            try {
+                createSdkmanHome(home)
+                val fileSystem = FileSystem.SYSTEM
+                val javaDir = home / "candidates" / "java"
+                val currentPath = javaDir / "current"
+
+                // 1. Escaping subdir/../<version> where subdir is a symlink outside candidateDir.
+                fileSystem.createDirectories(root / "outside" / "nested")
+                fileSystem.createDirectories(root / "outside" / "21.0.5-tem")
+                fileSystem.createSymlink(javaDir / "subdir", root / "outside" / "nested")
+                fileSystem.delete(currentPath)
+                fileSystem.createSymlink(currentPath, "subdir/../21.0.5-tem".toPath())
+
+                val escapingDotDotRepo = JvmSdkmanRepository(fileSystem, { home }) { RecordingRunner(home) }
+                assertNull(escapingDotDotRepo.installedCandidates().first { it.name == "java" }.defaultVersion)
+                assertEquals(
+                    IntegrityStatus.Failed,
+                    escapingDotDotRepo.integrityChecks().associateBy { it.id }[IntegrityCheckId.DefaultLinks]?.status,
+                )
+                assertEquals(
+                    CommandSatisfaction.Unsatisfied,
+                    escapingDotDotRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21.0.5-tem")),
+                )
+
+                // 2. Ordinary subdir/../<version> is also rejected before lexical normalization.
+                fileSystem.delete(javaDir / "subdir")
+                fileSystem.createDirectories(javaDir / "subdir")
+                val localDotDotRepo = JvmSdkmanRepository(fileSystem, { home }) { RecordingRunner(home) }
+                assertNull(localDotDotRepo.installedCandidates().first { it.name == "java" }.defaultVersion)
+                assertEquals(
+                    IntegrityStatus.Failed,
+                    localDotDotRepo.integrityChecks().associateBy { it.id }[IntegrityCheckId.DefaultLinks]?.status,
+                )
+
+                // 3. Broken nonexistent/../<version> is rejected instead of normalizing to a valid sibling.
+                fileSystem.delete(javaDir / "subdir")
+                fileSystem.delete(currentPath)
+                fileSystem.createSymlink(currentPath, "nonexistent/../21.0.5-tem".toPath())
+                val nonexistentDotDotRepo = JvmSdkmanRepository(fileSystem, { home }) { RecordingRunner(home) }
+                assertNull(nonexistentDotDotRepo.installedCandidates().first { it.name == "java" }.defaultVersion)
+                assertEquals(
+                    IntegrityStatus.Failed,
+                    nonexistentDotDotRepo.integrityChecks().associateBy { it.id }[IntegrityCheckId.DefaultLinks]?.status,
+                )
+                assertEquals(
+                    CommandSatisfaction.Unsatisfied,
+                    nonexistentDotDotRepo.commandSatisfaction(
+                        PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21.0.5-tem"),
+                    ),
+                )
+
+                // 4. Trusted home-alias absolute current symlink remains valid.
+                fileSystem.createSymlink(homeAlias, home)
+                fileSystem.delete(currentPath)
+                fileSystem.createSymlink(currentPath, homeAlias / "candidates" / "java" / "21.0.5-tem")
+                val aliasRepo = JvmSdkmanRepository(fileSystem, { homeAlias }) { RecordingRunner(home) }
+                assertEquals("21.0.5-tem", aliasRepo.installedCandidates().first { it.name == "java" }.defaultVersion)
+                assertEquals(
+                    IntegrityStatus.Passed,
+                    aliasRepo.integrityChecks().associateBy { it.id }[IntegrityCheckId.DefaultLinks]?.status,
+                )
+                assertEquals(
+                    CommandSatisfaction.Satisfied,
+                    aliasRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21.0.5-tem")),
+                )
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(root, mustExist = false)
+            }
+        }
+
+    @Test
+    fun preDispatchGuardFailuresReturnFailedWithoutDispatchingSdkman() =
+        runBlocking {
+            val root = sdkmanTestDirectory("zephyr-sdkman-predispatch-").toString().toPath()
+            val home = root / "real-sdkman"
+            val homeAlias = root / "sdkman-alias"
+            try {
+                createSdkmanHome(home)
+                FileSystem.SYSTEM.createSymlink(homeAlias, home)
+
+                // 1. Pre-dispatch protectedVersions() failure returns Failed with redacted detail in uninstall and cleanLocalOnly.
+                val failingProtectedStore =
+                    object : ProtectedVersionStore {
+                        override fun load(): Set<ProtectedVersion> =
+                            throw IllegalStateException("prefs backing store unavailable at $homeAlias/prefs")
+
+                        override fun save(versions: Set<ProtectedVersion>) = Unit
+                    }
+                val resolverCalls = AtomicInteger(0)
+                val protectedRunner = RecordingRunner(home)
+                val protectedRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = {
+                            resolverCalls.incrementAndGet()
+                            homeAlias
+                        },
+                        protectedVersionStore = failingProtectedStore,
+                    ) { protectedRunner }
+
+                val uninstallOutcome = protectedRepo.uninstall("java", "17.0.1-tem")
+                val cleanOutcome = protectedRepo.cleanLocalOnly("java", listOf("17.0.1-tem"))
+                assertFalse(uninstallOutcome.success)
+                assertEquals(CommandOutcomeStatus.Failed, uninstallOutcome.status)
+                assertFalse(homeAlias.toString() in uninstallOutcome.message, uninstallOutcome.message)
+                assertTrue("<redacted-path>" in uninstallOutcome.message, uninstallOutcome.message)
+                assertFalse(cleanOutcome.success)
+                assertEquals(CommandOutcomeStatus.Failed, cleanOutcome.status)
+                assertFalse(homeAlias.toString() in cleanOutcome.message, cleanOutcome.message)
+                assertTrue("<redacted-path>" in cleanOutcome.message, cleanOutcome.message)
+                assertTrue(protectedRunner.commands.isEmpty(), "Pre-dispatch protectedVersions failure must not invoke SDKMAN")
+                assertEquals(1, resolverCalls.get(), "redactErrorOutput must reuse cached ResolvedSdkmanEnvironment homes")
+
+                // 2. CancellationException from protectedVersions() still propagates.
+                val cancellingProtectedStore =
+                    object : ProtectedVersionStore {
+                        override fun load(): Set<ProtectedVersion> = throw CancellationException("cancelled protected read")
+
+                        override fun save(versions: Set<ProtectedVersion>) = Unit
+                    }
+                val cancellingRepo =
+                    JvmSdkmanRepository(FileSystem.SYSTEM, { home }, cancellingProtectedStore) { RecordingRunner(home) }
+                assertFailsWith<CancellationException> { cancellingRepo.uninstall("java", "17.0.1-tem") }
+                assertFailsWith<CancellationException> { cancellingRepo.cleanLocalOnly("java", listOf("17.0.1-tem")) }
+
+                // 3. Pre-dispatch installedVersionsFor() IllegalStateException returns Failed without invoking Uninstall.
+                val canonicalHome = FileSystem.SYSTEM.canonicalize(home)
+                val unreadableCandidateFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun list(dir: Path): List<Path> {
+                            if (dir == canonicalHome / "candidates" / "java") {
+                                throw IOException("permission denied reading $home/candidates/java")
+                            }
+                            return super.list(dir)
+                        }
+                    }
+                val cleanRunner = RecordingRunner(home)
+                val unreadableRepo = JvmSdkmanRepository(unreadableCandidateFs, { home }) { cleanRunner }
+                val unreadableOutcome = unreadableRepo.cleanLocalOnly("java", listOf("17.0.1-tem"))
+                assertFalse(unreadableOutcome.success)
+                assertEquals(CommandOutcomeStatus.Failed, unreadableOutcome.status)
+                assertFalse(home.toString() in unreadableOutcome.message, unreadableOutcome.message)
+                assertFalse(cleanRunner.commands.any { it is SdkmanCommand.Uninstall })
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(root, mustExist = false)
+            }
+        }
+
+    @Test
     fun cleanLocalOnlyPreservesSingleVersionOutcomeAndDistinguishesBatchFailureFromIndeterminate() =
         runBlocking {
             val home = sdkmanTestDirectory("zephyr-sdkman-clean-outcomes-").toString().toPath()

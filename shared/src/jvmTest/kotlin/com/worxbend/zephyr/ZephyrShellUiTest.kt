@@ -20,11 +20,14 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.click
@@ -42,7 +45,9 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.rightClick
@@ -66,6 +71,9 @@ import com.worxbend.zephyr.domain.ConnectivityStatus
 import com.worxbend.zephyr.domain.DiskImpactEstimate
 import com.worxbend.zephyr.domain.DiskImpactKind
 import com.worxbend.zephyr.domain.EstimateConfidence
+import com.worxbend.zephyr.domain.IntegrityCheck
+import com.worxbend.zephyr.domain.IntegrityCheckId
+import com.worxbend.zephyr.domain.IntegrityStatus
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.SdkmanCommandAction
@@ -73,6 +81,7 @@ import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.SnapshotRestoreProgress
 import com.worxbend.zephyr.settings.AppSettings
+import com.worxbend.zephyr.settings.TextScale
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
@@ -1115,6 +1124,164 @@ class ZephyrShellUiTest {
                 hasText("Settings flush failed") and
                     SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite),
             ).assertExists()
+        }
+
+    @Test
+    fun overlayScrimsAreNotKeyboardFocusableWhileClickAndActivityCloseFocusStillWork() =
+        runDesktopComposeUiTest(width = 500, height = 800) {
+            val viewModel = readyViewModel()
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                val navScrim = onNodeWithContentDescription("Close navigation")
+                navScrim
+                    .assertExists()
+                    .assertHasClickAction()
+                    .assertIsNotFocused()
+                navScrim.performSemanticsAction(SemanticsActions.RequestFocus)
+                waitForIdle()
+                navScrim.assertIsNotFocused()
+
+                repeat(8) {
+                    onRoot().performKeyInput { pressKey(Key.Tab) }
+                    waitForIdle()
+                    navScrim.assertIsNotFocused()
+                }
+
+                navScrim.performMouseInput {
+                    click(Offset(right - 16f, centerY))
+                }
+                waitForIdle()
+                navScrim.assertDoesNotExist()
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                navScrim.performSemanticsAction(SemanticsActions.OnClick)
+                waitForIdle()
+                navScrim.assertDoesNotExist()
+
+                runOnIdle { viewModel.toggleActivityCenter() }
+                waitForIdle()
+                onNodeWithText("Close").assertIsFocused()
+                val activityScrim = onNodeWithContentDescription("Close activity panel")
+                activityScrim
+                    .assertExists()
+                    .assertHasClickAction()
+                    .assertIsNotFocused()
+                activityScrim.performSemanticsAction(SemanticsActions.RequestFocus)
+                waitForIdle()
+                activityScrim.assertIsNotFocused()
+
+                repeat(6) {
+                    onRoot().performKeyInput { pressKey(Key.Tab) }
+                    waitForIdle()
+                    activityScrim.assertIsNotFocused()
+                }
+
+                activityScrim.performSemanticsAction(SemanticsActions.OnClick)
+                waitForIdle()
+                assertFalse((viewModel.state.value as ZephyrUiState.Ready).activityCenterOpen)
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun globalSearchLiveRegionShutdownScrollingAndDiagnosticsAccessibilityWork() =
+        runDesktopComposeUiTest(width = 640, height = 360) {
+            var retries = 0
+            var exits = 0
+            setContent {
+                AppShutdownScreen(
+                    failure = "Settings flush timed out after waiting for disk acknowledgement.",
+                    onRetry = { retries++ },
+                    onExitWithoutAcknowledgement = { exits++ },
+                    textScale = TextScale.Percent200,
+                    reducedMotion = true,
+                )
+            }
+            waitForIdle()
+
+            onNodeWithText("Retry shutdown").performScrollTo().assertIsDisplayed().performClick()
+            onNodeWithText("Exit without confirmation").performScrollTo().assertIsDisplayed().performClick()
+            runOnIdle {
+                assertEquals(1, retries)
+                assertEquals(1, exits)
+            }
+        }
+
+    @Test
+    fun globalSearchAnnouncesNonBlankResultCountPolitelyAndDiagnosticsMergesStatusSemantics() =
+        runDesktopComposeUiTest(width = 1000, height = 800) {
+            val ports = MemoryRouteServices()
+            var showDiagnostics by mutableStateOf(false)
+            val readyWithIntegrity =
+                memoryReady().copy(
+                    integrityChecks =
+                        listOf(
+                            IntegrityCheck(
+                                id = IntegrityCheckId.RequiredScripts,
+                                title = "Required scripts",
+                                status = IntegrityStatus.Passed,
+                                detail = "SDKMAN init scripts are present.",
+                            ),
+                        ),
+                )
+            setContent {
+                CompositionLocalProvider(LocalAppServices provides ports.services) {
+                    ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                        if (!showDiagnostics) {
+                            GlobalSearchDialog(
+                                state = readyWithIntegrity,
+                                onDismiss = {},
+                                onSelect = {},
+                            )
+                        } else {
+                            DiagnosticsScreen(
+                                state = readyWithIntegrity,
+                                onRunConnectionDiagnostics = {},
+                                onRefreshIntegrity = {},
+                                onExportDiagnostics = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+
+            onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertCountEquals(0)
+            onNode(hasSetTextAction()).performTextInput("overview")
+            waitForIdle()
+            onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertExists()
+
+            runOnIdle { showDiagnostics = true }
+            waitForIdle()
+            onNodeWithContentDescription("Copy SDKMAN home").assertExists()
+            onNode(hasText("SDKMAN home") and hasContentDescription("Healthy status")).assertExists()
+            onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+                .performScrollToNode(hasText("Required scripts"))
+            waitForIdle()
+            onNodeWithText("Required scripts").assertExists()
+            onNode(hasText("Passed") and hasContentDescription("Success: Passed")).assertExists()
         }
 
     private fun readyViewModel(): ZephyrViewModel {

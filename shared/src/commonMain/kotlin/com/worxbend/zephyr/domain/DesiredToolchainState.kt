@@ -69,40 +69,11 @@ data class DesiredStateDrift(
                 }
 }
 
-private data class MergedCandidateState(
-    val candidate: String,
-    val defaultVersion: String?,
-    val installedVersions: Set<String>,
-    val installedLocalOnlyVersions: Set<String>,
-)
-
 fun calculateDesiredStateDrift(
     desired: DesiredToolchainState,
     currentCandidates: List<Candidate>,
 ): DesiredStateDrift {
-    val currentByName =
-        currentCandidates
-            .groupBy(Candidate::name)
-            .mapValues { (name, entries) ->
-                val installedVersions =
-                    entries
-                        .asSequence()
-                        .flatMap { it.installedVersionNames().asSequence() }
-                        .toSet()
-                val installedLocalOnlyVersions =
-                    entries
-                        .asSequence()
-                        .flatMap { it.installedVersions.asSequence() }
-                        .filter { it.isInstalled && it.isConfirmedLocalOnly }
-                        .map(CandidateVersion::version)
-                        .toSet()
-                MergedCandidateState(
-                    candidate = name,
-                    defaultVersion = entries.mapNotNull(Candidate::defaultVersion).distinct().singleOrNull(),
-                    installedVersions = installedVersions,
-                    installedLocalOnlyVersions = installedLocalOnlyVersions,
-                )
-            }
+    val currentByName = currentCandidates.installedStateByName()
     val desiredByName = desired.candidates.associateBy(DesiredCandidateState::candidate)
     val sortedDesired = desired.candidates.sortedBy(DesiredCandidateState::candidate)
     val missing =
@@ -116,10 +87,8 @@ fun calculateDesiredStateDrift(
     val defaults =
         sortedDesired.mapNotNull { target ->
             val current = currentByName[target.candidate]
-            val currentDefault = current?.defaultVersion
-            val installed = current?.installedVersions.orEmpty()
             target.defaultVersion
-                ?.takeIf { it !in installed || it != currentDefault }
+                ?.takeIf { current?.isActiveDefault(it) != true }
                 ?.let { InstallTarget(target.candidate, it) }
         }
     val extras =

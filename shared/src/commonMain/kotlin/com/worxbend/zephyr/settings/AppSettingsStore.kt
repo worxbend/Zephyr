@@ -158,35 +158,46 @@ class AppSettingsStore(
 
     init {
         scope.launch {
-            load()
-            for (request in requests) {
-                when (request) {
-                    is Request.Update -> {
-                        // A failed load is not permission to overwrite unreadable settings.
-                        if (!loaded) continue
-                        val next =
-                            try {
-                                request.transform(_state.value)
-                            } catch (exception: Exception) {
-                                if (exception is CancellationException) throw exception
-                                fail(SettingsFailureReason.Transform, exception)
-                                continue
-                            }
-                        if (next != _state.value) {
-                            revision++
-                            _state.value = next
-                            _saveStatus.value = SettingsSaveStatus.Dirty(revision, savedRevision)
+            try {
+                runActorLoop()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                terminateOnFatalFailure(failure)
+                throw failure
+            }
+        }
+    }
+
+    private suspend fun runActorLoop() {
+        load()
+        for (request in requests) {
+            when (request) {
+                is Request.Update -> {
+                    // A failed load is not permission to overwrite unreadable settings.
+                    if (!loaded) continue
+                    val next =
+                        try {
+                            request.transform(_state.value)
+                        } catch (exception: Exception) {
+                            if (exception is CancellationException) throw exception
+                            fail(SettingsFailureReason.Transform, exception)
+                            continue
                         }
-                        if (revision != savedRevision) save()
+                    if (next != _state.value) {
+                        revision++
+                        _state.value = next
+                        _saveStatus.value = SettingsSaveStatus.Dirty(revision, savedRevision)
                     }
+                    if (revision != savedRevision) save()
+                }
 
-                    Request.Retry -> {
-                        performRetry()
-                    }
+                Request.Retry -> {
+                    performRetry()
+                }
 
-                    is Request.Close -> {
-                        if (handleClose(request.drain)) break
-                    }
+                is Request.Close -> {
+                    if (handleClose(request.drain)) break
                 }
             }
         }
@@ -378,7 +389,7 @@ class AppSettingsStore(
                     }
                 }
             if (ready is Admission.Closing && ready.drain === drain) {
-                requests.send(Request.Close(drain))
+                requests.trySend(Request.Close(drain))
             }
         }
     }
@@ -528,6 +539,47 @@ class AppSettingsStore(
             fail(SettingsFailureReason.Save, exception)
         }
     }
+
+    private fun terminateOnFatalFailure(failure: Throwable) {
+        val failedStatus =
+            currentFailureStatus()
+                ?: SettingsSaveStatus.Failed(revision, savedRevision, fatalFailureReason()).also {
+                    _saveStatus.value = it
+                }
+        val result = SettingsCloseResult.Failed(failedStatus)
+        var activeDrain: CloseDrain? = null
+        while (true) {
+            when (val current = admission.value) {
+                is Admission.Closed -> {
+                    break
+                }
+
+                is Admission.Open -> {
+                    if (admission.compareAndSet(current, Admission.Closed(result))) {
+                        break
+                    }
+                }
+
+                is Admission.Closing -> {
+                    if (admission.compareAndSet(current, Admission.Closed(result))) {
+                        activeDrain = current.drain
+                        break
+                    }
+                }
+            }
+        }
+        activeDrain?.acknowledgement?.complete(result)
+        requests.close()
+        scope.cancel()
+        ZephyrLogger.error("Application settings actor stopped after a fatal failure.", failure)
+    }
+
+    private fun fatalFailureReason(): SettingsFailureReason =
+        when {
+            !loaded -> SettingsFailureReason.Load
+            _saveStatus.value is SettingsSaveStatus.Saving -> SettingsFailureReason.Save
+            else -> SettingsFailureReason.Transform
+        }
 
     private fun fail(
         reason: SettingsFailureReason,

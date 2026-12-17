@@ -399,4 +399,92 @@ class JvmCandidateMetadataCacheStoreTest {
             okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
         }
     }
+
+    @Test
+    fun parseCandidateCacheRejectsEmbeddedUserinfoAndOversizedWebsiteUrls() {
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        val validName = encoder.encodeToString("gradle".toByteArray())
+        val validDisplay = encoder.encodeToString("Gradle".toByteArray())
+        val maxLengthUrl = "https://gradle.org/" + "a".repeat(2_048 - "https://gradle.org/".length)
+        val oversizedUrl = maxLengthUrl + "a"
+
+        val rejectedUrls =
+            listOf(
+                "https://user:pass@gradle.org/releases",
+                "https://user@gradle.org",
+                "https://@gradle.org/releases",
+                "http://token@sdkman.io/path",
+                oversizedUrl,
+            )
+        for (badUrl in rejectedUrls) {
+            val encodedUrl = encoder.encodeToString(badUrl.toByteArray())
+            assertFailsWith<IllegalArgumentException>("Expected rejection for websiteUrl '$badUrl'") {
+                parseCandidateCache(
+                    "zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n" +
+                        "$validName\t$validDisplay\t-\t-\t$encodedUrl\tSdk\n",
+                )
+            }
+        }
+
+        val acceptedUrls =
+            listOf(
+                maxLengthUrl,
+                "https://gradle.org/@team/releases",
+                "http://sdkman.io:8080/candidates",
+            )
+        for (validUrl in acceptedUrls) {
+            val encodedUrl = encoder.encodeToString(validUrl.toByteArray())
+            val parsed =
+                parseCandidateCache(
+                    "zephyr-candidate-cache=1\ncached-at-epoch-millis=42\n" +
+                        "$validName\t$validDisplay\t-\t-\t$encodedUrl\tSdk\n",
+                )
+            assertEquals(validUrl, parsed.items.single().websiteUrl)
+        }
+    }
+
+    @Test
+    fun saveRejectsMalformedPayloadWithoutOverwritingHealthyCache() {
+        val root = sdkmanTestDirectory("zephyr-cache-write-parity-")
+        try {
+            val path = root.resolve("catalog.cache")
+            val healthy =
+                listOf(
+                    CandidateCatalogItem(
+                        name = "gradle",
+                        displayName = "Gradle",
+                        stableVersion = "8.14",
+                        description = "Build tool",
+                        websiteUrl = "https://gradle.org",
+                        kind = CandidateKind.Sdk,
+                        isInstalled = false,
+                    ),
+                )
+            val store = JvmCandidateMetadataCacheStore(path) { 42L }
+            store.save(healthy)
+            val before = Files.readAllBytes(path)
+
+            val malformedPayloads =
+                listOf(
+                    listOf(healthy.single().copy(name = "../evil")),
+                    listOf(healthy.single().copy(displayName = "   ")),
+                    listOf(healthy.single().copy(displayName = "Gradle\u0007")),
+                    listOf(healthy.single().copy(stableVersion = "8.14\nnext")),
+                    listOf(healthy.single().copy(websiteUrl = "https://user:pass@gradle.org")),
+                    listOf(healthy.single(), healthy.single().copy(displayName = "Duplicate")),
+                )
+            malformedPayloads.forEach { payload ->
+                JvmCandidateMetadataCacheStore(path) { 99L }.save(payload)
+                kotlin.test.assertContentEquals(before, Files.readAllBytes(path))
+            }
+
+            JvmCandidateMetadataCacheStore(path) { -1L }.save(healthy)
+            kotlin.test.assertContentEquals(before, Files.readAllBytes(path))
+            assertEquals(42L, store.load()?.cachedAtEpochMillis)
+            assertEquals(healthy, store.load()?.items)
+            Files.list(root).use { assertEquals(listOf(path), it.toList()) }
+        } finally {
+            okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
+        }
+    }
 }

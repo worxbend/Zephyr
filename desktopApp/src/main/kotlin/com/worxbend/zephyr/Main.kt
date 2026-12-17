@@ -11,21 +11,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.application
-import com.worxbend.zephyr.data.ProxyEnvironmentProvider
-import com.worxbend.zephyr.data.SdkmanHomePathResolver
 import com.worxbend.zephyr.data.configureSensitiveLogPaths
 import com.worxbend.zephyr.data.createActivityStore
 import com.worxbend.zephyr.data.createBrowserLauncher
 import com.worxbend.zephyr.data.createClipboardService
 import com.worxbend.zephyr.data.createDesktopNotificationService
+import com.worxbend.zephyr.data.createDesktopProxyConfigurationService
+import com.worxbend.zephyr.data.createDesktopSdkmanHomeConfigurationService
 import com.worxbend.zephyr.data.createDiagnosticsExporter
 import com.worxbend.zephyr.data.createEnvironmentSnapshotService
 import com.worxbend.zephyr.data.createOperationJournalExporter
 import com.worxbend.zephyr.data.createOperationStore
 import com.worxbend.zephyr.data.createPortablePreferencesService
 import com.worxbend.zephyr.data.createProjectToolchainService
-import com.worxbend.zephyr.data.createProxyConfigurationService
-import com.worxbend.zephyr.data.createSdkmanHomeConfigurationService
 import com.worxbend.zephyr.data.createSdkmanRepository
 import com.worxbend.zephyr.data.createTerminalLauncher
 import com.worxbend.zephyr.logging.ZephyrLogger
@@ -140,27 +138,19 @@ fun main() {
 
 /** The only production assembly point; common code receives ports, never adapter factories. */
 private fun createRuntime(): AppRuntime {
-    val proxyConfigurationService = createProxyConfigurationService()
-    val sdkmanHomeConfigurationService = createSdkmanHomeConfigurationService()
-    val proxyEnvironmentProvider =
-        requireNotNull(proxyConfigurationService as? ProxyEnvironmentProvider) {
-            "Desktop runtime requires a ProxyConfigurationService implementing ProxyEnvironmentProvider."
-        }
-    val sdkmanHomePathResolver =
-        requireNotNull(sdkmanHomeConfigurationService as? SdkmanHomePathResolver) {
-            "Desktop runtime requires an SdkmanHomeConfigurationService implementing SdkmanHomePathResolver."
-        }
-    configureSensitiveLogPaths(sdkmanHomePathResolver)
+    val proxyConfigurationService = createDesktopProxyConfigurationService()
+    val sdkmanHomeConfigurationService = createDesktopSdkmanHomeConfigurationService()
+    configureSensitiveLogPaths(sdkmanHomeConfigurationService)
     val settingsRepository = createAppSettingsRepository()
     val sdkmanRepository =
         createSdkmanRepository(
-            proxyEnvironmentProvider = proxyEnvironmentProvider,
-            sdkmanHomePathResolver = sdkmanHomePathResolver,
+            proxyConfigurationService = proxyConfigurationService,
+            sdkmanHomeConfigurationService = sdkmanHomeConfigurationService,
         )
-    val journalExporter = createOperationJournalExporter(sdkmanHomePathResolver)
-    val diagnosticsExporter = createDiagnosticsExporter(sdkmanHomePathResolver)
-    val operationStore = createOperationStore(sdkmanHomePathResolver)
-    val activityStore = createActivityStore(sdkmanHomePathResolver)
+    val journalExporter = createOperationJournalExporter(sdkmanHomeConfigurationService)
+    val diagnosticsExporter = createDiagnosticsExporter(sdkmanHomeConfigurationService)
+    val operationStore = createOperationStore(sdkmanHomeConfigurationService)
+    val activityStore = createActivityStore(sdkmanHomeConfigurationService)
     val desktopNotificationService = createDesktopNotificationService()
     val services =
         AppServices(

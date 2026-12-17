@@ -136,7 +136,7 @@ class OperationCoordinator(
                     it.copy(
                         initialized = true,
                         ledgerFailure =
-                            "Task ledger could not be loaded: ${failure.message ?: "storage unavailable"}. " +
+                            "Task ledger could not be loaded: ${failure.messageOr("storage unavailable")}. " +
                                 "Mutations are blocked; the original ledger is preserved.",
                     )
                 }
@@ -175,16 +175,44 @@ class OperationCoordinator(
         admission: CompletableDeferred<OperationAdmission>,
         onAdmitted: (Long) -> Unit,
     ) {
+        val id = tryAdmitOperation(transaction, admission) ?: return
+        executeAdmittedOperation(id, transaction, admission, onAdmitted)
+    }
+
+    private suspend fun tryAdmitOperation(
+        transaction: SdkmanTransaction,
+        admission: CompletableDeferred<OperationAdmission>,
+    ): Long? {
         val rejection = readinessRejection()
         if (rejection != null) {
             admission.complete(OperationAdmission.Rejected(rejection))
-            return
+            return null
         }
         val id = nextId++
-        var admitted = false
+        return try {
+            if (admitEntry(id, transaction, admission)) id else null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ZephyrLogger.warn("Operation #$id stopped before durable admission.", failure)
+            if (!admission.isCompleted) {
+                admission.complete(
+                    OperationAdmission.Rejected(
+                        "Task admission failed: ${failure.messageOr("unexpected failure")}.",
+                    ),
+                )
+            }
+            null
+        }
+    }
+
+    private suspend fun executeAdmittedOperation(
+        id: Long,
+        transaction: SdkmanTransaction,
+        admission: CompletableDeferred<OperationAdmission>,
+        onAdmitted: (Long) -> Unit,
+    ) {
         try {
-            if (!admitEntry(id, transaction, admission)) return
-            admitted = true
             try {
                 onAdmitted(id)
             } finally {
@@ -192,15 +220,28 @@ class OperationCoordinator(
             }
             execute(id, transaction)
         } catch (cancelled: CancellationException) {
-            handleOperationCancellation(id, admitted)
+            interruptForAbort(
+                id = id,
+                message = "Task execution was interrupted; any in-flight outcome must be verified.",
+                primary = cancelled,
+            )
             throw cancelled
         } catch (failure: Exception) {
-            handleOperationFailure(id, admitted, failure, admission)
+            ZephyrLogger.warn("Operation #$id stopped due to an unexpected failure.", failure)
+            interruptAndPersist(
+                id = id,
+                message = "Task execution stopped: ${failure.messageOr("unexpected failure")}.",
+                activeStepStatus = activeStepStatusForInterruption(),
+            )
         } catch (failure: Throwable) {
-            handleFatalOperationError(id, admitted)
+            interruptForAbort(
+                id = id,
+                message = "Task execution stopped due to a fatal error.",
+                primary = failure,
+            )
             throw failure
         } finally {
-            finishSubmittedOperation(id, admitted)
+            finishAdmittedOperation(id)
         }
     }
 
@@ -213,71 +254,31 @@ class OperationCoordinator(
         }
     }
 
-    private suspend fun handleOperationCancellation(
+    private suspend fun interruptForAbort(
         id: Long,
-        admitted: Boolean,
+        message: String,
+        primary: Throwable,
     ) {
-        if (admitted) {
+        try {
             interruptAndPersist(
                 id = id,
-                message = "Task execution was interrupted; any in-flight outcome must be verified.",
+                message = message,
                 activeStepStatus = activeStepStatusForInterruption(),
             )
-        } else {
-            rollbackUnadmitted(id)
-        }
-    }
-
-    private suspend fun handleOperationFailure(
-        id: Long,
-        admitted: Boolean,
-        failure: Exception,
-        admission: CompletableDeferred<OperationAdmission>,
-    ) {
-        ZephyrLogger.warn("Operation #$id stopped due to an unexpected failure.", failure)
-        if (admitted) {
-            interruptAndPersist(
-                id = id,
-                message = "Task execution stopped: ${failure.message ?: "unexpected failure"}.",
-                activeStepStatus = activeStepStatusForInterruption(),
-            )
-        } else {
-            rollbackUnadmitted(id)
-            if (!admission.isCompleted) {
-                admission.complete(
-                    OperationAdmission.Rejected(
-                        "Task admission failed: ${failure.message ?: "unexpected failure"}.",
-                    ),
-                )
+        } catch (secondary: Throwable) {
+            unpersistedChanges.value = true
+            if (secondary !== primary) {
+                primary.addSuppressed(secondary)
             }
+            ZephyrLogger.warn("Operation #$id cleanup failed after abort.", secondary)
         }
     }
 
-    private suspend fun handleFatalOperationError(
-        id: Long,
-        admitted: Boolean,
-    ) {
-        if (admitted) {
-            interruptAndPersist(
-                id = id,
-                message = "Task execution stopped due to a fatal error.",
-                activeStepStatus = activeStepStatusForInterruption(),
-            )
-        } else {
-            rollbackUnadmitted(id)
-        }
-    }
-
-    private fun finishSubmittedOperation(
-        id: Long,
-        admitted: Boolean,
-    ) {
+    private fun finishAdmittedOperation(id: Long) {
         externalStepInFlight = false
         _state.update { it.copy(liveOperationIds = emptySet()) }
-        if (admitted) {
-            val completed = _state.value.entries.firstOrNull { it.id == id && it.status != OperationStatus.Running }
-            if (completed != null) onCompletion(completed)
-        }
+        val completed = _state.value.entries.firstOrNull { it.id == id && it.status != OperationStatus.Running }
+        if (completed != null) onCompletion(completed)
     }
 
     private suspend fun admitEntry(
@@ -286,19 +287,15 @@ class OperationCoordinator(
         admission: CompletableDeferred<OperationAdmission>,
     ): Boolean {
         val entry = OperationJournalEntry(id, transaction, clock().coerceAtLeast(0L))
-        _state.update { it.copy(entries = listOf(entry) + it.entries, liveOperationIds = setOf(id)) }
-        if (!persistPreAdmission()) {
-            rollbackUnadmitted(id)
+        val candidateEntries = listOf(entry) + _state.value.entries
+        if (!persistSnapshot(candidateEntries)) {
             admission.complete(
                 OperationAdmission.Rejected("The task ledger could not be saved, so the operation was not started."),
             )
             return false
         }
+        _state.update { it.copy(entries = candidateEntries, liveOperationIds = setOf(id)) }
         return true
-    }
-
-    private fun rollbackUnadmitted(id: Long) {
-        _state.update { it.copy(entries = it.entries.filterNot { item -> item.id == id }) }
     }
 
     private fun activeStepStatusForInterruption(): OperationStepStatus =
@@ -332,7 +329,7 @@ class OperationCoordinator(
                 outcome = "Skipped because the required install did not succeed.",
             )
         }
-        updateStep(context.id, index, OperationStepStatus.Running, null)
+        markStepRunning(context.id, index)
         if (!persistLedger()) {
             stopForLedgerFailure(context.id, index)
             return StepOutcome.LedgerStopped
@@ -391,13 +388,16 @@ class OperationCoordinator(
         outcome: String?,
     ): StepOutcome {
         val isFinalStep = index == context.transaction.commands.lastIndex
-        updateStep(
-            id = context.id,
-            index = index,
-            status = status,
-            outcome = outcome,
-            finalizeWith = if (isFinalStep) context.transaction else null,
-        )
+        val current = entry(context.id)
+        val completedAt = clampedNow(current)
+        val updated = current.withUpdatedStep(index, status, outcome, completedAt)
+        val nextEntry =
+            if (isFinalStep) {
+                finalizeEntrySnapshot(updated, context.transaction, completedAt)
+            } else {
+                updated
+            }
+        replace(nextEntry)
         if (persistLedger()) return StepOutcome.Continue
         if (!isFinalStep) {
             stopForLedgerFailure(context.id, index)
@@ -482,35 +482,34 @@ class OperationCoordinator(
         )
     }
 
-    private fun updateStep(
+    private fun markStepRunning(
         id: Long,
+        index: Int,
+    ) {
+        val current = entry(id)
+        replace(current.withUpdatedStep(index, OperationStepStatus.Running, outcome = null, completedAtEpochMillis = null))
+    }
+
+    private fun OperationJournalEntry.withUpdatedStep(
         index: Int,
         status: OperationStepStatus,
         outcome: String?,
-        finalizeWith: SdkmanTransaction? = null,
-    ) {
-        val current = entry(id)
-        val completedAt = if (status == OperationStepStatus.Running) null else clampedNow(current)
-        val updatedSteps =
-            current.steps.map { step ->
-                if (step.index == index) {
-                    step.copy(
-                        status = status,
-                        outcome = outcome,
-                        completedAtEpochMillis = completedAt,
-                    )
-                } else {
-                    step
-                }
-            }
-        val updatedEntry =
-            if (finalizeWith != null) {
-                finalizeEntrySnapshot(current.copy(steps = updatedSteps), finalizeWith, completedAt ?: clampedNow(current))
-            } else {
-                current.copy(steps = updatedSteps)
-            }
-        replace(updatedEntry)
-    }
+        completedAtEpochMillis: Long?,
+    ): OperationJournalEntry =
+        copy(
+            steps =
+                steps.map { step ->
+                    if (step.index == index) {
+                        step.copy(
+                            status = status,
+                            outcome = outcome,
+                            completedAtEpochMillis = completedAtEpochMillis,
+                        )
+                    } else {
+                        step
+                    }
+                },
+        )
 
     private fun clampedNow(entry: OperationJournalEntry): Long = maxOf(clock(), entry.startedAtEpochMillis)
 
@@ -573,8 +572,6 @@ class OperationCoordinator(
         return persistSnapshot()
     }
 
-    private suspend fun persistPreAdmission(): Boolean = persistSnapshot()
-
     private suspend fun persistSnapshot(entries: List<OperationJournalEntry> = _state.value.entries): Boolean =
         try {
             store.save(entries)
@@ -585,7 +582,11 @@ class OperationCoordinator(
             throw cancelled
         } catch (failure: Exception) {
             ZephyrLogger.warn("Task ledger could not be saved.", failure)
-            _state.update { it.copy(ledgerFailure = "Task ledger could not be saved: ${failure.message ?: "storage unavailable"}.") }
+            _state.update {
+                it.copy(
+                    ledgerFailure = "Task ledger could not be saved: ${failure.messageOr("storage unavailable")}.",
+                )
+            }
             false
         }
 
@@ -640,6 +641,8 @@ class OperationCoordinator(
         data object LedgerStopped : StepOutcome
     }
 }
+
+private fun Throwable.messageOr(fallback: String): String = message?.takeIf(String::isNotBlank) ?: fallback
 
 private fun SdkmanTransaction.summaryLabel(): String =
     when (this) {

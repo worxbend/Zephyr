@@ -2,6 +2,7 @@ package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.logging.ZephyrLogger
+import com.worxbend.zephyr.storage.restoreKeyAfterFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -22,15 +23,20 @@ import java.util.prefs.Preferences
 
 fun interface ProxyEnvironmentProvider {
     fun environment(): Map<String, String>
+
+    suspend fun environmentAsync(): Map<String, String> = environment()
 }
+
+interface DesktopProxyConfigurationService :
+    ProxyConfigurationService,
+    ProxyEnvironmentProvider
 
 /** Coordinates a single settings snapshot and identity-bound staged secrets. Not a cross-process transaction. */
 internal class JvmProxyConfigurationService(
     private val preferences: Preferences = Preferences.userNodeForPackage(JvmProxyConfigurationService::class.java),
     private val secrets: ProxySecretStore = SecretToolProxyStore(),
     private val lock: Mutex = Mutex(),
-) : ProxyConfigurationService,
-    ProxyEnvironmentProvider {
+) : DesktopProxyConfigurationService {
     override suspend fun load(): ProxyConfiguration =
         withContext(Dispatchers.IO) {
             lock.withLock {
@@ -64,6 +70,8 @@ internal class JvmProxyConfigurationService(
         val previous =
             try {
                 readSnapshot()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (failure: Exception) {
                 logProxyFailure("read-snapshot", failure)
                 return ProxySaveResult(false, "Proxy settings could not be read; no changes were made.")
@@ -89,6 +97,8 @@ internal class JvmProxyConfigurationService(
         try {
             encode(next)
             encode(intent)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: SnapshotStorageLimitException) {
             logProxyFailure("encode-snapshot-limit", failure)
             return ProxySaveResult(false, "Proxy settings exceed the supported storage limit.")
@@ -205,6 +215,8 @@ internal class JvmProxyConfigurationService(
                 val snapshot =
                     try {
                         readSnapshot()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (failure: Exception) {
                         logProxyFailure("clear-read-snapshot", failure)
                         return@withLock ProxySaveResult(false, "Proxy settings could not be read; password clearance was not verified.")
@@ -221,6 +233,8 @@ internal class JvmProxyConfigurationService(
                 try {
                     if (bindings.isNotEmpty()) persist(snapshot.copy(binding = null, pendingCleanup = emptyList()))
                     ProxySaveResult(true, "Stored proxy password cleared.")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (failure: Exception) {
                     logProxyFailure("clear-persist-snapshot", failure)
                     ProxySaveResult(false, "Password absence was verified, but settings cleanup needs retry.", recoveryRequired = true)
@@ -251,26 +265,36 @@ internal class JvmProxyConfigurationService(
             false
         }
 
-    /** Synchronous factory callback stays source compatible, but backend work remains deadline-bound. */
-    override fun environment(): Map<String, String> =
-        runBlocking(Dispatchers.IO) {
+    override suspend fun environmentAsync(): Map<String, String> =
+        withContext(Dispatchers.IO) {
             lock.withLock {
                 val snapshot = readSnapshot()
                 val configuration = snapshot.configuration
                 if (!configuration.enabled || configuration.validationError() != null) return@withLock emptyMap()
-                val lookup = snapshot.binding?.let { secrets.read(it) } ?: ProxySecretLookup.Missing
                 val password =
-                    when (lookup) {
-                        is ProxySecretLookup.Found -> {
-                            lookup.secret
-                        }
-
-                        ProxySecretLookup.Missing -> {
+                    when (val binding = snapshot.binding) {
+                        null -> {
                             null
                         }
 
-                        ProxySecretLookup.Unavailable, ProxySecretLookup.Failed -> {
-                            throw IllegalStateException("Proxy credential lookup failed; command environment was not created.")
+                        else -> {
+                            when (val lookup = secrets.read(binding)) {
+                                is ProxySecretLookup.Found -> {
+                                    lookup.secret
+                                }
+
+                                ProxySecretLookup.Missing -> {
+                                    throw IllegalStateException(
+                                        "Stored proxy credential is missing; command environment was not created.",
+                                    )
+                                }
+
+                                ProxySecretLookup.Unavailable, ProxySecretLookup.Failed -> {
+                                    throw IllegalStateException(
+                                        "Proxy credential lookup failed; command environment was not created.",
+                                    )
+                                }
+                            }
                         }
                     }
                 val credentials =
@@ -283,6 +307,9 @@ internal class JvmProxyConfigurationService(
                 mapOf("HTTP_PROXY" to proxy, "HTTPS_PROXY" to proxy, "http_proxy" to proxy, "https_proxy" to proxy)
             }
         }
+
+    /** Synchronous factory callback stays source compatible, but backend work remains deadline-bound. */
+    override fun environment(): Map<String, String> = runBlocking { environmentAsync() }
 
     private data class Snapshot(
         val configuration: ProxyConfiguration,
@@ -338,6 +365,8 @@ internal class JvmProxyConfigurationService(
                 check(cleanup.distinct().size == cleanup.size)
                 Snapshot(configuration, binding, cleanup)
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: Exception) {
             throw IllegalStateException("Proxy settings snapshot is invalid.", failure)
         }
@@ -398,4 +427,6 @@ internal class JvmProxyConfigurationService(
     }
 }
 
-actual fun createProxyConfigurationService(): ProxyConfigurationService = JvmProxyConfigurationService()
+fun createDesktopProxyConfigurationService(): DesktopProxyConfigurationService = JvmProxyConfigurationService()
+
+actual fun createProxyConfigurationService(): ProxyConfigurationService = createDesktopProxyConfigurationService()

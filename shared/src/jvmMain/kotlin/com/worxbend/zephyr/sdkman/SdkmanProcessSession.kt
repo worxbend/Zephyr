@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.logging.ZephyrLogger
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -61,207 +62,27 @@ internal class SdkmanProcessSession(
         try {
             return suspendCancellableCoroutine { continuation ->
                 continuation.invokeOnCancellation { stopping.set(true) }
-                thread(name = "zephyr-process-session", isDaemon = true) {
-                    var timedOut = false
-                    var failure: Throwable? = null
-                    var exitCode = -1
-                    val descendants = linkedSetOf<ProcessHandle>()
-                    val pumps = mutableListOf<Thread>()
-                    try {
-                        // Launch has its own worker: even a blocked native start cannot
-                        // pin cancellation, the deadline, or the supervising thread.
-                        thread(name = "zephyr-process-launch", isDaemon = true) {
-                            try {
-                                if (stopping.get()) {
-                                    processSlot.compareAndSet(ProcessSlot.Pending, ProcessSlot.LaunchCancelled)
-                                    return@thread
-                                }
-                                val launched = launch(builder)
-                                val published =
-                                    processSlot.compareAndSet(ProcessSlot.Pending, ProcessSlot.Active(launched))
-                                if (published) {
-                                    // Commands are non-interactive; preserve the former
-                                    // stream handler's EOF behavior for SDKMAN prompts.
-                                    // Once Active is published, the supervisor's finally block
-                                    // exclusively owns termination with observed descendants.
-                                    closeQuietly(launched.outputStream)
-                                } else {
-                                    try {
-                                        closeQuietly(launched.outputStream)
-                                        terminate(launched, grouped, emptySet())
-                                    } finally {
-                                        closeStreamsAsync(launched)
-                                    }
-                                }
-                            } catch (throwable: Throwable) {
-                                val publishedFailure =
-                                    processSlot.compareAndSet(
-                                        ProcessSlot.Pending,
-                                        ProcessSlot.LaunchFailed(throwable),
-                                    )
-                                if (throwable is Error && (!publishedFailure || stopping.get())) {
-                                    throw throwable
-                                }
-                            }
-                        }
-                        var pumping = false
-                        var hasDescendantSnapshot = false
-                        var lastDescendantSnapshotNanos = 0L
-                        while (!stopping.get()) {
-                            val remainingNanos = timeout.inWholeNanoseconds - (System.nanoTime() - started)
-                            if (remainingNanos <= 0L) {
-                                timedOut = true
-                                stopping.set(true)
-                                break
-                            }
-                            when (val slot = processSlot.get()) {
-                                is ProcessSlot.Active -> {
-                                    val running = slot.process
-                                    if (!pumping) {
-                                        pumps += pump(running.inputStream, stdout, "stdout")
-                                        pumps += pump(running.errorStream, stderr, "stderr")
-                                        pumping = true
-                                    }
-                                    val now = System.nanoTime()
-                                    if (!hasDescendantSnapshot || now - lastDescendantSnapshotNanos >= DESCENDANT_SNAPSHOT_INTERVAL_NANOS) {
-                                        runCatchingException {
-                                            descendants.removeIf { !it.isAlive }
-                                            running.toHandle().descendants().use { handles -> handles.forEach(descendants::add) }
-                                        }
-                                        hasDescendantSnapshot = true
-                                        lastDescendantSnapshotNanos = now
-                                    }
-                                    if (!running.isAlive) {
-                                        exitCode = running.exitValue()
-                                        break
-                                    }
-                                    val waitMillis =
-                                        TimeUnit.NANOSECONDS
-                                            .toMillis(remainingNanos)
-                                            .coerceAtLeast(1L)
-                                            .coerceAtMost(SUPERVISOR_WAIT_POLL_MILLIS)
-                                    if (running.waitFor(waitMillis, TimeUnit.MILLISECONDS)) {
-                                        exitCode = running.exitValue()
-                                        break
-                                    }
-                                }
-
-                                is ProcessSlot.LaunchFailed -> {
-                                    failure = slot.throwable
-                                    break
-                                }
-
-                                ProcessSlot.LaunchCancelled,
-                                ProcessSlot.Abandoned,
-                                -> {
-                                    break
-                                }
-
-                                ProcessSlot.Pending -> {
-                                    val waitMillis =
-                                        TimeUnit.NANOSECONDS
-                                            .toMillis(remainingNanos)
-                                            .coerceAtLeast(1L)
-                                            .coerceAtMost(LAUNCH_POLL_MILLIS)
-                                    Thread.sleep(waitMillis)
-                                }
-                            }
-                        }
-                    } catch (throwable: Throwable) {
-                        failure = throwable
-                    } finally {
-                        stopping.set(true)
-                        val running =
-                            when (val previous = processSlot.getAndSet(ProcessSlot.Abandoned)) {
-                                is ProcessSlot.Active -> {
-                                    previous.process
-                                }
-
-                                is ProcessSlot.LaunchFailed -> {
-                                    if (failure == null && !timedOut) {
-                                        failure = previous.throwable
-                                    }
-                                    null
-                                }
-
-                                ProcessSlot.Pending,
-                                ProcessSlot.LaunchCancelled,
-                                ProcessSlot.Abandoned,
-                                -> {
-                                    null
-                                }
-                            }
-                        val resumed = AtomicBoolean(false)
-                        try {
-                            if (running != null) {
-                                runCatchingException { terminate(running, grouped, descendants) }
-                            }
-                            val drainDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DRAIN_TIMEOUT_MILLIS)
-                            for (reader in pumps) {
-                                val remaining = drainDeadline - System.nanoTime()
-                                if (remaining <= 0L) break
-                                try {
-                                    reader.join(TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1L))
-                                } catch (_: InterruptedException) {
-                                    Thread.currentThread().interrupt()
-                                    break
-                                }
-                            }
-                        } catch (cleanupFailure: Throwable) {
-                            if (failure == null) {
-                                failure = cleanupFailure
-                            }
-                        } finally {
-                            val drainExceeded = pumps.any(Thread::isAlive)
-                            try {
-                                if (running != null) {
-                                    closeStreamsAsync(running)
-                                }
-                                failure?.let { error ->
-                                    runCatchingException {
-                                        ZephyrLogger.warn(
-                                            "SDKMAN process session failed (${error::class.simpleName ?: "Throwable"}).",
-                                        )
-                                    }
-                                }
-                            } finally {
-                                val messages =
-                                    buildList {
-                                        stderr.text().takeIf(String::isNotBlank)?.let(::add)
-                                        if (timedOut) add("Command timed out after $timeout.")
-                                        if (stdout.truncated || stderr.truncated) add("Command output was truncated.")
-                                        if (drainExceeded) add("Command output draining exceeded its cleanup deadline.")
-                                        if (stdout.readFailed || stderr.readFailed) {
-                                            add("Command output could not be read completely.")
-                                        }
-                                        if (failure != null) add("Command could not be launched or completed.")
-                                    }
-                                val outputIncomplete =
-                                    stdout.truncated ||
-                                        stderr.truncated ||
-                                        drainExceeded ||
-                                        stdout.readFailed ||
-                                        stderr.readFailed
-                                stopped.complete(Unit)
-                                if (resumed.compareAndSet(false, true)) {
-                                    val fatalFailure = failure?.takeIf { it !is Exception }
-                                    if (fatalFailure != null) {
-                                        continuation.resumeWithException(fatalFailure)
-                                    } else {
-                                        continuation.resume(
-                                            SdkmanCommandResult(
-                                                exitCode = if (timedOut) -1 else exitCode,
-                                                stdout = stdout.text(),
-                                                stderr = messages.joinToString("\n"),
-                                                timedOut = timedOut,
-                                                outputIncomplete = outputIncomplete,
-                                            ),
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                if (!continuation.isActive) {
+                    stopping.set(true)
+                    stopped.complete(Unit)
+                    return@suspendCancellableCoroutine
+                }
+                try {
+                    thread(name = "zephyr-process-session", isDaemon = true) {
+                        superviseProcess(
+                            builder = builder,
+                            grouped = grouped,
+                            timeout = timeout,
+                            started = started,
+                            stdout = stdout,
+                            stderr = stderr,
+                            continuation = continuation,
+                        )
                     }
+                } catch (throwable: Throwable) {
+                    stopping.set(true)
+                    stopped.complete(Unit)
+                    throw throwable
                 }
             }
         } finally {
@@ -269,6 +90,226 @@ internal class SdkmanProcessSession(
             // process a bounded opportunity to finish tree cleanup before join.
             stopping.set(true)
             withContext(NonCancellable) { withTimeoutOrNull(750) { stopped.await() } }
+        }
+    }
+
+    private fun superviseProcess(
+        builder: ProcessBuilder,
+        grouped: Boolean,
+        timeout: Duration,
+        started: Long,
+        stdout: SessionOutput,
+        stderr: SessionOutput,
+        continuation: CancellableContinuation<SdkmanCommandResult>,
+    ) {
+        var timedOut = false
+        var failure: Throwable? = null
+        var exitCode = -1
+        val descendants = linkedSetOf<ProcessHandle>()
+        val pumps = mutableListOf<Thread>()
+        try {
+            // Launch has its own worker: even a blocked native start cannot
+            // pin cancellation, the deadline, or the supervising thread.
+            thread(name = "zephyr-process-launch", isDaemon = true) {
+                try {
+                    if (stopping.get()) {
+                        processSlot.compareAndSet(ProcessSlot.Pending, ProcessSlot.LaunchCancelled)
+                        return@thread
+                    }
+                    val launched = launch(builder)
+                    val published =
+                        processSlot.compareAndSet(ProcessSlot.Pending, ProcessSlot.Active(launched))
+                    if (published) {
+                        // Commands are non-interactive; preserve the former
+                        // stream handler's EOF behavior for SDKMAN prompts.
+                        // Once Active is published, the supervisor's finally block
+                        // exclusively owns termination with observed descendants.
+                        closeQuietly(launched.outputStream)
+                    } else {
+                        try {
+                            closeQuietly(launched.outputStream)
+                            terminate(launched, grouped, emptySet())
+                        } finally {
+                            closeStreamsAsync(launched)
+                        }
+                    }
+                } catch (throwable: Throwable) {
+                    val publishedFailure =
+                        processSlot.compareAndSet(
+                            ProcessSlot.Pending,
+                            ProcessSlot.LaunchFailed(throwable),
+                        )
+                    if (throwable is Error && (!publishedFailure || stopping.get())) {
+                        throw throwable
+                    }
+                }
+            }
+            var pumping = false
+            var hasDescendantSnapshot = false
+            var lastDescendantSnapshotNanos = 0L
+            while (!stopping.get()) {
+                val remainingNanos = timeout.inWholeNanoseconds - (System.nanoTime() - started)
+                if (remainingNanos <= 0L) {
+                    timedOut = true
+                    stopping.set(true)
+                    break
+                }
+                when (val slot = processSlot.get()) {
+                    is ProcessSlot.Active -> {
+                        val running = slot.process
+                        if (!pumping) {
+                            pumps += pump(running.inputStream, stdout, "stdout")
+                            pumps += pump(running.errorStream, stderr, "stderr")
+                            pumping = true
+                        }
+                        val now = System.nanoTime()
+                        if (!hasDescendantSnapshot || now - lastDescendantSnapshotNanos >= DESCENDANT_SNAPSHOT_INTERVAL_NANOS) {
+                            runCatchingException {
+                                descendants.removeIf { !it.isAlive }
+                                running.toHandle().descendants().use { handles -> handles.forEach(descendants::add) }
+                            }
+                            hasDescendantSnapshot = true
+                            lastDescendantSnapshotNanos = now
+                        }
+                        if (!running.isAlive) {
+                            exitCode = running.exitValue()
+                            break
+                        }
+                        val waitMillis =
+                            TimeUnit.NANOSECONDS
+                                .toMillis(remainingNanos)
+                                .coerceAtLeast(1L)
+                                .coerceAtMost(SUPERVISOR_WAIT_POLL_MILLIS)
+                        if (running.waitFor(waitMillis, TimeUnit.MILLISECONDS)) {
+                            exitCode = running.exitValue()
+                            break
+                        }
+                    }
+
+                    is ProcessSlot.LaunchFailed -> {
+                        failure = slot.throwable
+                        break
+                    }
+
+                    ProcessSlot.LaunchCancelled,
+                    ProcessSlot.Abandoned,
+                    -> {
+                        break
+                    }
+
+                    ProcessSlot.Pending -> {
+                        val waitMillis =
+                            TimeUnit.NANOSECONDS
+                                .toMillis(remainingNanos)
+                                .coerceAtLeast(1L)
+                                .coerceAtMost(LAUNCH_POLL_MILLIS)
+                        Thread.sleep(waitMillis)
+                    }
+                }
+            }
+        } catch (throwable: Throwable) {
+            failure = throwable
+        } finally {
+            stopping.set(true)
+            val running =
+                when (val previous = processSlot.getAndSet(ProcessSlot.Abandoned)) {
+                    is ProcessSlot.Active -> {
+                        previous.process
+                    }
+
+                    is ProcessSlot.LaunchFailed -> {
+                        if (failure == null && !timedOut) {
+                            failure = previous.throwable
+                        }
+                        null
+                    }
+
+                    ProcessSlot.Pending,
+                    ProcessSlot.LaunchCancelled,
+                    ProcessSlot.Abandoned,
+                    -> {
+                        null
+                    }
+                }
+            try {
+                if (running != null) {
+                    runCatchingException { terminate(running, grouped, descendants) }
+                }
+                val drainDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DRAIN_TIMEOUT_MILLIS)
+                for (reader in pumps) {
+                    val remaining = drainDeadline - System.nanoTime()
+                    if (remaining <= 0L) break
+                    try {
+                        reader.join(TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1L))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+            } catch (cleanupFailure: Throwable) {
+                val existingFailure = failure
+                when {
+                    existingFailure == null -> {
+                        failure = cleanupFailure
+                    }
+
+                    cleanupFailure !is Exception && existingFailure is Exception -> {
+                        cleanupFailure.addSuppressed(existingFailure)
+                        failure = cleanupFailure
+                    }
+
+                    cleanupFailure !== existingFailure -> {
+                        existingFailure.addSuppressed(cleanupFailure)
+                    }
+                }
+            } finally {
+                val drainExceeded = pumps.any(Thread::isAlive)
+                try {
+                    if (running != null) {
+                        closeStreamsAsync(running)
+                    }
+                    failure?.let { error ->
+                        runCatchingException {
+                            ZephyrLogger.warn(
+                                "SDKMAN process session failed (${error::class.simpleName ?: "Throwable"}).",
+                            )
+                        }
+                    }
+                } finally {
+                    val messages =
+                        buildList {
+                            stderr.text().takeIf(String::isNotBlank)?.let(::add)
+                            if (timedOut) add("Command timed out after $timeout.")
+                            if (stdout.truncated || stderr.truncated) add("Command output was truncated.")
+                            if (drainExceeded) add("Command output draining exceeded its cleanup deadline.")
+                            if (stdout.readFailed || stderr.readFailed) {
+                                add("Command output could not be read completely.")
+                            }
+                            if (failure != null) add("Command could not be launched or completed.")
+                        }
+                    val outputIncomplete =
+                        stdout.truncated ||
+                            stderr.truncated ||
+                            drainExceeded ||
+                            stdout.readFailed ||
+                            stderr.readFailed
+                    stopped.complete(Unit)
+                    val fatalFailure = failure?.takeIf { it !is Exception }
+                    if (fatalFailure != null) {
+                        continuation.resumeWithException(fatalFailure)
+                    } else {
+                        continuation.resume(
+                            SdkmanCommandResult(
+                                exitCode = if (timedOut || failure != null) -1 else exitCode,
+                                stdout = stdout.text(),
+                                stderr = messages.joinToString("\n"),
+                                timedOut = timedOut,
+                                outputIncomplete = outputIncomplete,
+                            ),
+                        )
+                    }
+                }
+            }
         }
     }
 

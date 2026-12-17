@@ -21,7 +21,7 @@ internal class SensitiveTextRedactor(
         // a URL inside a quoted filename is private, while quotes inside an actual URL
         // must not turn it into a path.
         val tokenRedacted = redactQuotedPathsAndUrls(text)
-        val fallbackUrlRedacted = URL_CREDENTIALS_FALLBACK.replace(tokenRedacted, "$1<redacted-credentials>@")
+        val fallbackUrlRedacted = redactFallbackUrlCredentials(tokenRedacted)
         val headerRedacted = AUTH_HEADER.replace(fallbackUrlRedacted, "$1$2<redacted-credentials>")
         return configuredPaths.fold(headerRedacted) { redacted, path -> path.replace(redacted, "<redacted-path>") }
     }
@@ -30,13 +30,13 @@ internal class SensitiveTextRedactor(
         buildString(text.length) {
             var pendingStart = 0
             var cursor = 0
-            var nextUrl = NON_FILE_URL.find(text, 0)
+            var nextUrl = findNextNonFileUrl(text, 0)
             var currentLineEnd = -1
             var unclosedDoubleQuoteLineEnd = -1
             var unclosedSingleQuoteLineEnd = -1
 
             while (cursor < text.length) {
-                val urlStart = nextUrl?.range?.first ?: text.length
+                val urlStart = nextUrl?.first ?: text.length
                 var scan = cursor
                 var matchedQuotedPath = false
                 while (scan < urlStart) {
@@ -75,17 +75,17 @@ internal class SensitiveTextRedactor(
                     scan += 1
                 }
                 if (matchedQuotedPath) {
-                    if (nextUrl != null && nextUrl.range.first < cursor) {
-                        nextUrl = NON_FILE_URL.find(text, cursor)
+                    if (nextUrl != null && nextUrl.first < cursor) {
+                        nextUrl = findNextNonFileUrl(text, cursor)
                     }
                     continue
                 }
                 val url = nextUrl ?: break
-                append(redactPlatformPaths(text.substring(pendingStart, url.range.first)))
-                append(redactUrlCredentials(url.value))
-                cursor = url.range.last + 1
+                append(redactPlatformPaths(text.substring(pendingStart, url.first)))
+                append(redactUrlCredentials(text.substring(url.first, url.last + 1)))
+                cursor = url.last + 1
                 pendingStart = cursor
-                nextUrl = NON_FILE_URL.find(text, cursor)
+                nextUrl = findNextNonFileUrl(text, cursor)
             }
             append(redactPlatformPaths(text.substring(pendingStart)))
         }
@@ -227,23 +227,146 @@ private fun redactUrlCredentials(url: String): String {
     return builder.toString()
 }
 
+private fun findNextNonFileUrl(
+    text: String,
+    startIndex: Int,
+): IntRange? {
+    var cursor = startIndex
+    while (cursor < text.length) {
+        val schemeEnd = text.indexOf("://", cursor)
+        if (schemeEnd < 0) return null
+        val afterScheme = schemeEnd + 3
+        val schemeStart = findNonFileSchemeStart(text, schemeEnd, minStart = startIndex, allowSlashBefore = false)
+        if (schemeStart < 0) {
+            cursor = afterScheme
+            continue
+        }
+        val urlEnd = scanNonFileUrlEnd(text, afterScheme)
+        if (urlEnd > afterScheme) {
+            return schemeStart until urlEnd
+        }
+        cursor = afterScheme
+    }
+    return null
+}
+
+private fun scanNonFileUrlEnd(
+    text: String,
+    start: Int,
+): Int {
+    var index = start
+    while (index < text.length) {
+        if (text.regionMatches(index, REDACTED_CREDENTIALS_TOKEN, 0, REDACTED_CREDENTIALS_TOKEN.length, ignoreCase = true)) {
+            index += REDACTED_CREDENTIALS_TOKEN.length
+        } else if (!isNonFileUrlTerminator(text[index])) {
+            index += 1
+        } else {
+            break
+        }
+    }
+    return index
+}
+
+private fun isNonFileUrlTerminator(ch: Char): Boolean =
+    ch.isWhitespace() ||
+        ch == '"' ||
+        ch == '<' ||
+        ch == '>' ||
+        ch == ';' ||
+        ch == ',' ||
+        ch == '|' ||
+        ch == ')' ||
+        ch == ']' ||
+        ch == '}' ||
+        ch == '“' ||
+        ch == '”'
+
+private fun redactFallbackUrlCredentials(text: String): String {
+    var cursor = 0
+    var copiedUntil = 0
+    var result: StringBuilder? = null
+    while (cursor < text.length) {
+        val schemeEnd = text.indexOf("://", cursor)
+        if (schemeEnd < 0) break
+        val authorityStart = schemeEnd + 3
+        if (!hasValidNonFileSchemeBefore(text, schemeEnd, minStart = cursor, allowSlashBefore = true)) {
+            cursor = authorityStart
+            continue
+        }
+        var authorityEnd = text.length
+        for (index in authorityStart until text.length) {
+            val ch = text[index]
+            if (ch.isWhitespace() || ch == '/' || ch == '?' || ch == '#' || ch == '&') {
+                authorityEnd = index
+                break
+            }
+        }
+        var atIndex = -1
+        for (index in (authorityEnd - 1) downTo (authorityStart + 1)) {
+            if (text[index] == '@') {
+                atIndex = index
+                break
+            }
+        }
+        if (atIndex > authorityStart) {
+            val builder = result ?: StringBuilder(text.length).also { result = it }
+            builder.append(text, copiedUntil, authorityStart)
+            builder.append(REDACTED_CREDENTIALS_TOKEN)
+            copiedUntil = atIndex + 1
+            cursor = atIndex + 1
+        } else {
+            cursor = authorityStart
+        }
+    }
+    val builder = result ?: return text
+    builder.append(text, copiedUntil, text.length)
+    return builder.toString()
+}
+
 private fun hasValidNonFileSchemeBefore(
     url: String,
     schemeEnd: Int,
-): Boolean {
-    var start = schemeEnd
-    while (start > 0 && isSchemeContinuationChar(url[start - 1])) {
-        start -= 1
+    minStart: Int = 0,
+    allowSlashBefore: Boolean = true,
+): Boolean = findNonFileSchemeStart(url, schemeEnd, minStart = minStart, allowSlashBefore = allowSlashBefore) >= 0
+
+private fun findNonFileSchemeStart(
+    text: String,
+    schemeEnd: Int,
+    minStart: Int = 0,
+    allowSlashBefore: Boolean = true,
+): Int {
+    var runStart = schemeEnd
+    while (runStart > minStart && isSchemeContinuationChar(text[runStart - 1])) {
+        runStart -= 1
     }
-    if (start == schemeEnd || !url[start].isAsciiLetter()) return false
-    if (start > 0) {
-        val before = url[start - 1]
-        if (before != '/' && (before.isLetterOrDigit() || before == '_' || before == '.' || before == '\\' || before == '-')) {
-            return false
+    if (runStart == schemeEnd) return -1
+    var candidate = runStart
+    while (candidate < schemeEnd) {
+        if (text[candidate].isAsciiLetter() && isAllowedBeforeScheme(text, candidate, allowSlashBefore)) {
+            val length = schemeEnd - candidate
+            return if (length == 4 && text.regionMatches(candidate, "file", 0, 4, ignoreCase = true)) {
+                -1
+            } else {
+                candidate
+            }
         }
+        val nextPlus = text.indexOf('+', candidate)
+        if (nextPlus < 0 || nextPlus >= schemeEnd) return -1
+        candidate = nextPlus + 1
     }
-    val length = schemeEnd - start
-    return !(length == 4 && url.regionMatches(start, "file", 0, 4, ignoreCase = true))
+    return -1
+}
+
+private fun isAllowedBeforeScheme(
+    text: String,
+    schemeStart: Int,
+    allowSlashBefore: Boolean,
+): Boolean {
+    if (schemeStart == 0) return true
+    val before = text[schemeStart - 1]
+    if (before == '/') return allowSlashBefore
+    return !(before.isLetterOrDigit() || before == '_' || before == '.' || before == '\\' || before == '-')
 }
 
 private fun Char.isAsciiLetter(): Boolean = this in 'A'..'Z' || this in 'a'..'z'
@@ -252,14 +375,28 @@ private fun isSchemeContinuationChar(ch: Char): Boolean = ch.isAsciiLetter() || 
 
 // Apostrophes are valid filename characters, not unquoted-path terminators. Quoted
 // paths above use their matching delimiter (and allow embedded O'Reilly-style names).
+private const val REDACTED_CREDENTIALS_TOKEN = "<redacted-credentials>@"
 private const val UNQUOTED_PATH_TAIL = """[^\r\n\t"<>;,|)\]}“”]*"""
 private val WINDOWS_ABSOLUTE_PATH = Regex("""(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]$UNQUOTED_PATH_TAIL""")
 private val UNC_ABSOLUTE_PATH = Regex("""(?<!\\)\\\\$UNQUOTED_PATH_TAIL""")
-private val NON_FILE_URL =
-    Regex("""(?i)(?<![\p{L}\p{N}_./\\-])(?!file:)[A-Z][A-Z0-9+.-]*://(?:<redacted-credentials>@|[^\s"<>;,|)\]}“”]++)+""")
-private val URL_CREDENTIALS_FALLBACK =
-    Regex("""(?i)((?<![\p{L}\p{N}_.\\-])(?!file:)[A-Z][A-Z0-9+.-]*://)[^\s/?#&]+@""")
 private val AUTH_HEADER =
     Regex("""(?i)(?<![A-Za-z0-9_-])((?:Proxy-)?Authorization)([ \t]*[:=][ \t]*)[^\r\n\t ][^\r\n]*""")
 private val UNIX_ABSOLUTE_PATH = Regex("""(?<![A-Za-z0-9/\\])/$UNQUOTED_PATH_TAIL""")
 private val FILE_URI = Regex("""(?i)file:/+$UNQUOTED_PATH_TAIL""")
+
+internal fun defaultSensitivePaths(
+    userHome: String? = readSensitivePathOrNull { System.getProperty("user.home") },
+    environmentSdkmanHome: String? = readSensitivePathOrNull { System.getenv("SDKMAN_DIR") },
+    extraPaths: List<String?> = emptyList(),
+): List<String> =
+    (listOf(userHome, environmentSdkmanHome) + extraPaths)
+        .filterNotNull()
+        .filter(String::isNotBlank)
+        .distinct()
+
+private inline fun readSensitivePathOrNull(provider: () -> String?): String? =
+    try {
+        provider()
+    } catch (_: Exception) {
+        null
+    }

@@ -5,6 +5,9 @@ import com.worxbend.zephyr.actions.ZephyrActionRequest
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.RemoteAvailability
+import com.worxbend.zephyr.domain.installedStateByName
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 
 internal enum class GlobalSearchKind(
@@ -46,16 +49,16 @@ internal fun buildGlobalSearchIndex(
         addSettingItems()
         addActionItems()
 
-        val installedByName = candidates.associateBy(Candidate::name)
+        val mergedCandidates = candidates.mergeForSearch()
         val catalogByName = catalog.associateBy(CandidateCatalogItem::name)
-        (installedByName.keys + catalogByName.keys)
+        (mergedCandidates.keys + catalogByName.keys)
             .sorted()
             .forEach { name ->
-                val installed = installedByName[name]
+                val installed = mergedCandidates[name]
                 val remote = catalogByName[name]
                 val kind = installed?.kind ?: remote?.kind ?: CandidateKind.Sdk
                 val displayName = installed?.displayName ?: remote?.displayName ?: name
-                val installedCount = installed?.installedVersions?.count { it.isInstalled } ?: 0
+                val installedCount = installed?.installedVersionNames?.size ?: 0
                 val status =
                     if (installed != null) {
                         "$installedCount installed version(s)"
@@ -69,18 +72,22 @@ internal fun buildGlobalSearchIndex(
                         subtitle = "${kind.searchLabel} • $status",
                         kind = GlobalSearchKind.Candidate,
                         target = GlobalSearchTarget.Navigate(kind.detailRoute(name)),
-                        terms = listOfNotNull(name, installed?.description, remote?.description, remote?.stableVersion),
+                        terms =
+                            buildList {
+                                add(name)
+                                installed?.descriptions?.let(::addAll)
+                                remote?.description?.let(::add)
+                                remote?.stableVersion?.let(::add)
+                            }.distinct(),
                     ),
                 )
             }
 
-        val seenVersions = linkedSetOf<Pair<String, String>>()
-        candidates.forEach { candidate ->
-            candidate.installedVersions.forEach { version ->
-                if (!seenVersions.add(candidate.name to version.version)) return@forEach
+        mergedCandidates.values.forEach { candidate ->
+            candidate.versions.forEach { version ->
                 val states =
                     buildList {
-                        if (version.isDefault || candidate.defaultVersion == version.version) add("Default")
+                        if (version.isDefault) add("Default")
                         if (version.isInstalled) add("Installed")
                         add(version.remoteAvailability.label)
                     }
@@ -197,6 +204,62 @@ private fun GlobalSearchItem.matchScore(query: String): Int? {
         searchableTerms.any { it.lowercase().startsWith(query) } -> 3
         searchableTerms.any { it.lowercase().contains(query) } -> 4
         else -> null
+    }
+}
+
+private data class MergedSearchCandidate(
+    val name: String,
+    val displayName: String,
+    val kind: CandidateKind,
+    val descriptions: List<String>,
+    val installedVersionNames: Set<String>,
+    val versions: List<MergedSearchVersion>,
+)
+
+private data class MergedSearchVersion(
+    val version: String,
+    val isInstalled: Boolean,
+    val isDefault: Boolean,
+    val remoteAvailability: RemoteAvailability,
+)
+
+private fun List<Candidate>.mergeForSearch(): Map<String, MergedSearchCandidate> {
+    val installedByName = installedStateByName()
+    return groupBy(Candidate::name).mapValues { (name, entries) ->
+        val primary = entries.first()
+        val installedState = installedByName[name]
+        val installedNames = installedState?.installedVersions.orEmpty()
+        val versions =
+            entries
+                .asSequence()
+                .flatMap { it.installedVersions.asSequence() }
+                .groupBy(CandidateVersion::version)
+                .map { (versionName, versionEntries) ->
+                    val isInstalled = versionEntries.any(CandidateVersion::isInstalled)
+                    val isDefault =
+                        versionEntries.any(CandidateVersion::isDefault) ||
+                            (isInstalled && installedState?.isActiveDefault(versionName) == true)
+                    val remoteAvailability =
+                        when {
+                            versionEntries.any(CandidateVersion::isConfirmedLocalOnly) -> RemoteAvailability.LocalOnly
+                            versionEntries.any(CandidateVersion::isRemoteAvailable) -> RemoteAvailability.Available
+                            else -> RemoteAvailability.Unknown
+                        }
+                    MergedSearchVersion(
+                        version = versionName,
+                        isInstalled = isInstalled,
+                        isDefault = isDefault,
+                        remoteAvailability = remoteAvailability,
+                    )
+                }
+        MergedSearchCandidate(
+            name = name,
+            displayName = primary.displayName,
+            kind = primary.kind,
+            descriptions = entries.mapNotNull(Candidate::description).distinct(),
+            installedVersionNames = installedNames,
+            versions = versions,
+        )
     }
 }
 

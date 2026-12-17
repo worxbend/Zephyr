@@ -5,6 +5,7 @@ import com.worxbend.zephyr.awaitProcessStopped
 import com.worxbend.zephyr.domain.ConnectivityOutcome
 import com.worxbend.zephyr.domain.ConnectivityRouteKind
 import com.worxbend.zephyr.isProcessAlive
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -504,6 +505,83 @@ class ApacheCommonsSdkmanCommandRunnerTest {
             assertFalse(runnerResult.success)
             assertEquals(-1, runnerResult.exitCode)
             assertTrue(runnerResult.stderr.contains("absolute", ignoreCase = true), runnerResult.stderr)
+        }
+
+    @Test
+    fun suspendProxyEnvironmentHonoursCancellationBeforeLaunchingProcess() =
+        runBlocking {
+            withFakeSdkmanHome(
+                """
+                printf 'executed' > "${'$'}SDKMAN_DIR/executed.marker"
+                sdk() {
+                    printf 'SDKMAN! 5.18.2\n'
+                }
+                curl() {
+                    printf '204'
+                }
+                """,
+            ) { home ->
+                val runLookupEntered = CompletableDeferred<Unit>()
+                val runLookupGate = CompletableDeferred<Unit>()
+                val runJob =
+                    async(Dispatchers.Default) {
+                        ApacheCommonsSdkmanCommandRunner(
+                            sdkmanHome = home,
+                            proxyEnvironment = { error("Synchronous proxyEnvironment should not be invoked") },
+                            proxyEnvironmentAsync = {
+                                runLookupEntered.complete(Unit)
+                                runLookupGate.await()
+                                emptyMap()
+                            },
+                        ).run(SdkmanCommand.Version, 10.seconds)
+                    }
+                runLookupEntered.await()
+                runJob.cancelAndJoin()
+                assertTrue(runJob.isCancelled)
+                assertFalse(FileSystem.SYSTEM.exists(home / "executed.marker"))
+
+                val diagnoseLookupEntered = CompletableDeferred<Unit>()
+                val diagnoseLookupGate = CompletableDeferred<Unit>()
+                val diagnoseJob =
+                    async(Dispatchers.Default) {
+                        ApacheCommonsSdkmanCommandRunner(
+                            sdkmanHome = home,
+                            proxyEnvironment = { error("Synchronous proxyEnvironment should not be invoked") },
+                            proxyEnvironmentAsync = {
+                                diagnoseLookupEntered.complete(Unit)
+                                diagnoseLookupGate.await()
+                                emptyMap()
+                            },
+                        ).diagnoseConnectivity(10.seconds)
+                    }
+                diagnoseLookupEntered.await()
+                diagnoseJob.cancelAndJoin()
+                assertTrue(diagnoseJob.isCancelled)
+                assertFalse(FileSystem.SYSTEM.exists(home / "executed.marker"))
+            }
+        }
+
+    @Test
+    fun suspendProxyEnvironmentSuppliesProxyWithoutInvokingSyncFallback() =
+        runBlocking {
+            withFakeSdkmanHome(
+                """
+                sdk() {
+                    printf '%s\n' "${'$'}HTTPS_PROXY"
+                }
+                """,
+            ) { home ->
+                val proxy = "http://proxy-user:proxy-pass@proxy.internal:8443"
+                val result =
+                    ApacheCommonsSdkmanCommandRunner(
+                        sdkmanHome = home,
+                        proxyEnvironment = { error("Synchronous proxyEnvironment should not be invoked") },
+                        proxyEnvironmentAsync = { mapOf("HTTPS_PROXY" to proxy) },
+                    ).run(SdkmanCommand.Version, 2.seconds)
+
+                assertTrue(result.success, result.stderr)
+                assertEquals(proxy, result.stdout.trim())
+            }
         }
 
     private suspend fun withFakeSdkmanHome(

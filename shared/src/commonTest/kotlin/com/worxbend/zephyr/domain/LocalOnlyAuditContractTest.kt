@@ -96,6 +96,32 @@ class LocalOnlyAuditContractTest {
             )
         }
 
+    @Test
+    fun scanReplacesBlankExceptionMessagesWithFallbackFailureText() =
+        runTest {
+            val snapshot = listOf(candidate("java"), candidate("gradle"))
+
+            val result =
+                LocalOnlyAudit(concurrencyLimit = 1).scan(
+                    installedSnapshot = snapshot,
+                    readCandidate = { name ->
+                        when (name) {
+                            "java" -> throw IllegalStateException("   ")
+                            else -> throw object : Exception(" \t\n ") {}
+                        }
+                    },
+                    publish = {},
+                )
+
+            assertFalse(result.running)
+            val failuresByCandidate = result.failures.associateBy(LocalOnlyScanFailure::candidate)
+            assertEquals(setOf("java", "gradle"), failuresByCandidate.keys)
+            val javaMessage = failuresByCandidate.getValue("java").message
+            assertTrue(javaMessage.isNotBlank())
+            assertEquals("IllegalStateException", javaMessage)
+            assertEquals("Candidate read failed.", failuresByCandidate.getValue("gradle").message)
+        }
+
     private fun candidate(name: String) =
         Candidate(
             name = name,

@@ -146,4 +146,29 @@ class JvmProjectToolchainServiceTest {
                 root.toFile().deleteRecursively()
             }
         }
+
+    @Test
+    fun rejectsRelativeWorkspacePathsBeforeNormalization() =
+        runBlocking {
+            val service = JvmProjectToolchainService()
+            listOf(".sdkmanrc", "sub/.sdkmanrc", "../.sdkmanrc").forEach { relativePath ->
+                val directFailure =
+                    assertFailsWith<IllegalArgumentException> {
+                        validateWorkspacePath(Path.of(relativePath))
+                    }
+                kotlin.test.assertTrue(
+                    directFailure.message.orEmpty().contains("absolute", ignoreCase = true),
+                    "Unexpected message for '$relativePath': ${directFailure.message}",
+                )
+
+                val serviceFailure =
+                    assertFailsWith<IllegalArgumentException> {
+                        service.readWorkspace(ProjectWorkspaceReference(relativePath, "Relative"))
+                    }
+                kotlin.test.assertTrue(
+                    serviceFailure.message.orEmpty().contains("absolute", ignoreCase = true),
+                    "Unexpected message for '$relativePath': ${serviceFailure.message}",
+                )
+            }
+        }
 }

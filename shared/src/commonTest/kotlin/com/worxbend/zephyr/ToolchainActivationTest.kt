@@ -110,9 +110,40 @@ class ToolchainActivationTest {
         }
     }
 
+    @Test
+    fun mergesDuplicateCandidatesAcrossInstalledVersionsAndAmbiguousDefaults() {
+        val current =
+            listOf(
+                candidate("java", default = "21-tem", installed = listOf("21-tem")),
+                candidate("java", default = null, installed = listOf("17-tem")),
+                candidate("gradle", default = "8.10", installed = listOf("8.10")),
+                candidate("gradle", default = "9.0", installed = listOf("9.0")),
+            )
+
+        // java 17-tem is installed on the second duplicate entry -> SetDefault only (no reinstall).
+        // gradle has conflicting defaults (8.10 vs 9.0) -> ambiguous default must still plan SetDefault for 9.0 (no reinstall).
+        val plan =
+            planToolchainActivation(
+                targets =
+                    listOf(
+                        InstallTarget("java", "17-tem"),
+                        InstallTarget("gradle", "9.0"),
+                    ),
+                currentCandidates = current,
+            )
+
+        assertEquals(
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "gradle", "9.0"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "17-tem"),
+            ),
+            plan,
+        )
+    }
+
     private fun candidate(
         name: String,
-        default: String,
+        default: String?,
         installed: List<String>,
     ) = Candidate(
         name = name,

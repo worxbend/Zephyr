@@ -224,4 +224,26 @@ class AtomicDocumentStoreTest {
             directory.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun successfulMoveDoesNotInvokeDeleteTemporary() {
+        val directory = operationTestDirectory("zephyr-skip-delete-after-move-")
+        try {
+            val path = directory.resolve("journal")
+            var deleteInvocations = 0
+            val store =
+                AtomicDocumentStore(
+                    destination = path,
+                    deleteTemporary = { temporary ->
+                        deleteInvocations += 1
+                        Files.deleteIfExists(temporary)
+                    },
+                )
+            store.replace("committed payload")
+            assertEquals("committed payload", store.read())
+            assertEquals(0, deleteInvocations)
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
 }

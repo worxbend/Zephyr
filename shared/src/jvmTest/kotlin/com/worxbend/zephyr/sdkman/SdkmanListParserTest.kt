@@ -1,11 +1,13 @@
 package com.worxbend.zephyr.sdkman
 
+import com.worxbend.zephyr.data.CandidateMetadataCache
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.RemoteAvailability
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SdkmanListParserTest {
@@ -621,5 +623,140 @@ class SdkmanListParserTest {
         assertTrue(report.versions.first { it.version == "21.0.5-tem" }.isDefault)
         assertEquals(VersionParseConfidence.Degraded, report.confidence)
         assertTrue(report.issues.any { "status" in it.lowercase() })
+    }
+
+    @Test
+    fun rejectsTrailingSpaceVersionSectionHeadersInLinearTime() {
+        val adversarialHeaders =
+            listOf(
+                "Available Java Versions for " + " ".repeat(20_000) + "!",
+                "Available Java Versions for Linux " + " ".repeat(20_000) + "!",
+            )
+        // Warm up regex once before measuring.
+        SdkmanListParser.parseVersionsReport("Available Java Versions for Linux 64bit")
+        adversarialHeaders.forEach { header ->
+            val startedNanos = System.nanoTime()
+            val report = SdkmanListParser.parseVersionsReport(header)
+            val elapsedMillis = (System.nanoTime() - startedNanos) / 1_000_000L
+            assertEquals(VersionParseConfidence.Degraded, report.confidence)
+            assertTrue(elapsedMillis < 10_000L, "Header parsing took unexpectedly long: $elapsedMillis ms")
+        }
+    }
+
+    @Test
+    fun keepsPipeAndLooseParsingMutuallyExclusiveAndDegradesHeaderlessOrDuplicateVersions() {
+        val mixedPipeThenLoose =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor        | Use | Version      | Dist    | Status     | Identifier
+            --------------------------------------------------------------------------------
+             Temurin       |     | 25.0.3       | tem     |            | 25.0.3-tem
+             > * 21.0.5-tem
+             Unexpected summary line
+            ================================================================================
+            """.trimIndent()
+        val mixedReport = SdkmanListParser.parseVersionsReport(mixedPipeThenLoose)
+        assertEquals(listOf("25.0.3-tem"), mixedReport.versions.map { it.version })
+        assertEquals(VersionParseConfidence.Degraded, mixedReport.confidence)
+        assertEquals(listOf("> * 21.0.5-tem"), mixedReport.rejectedRows)
+        assertTrue(mixedReport.issues.any { "unrecognized" in it.lowercase() })
+
+        val headerlessPipeWithLooseLegend =
+            """
+            ================================================================================
+            Available Scala Versions
+            ================================================================================
+             Temurin       | >>> | 21.0.5       | tem     | installed  | 21.0.5-tem
+            ================================================================================
+            + - local version
+            * - installed
+            > - currently in use
+            ================================================================================
+            """.trimIndent()
+        val headerlessReport = SdkmanListParser.parseVersionsReport(headerlessPipeWithLooseLegend)
+        assertEquals(listOf("21.0.5-tem"), headerlessReport.versions.map { it.version })
+        assertEquals(VersionParseConfidence.Degraded, headerlessReport.confidence)
+        assertTrue(headerlessReport.issues.any { "without a recognized table header" in it.lowercase() })
+
+        val duplicatePipeOutput =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor        | Use | Version      | Dist    | Status     | Identifier
+            --------------------------------------------------------------------------------
+             Temurin       | >>> | 21.0.5       | tem     | installed  | 21.0.5-tem
+             Temurin       |     | 21.0.5       | tem     |            | 21.0.5-tem
+            ================================================================================
+            """.trimIndent()
+        val duplicatePipeReport = SdkmanListParser.parseVersionsReport(duplicatePipeOutput)
+        assertEquals(listOf("21.0.5-tem"), duplicatePipeReport.versions.map { it.version })
+        assertEquals(VersionParseConfidence.Degraded, duplicatePipeReport.confidence)
+        assertTrue(duplicatePipeReport.issues.any { "duplicate" in it.lowercase() })
+
+        val duplicateLooseOutput =
+            """
+            ================================================================================
+            Available Scala Versions
+            ================================================================================
+             > * 3.8.3               3.3.1
+                 3.8.3               2.13.6
+            ================================================================================
+            + - local version
+            * - installed
+            > - currently in use
+            ================================================================================
+            """.trimIndent()
+        val duplicateLooseReport = SdkmanListParser.parseVersionsReport(duplicateLooseOutput)
+        assertEquals(VersionParseConfidence.Degraded, duplicateLooseReport.confidence)
+        assertTrue(duplicateLooseReport.issues.any { "duplicate" in it.lowercase() })
+    }
+
+    @Test
+    fun sanitizesCatalogFieldsForCacheRoundTripParity() {
+        val oversizedUrl = "https://example.org/" + "a".repeat(2_050)
+        val output =
+            """
+            --------------------------------------------------------------------------------
+             Ant   (1.10.17) (https://ant.apache.org/docs).
+            ${'$'} sdk install ant
+            --------------------------------------------------------------------------------
+            Bad${'\u0007'}Display (1.0${'\u0007'})                               https://user:pass@example.org/secret
+            ${'$'} sdk install maven
+            --------------------------------------------------------------------------------
+            Gradle (8.14) https://gradle.org/releases,
+            ${'$'} sdk install gradle
+            --------------------------------------------------------------------------------
+            Kotlin (2.1.0) https://kotlinlang.org/docs;
+            ${'$'} sdk install kotlin
+            --------------------------------------------------------------------------------
+            A  (1.0)                                                 $oversizedUrl
+            ${'$'} sdk install sbt
+            """.trimIndent()
+
+        val catalog = SdkmanListParser.parseCatalog(output, emptySet())
+        val byName = catalog.associateBy { it.name }
+
+        assertEquals("Ant", byName.getValue("ant").displayName)
+        assertEquals("1.10.17", byName.getValue("ant").stableVersion)
+        assertEquals("https://ant.apache.org/docs", byName.getValue("ant").websiteUrl)
+
+        assertEquals("Maven", byName.getValue("maven").displayName)
+        assertNull(byName.getValue("maven").stableVersion)
+        assertNull(byName.getValue("maven").websiteUrl)
+
+        assertEquals("Gradle", byName.getValue("gradle").displayName)
+        assertEquals("https://gradle.org/releases", byName.getValue("gradle").websiteUrl)
+
+        assertEquals("Kotlin", byName.getValue("kotlin").displayName)
+        assertEquals("https://kotlinlang.org/docs", byName.getValue("kotlin").websiteUrl)
+
+        assertEquals("Sbt", byName.getValue("sbt").displayName)
+        assertNull(byName.getValue("sbt").websiteUrl)
+
+        val roundTripped = parseCandidateCache(renderCandidateCache(CandidateMetadataCache(42L, catalog)))
+        assertEquals(catalog.sortedBy { it.name }, roundTripped.items)
     }
 }

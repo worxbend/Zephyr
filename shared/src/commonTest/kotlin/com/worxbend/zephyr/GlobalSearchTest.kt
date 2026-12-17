@@ -150,5 +150,52 @@ class GlobalSearchTest {
         assertTrue(item.subtitle.contains("Default"))
         assertTrue(item.subtitle.contains("Installed"))
         assertTrue(item.subtitle.contains(RemoteAvailability.LocalOnly.label))
+        val candidateItem = index.single { it.kind == GlobalSearchKind.Candidate && it.id == "candidate:java" }
+        assertTrue(candidateItem.subtitle.contains("1 installed version(s)"))
+    }
+
+    @Test
+    fun mergesDuplicateCandidatesCountsDistinctInstalledVersionsAndGuardsDanglingDefault() {
+        val first =
+            java.copy(
+                displayName = "Java Primary",
+                description = "Primary description",
+                defaultVersion = "21.0.5-tem",
+                installedVersions =
+                    listOf(
+                        CandidateVersion("21.0.5-tem", isInstalled = false, isDefault = false, RemoteAvailability.Available),
+                        CandidateVersion("17.0.12-tem", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                        CandidateVersion("17.0.12-tem", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                    ),
+            )
+        val second =
+            java.copy(
+                displayName = "Java Duplicate",
+                description = "Secondary description",
+                defaultVersion = null,
+                installedVersions =
+                    listOf(
+                        CandidateVersion("11.0.25-tem", isInstalled = true, isDefault = false, RemoteAvailability.LocalOnly),
+                        CandidateVersion("17.0.12-tem", isInstalled = true, isDefault = false, RemoteAvailability.Unknown),
+                    ),
+            )
+
+        val index = buildGlobalSearchIndex(listOf(first, second), emptyList())
+        val candidateItems = index.filter { it.kind == GlobalSearchKind.Candidate && it.id == "candidate:java" }
+        assertEquals(1, candidateItems.size)
+        val candidateItem = candidateItems.single()
+        assertEquals("Java Primary", candidateItem.title)
+        assertTrue(candidateItem.subtitle.contains("2 installed version(s)"))
+        assertTrue(candidateItem.terms.contains("Primary description"))
+        assertTrue(candidateItem.terms.contains("Secondary description"))
+
+        val danglingVersion = index.single { it.kind == GlobalSearchKind.Version && it.id == "version:java:21.0.5-tem" }
+        assertTrue(!danglingVersion.subtitle.contains("Default"))
+        assertTrue(!danglingVersion.subtitle.contains("Installed"))
+
+        val installed11 = index.single { it.kind == GlobalSearchKind.Version && it.id == "version:java:11.0.25-tem" }
+        assertTrue(installed11.subtitle.contains("Java Primary"))
+        assertTrue(installed11.subtitle.contains("Installed"))
+        assertTrue(installed11.subtitle.contains(RemoteAvailability.LocalOnly.label))
     }
 }

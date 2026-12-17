@@ -1,7 +1,6 @@
 package com.worxbend.zephyr
 
 import com.worxbend.zephyr.domain.Candidate
-import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
@@ -15,36 +14,27 @@ internal fun planToolchainActivation(
     if (targets.any { !isValidSdkmanCandidateName(it.candidate) || !isValidSdkmanVersion(it.version) }) {
         return emptyList()
     }
-    val currentByName = currentCandidates.associateBy(Candidate::name)
-    val installedByName =
-        currentByName.mapValues { (_, candidate) ->
-            candidate.installedVersions
-                .asSequence()
-                .filter(CandidateVersion::isInstalled)
-                .map(CandidateVersion::version)
-                .toSet()
-        }
     val desired =
         targets
             .distinctBy(InstallTarget::candidate)
             .sortedBy(InstallTarget::candidate)
-    val installs =
-        desired.mapNotNull { target ->
-            val installed = target.version in installedByName[target.candidate].orEmpty()
-            if (installed) {
-                null
-            } else {
-                PlannedSdkmanCommand(SdkmanCommandAction.Install, target.candidate, target.version)
+    val installs = mutableListOf<PlannedSdkmanCommand>()
+    val defaults = mutableListOf<PlannedSdkmanCommand>()
+    for (diff in compareProjectToolchain(desired, currentCandidates)) {
+        when (diff.status) {
+            ProjectTargetStatus.Current -> {
+                continue
+            }
+
+            ProjectTargetStatus.DefaultChange -> {
+                defaults += PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, diff.target.candidate, diff.target.version)
+            }
+
+            ProjectTargetStatus.Install -> {
+                installs += PlannedSdkmanCommand(SdkmanCommandAction.Install, diff.target.candidate, diff.target.version)
+                defaults += PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, diff.target.candidate, diff.target.version)
             }
         }
-    val defaults =
-        desired.mapNotNull { target ->
-            val installed = target.version in installedByName[target.candidate].orEmpty()
-            if (installed && currentByName[target.candidate]?.defaultVersion == target.version) {
-                null
-            } else {
-                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, target.candidate, target.version)
-            }
-        }
+    }
     return installs + defaults
 }

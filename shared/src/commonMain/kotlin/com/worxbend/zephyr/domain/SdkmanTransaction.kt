@@ -144,6 +144,9 @@ sealed interface SdkmanTransaction {
     ) : SdkmanTransaction {
         init {
             require(profileName.isNotBlank()) { "A toolchain activation requires a profile name." }
+            require(!profileName.containsControlCharacters()) {
+                "Toolchain activation profile names cannot contain control characters."
+            }
             requireValidInstallThenDefaultPlan(commands, "Toolchain activation")
         }
 

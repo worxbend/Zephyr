@@ -59,9 +59,16 @@ class JvmTerminalLauncherTest {
 
     @Test
     fun terminalFamiliesUseTheirSupportedCommandSeparator() {
+        assertEquals("--", terminalCommand(File("/usr/bin/xdg-terminal-exec"), File("/bin/bash"))[1])
+        assertEquals("--", workspaceTerminalCommand(File("/usr/bin/xdg-terminal-exec"), File("/bin/bash"))[1])
+        assertEquals("--", terminalCommand(File("/usr/bin/gnome-terminal"), File("/bin/bash"))[1])
+        assertEquals("--", workspaceTerminalCommand(File("/usr/bin/gnome-terminal"), File("/bin/bash"))[1])
         assertEquals("--", terminalCommand(File("/usr/bin/ptyxis"), File("/bin/bash"))[1])
+        assertEquals("--", workspaceTerminalCommand(File("/usr/bin/ptyxis"), File("/bin/bash"))[1])
         assertEquals("-e", terminalCommand(File("/usr/bin/alacritty"), File("/bin/bash"))[1])
+        assertEquals("-e", workspaceTerminalCommand(File("/usr/bin/alacritty"), File("/bin/bash"))[1])
         assertEquals("/bin/bash", terminalCommand(File("/usr/bin/kitty"), File("/bin/bash"))[1])
+        assertEquals("/bin/bash", workspaceTerminalCommand(File("/usr/bin/kitty"), File("/bin/bash"))[1])
     }
 
     @Test
@@ -323,5 +330,28 @@ class JvmTerminalLauncherTest {
         } finally {
             project.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun workspaceTerminalRejectsRelativeWorkingDirectoryBeforeStartingProcess() {
+        var started = false
+        val launcher =
+            JvmTerminalLauncher(
+                terminalCandidates = listOf(File("/bin/true")),
+                bash = File("/bin/true"),
+                processStarter = { started = true },
+                sdkmanHomeValidator = { null },
+            )
+
+        listOf(".", "./", "relative/project").forEach { relativeDirectory ->
+            val result =
+                launcher.launchWorkspace(
+                    sdkmanHome = "/tmp/sdkman",
+                    workingDirectory = relativeDirectory,
+                    targets = listOf(InstallTarget("java", "21-tem")),
+                )
+            assertFalse(result.launched, "Expected relative working directory '$relativeDirectory' to be rejected")
+        }
+        assertFalse(started)
     }
 }

@@ -1,8 +1,8 @@
 package com.worxbend.zephyr.sdkman
 
-import com.worxbend.zephyr.data.restoreKeyAfterFailure
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
+import com.worxbend.zephyr.storage.restoreKeyAfterFailure
 import java.util.concurrent.atomic.AtomicReference
 import java.util.prefs.Preferences
 

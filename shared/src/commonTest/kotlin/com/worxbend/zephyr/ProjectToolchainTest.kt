@@ -70,4 +70,71 @@ class ProjectToolchainTest {
         assertEquals(listOf(ProjectTargetStatus.Install), diff.map { it.status })
         assertEquals(ProjectWorkspaceStatus.Missing, projectWorkspaceStatus(diff))
     }
+
+    @Test
+    fun mergesDuplicateCandidatesAndTreatsConflictingDefaultsAsDefaultChange() {
+        val firstJava =
+            Candidate(
+                name = "java",
+                displayName = "Java",
+                kind = CandidateKind.Jdk,
+                installedVersions = listOf(CandidateVersion("21-tem", true, true, true)),
+                defaultVersion = "21-tem",
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+        val secondJava =
+            Candidate(
+                name = "java",
+                displayName = "Java",
+                kind = CandidateKind.Jdk,
+                installedVersions = listOf(CandidateVersion("17-tem", true, false, true)),
+                defaultVersion = null,
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+        val firstGradle =
+            Candidate(
+                name = "gradle",
+                displayName = "Gradle",
+                kind = CandidateKind.Sdk,
+                installedVersions = listOf(CandidateVersion("8.10", true, true, true)),
+                defaultVersion = "8.10",
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+        val secondGradle =
+            Candidate(
+                name = "gradle",
+                displayName = "Gradle",
+                kind = CandidateKind.Sdk,
+                installedVersions = listOf(CandidateVersion("8.14", true, true, true)),
+                defaultVersion = "8.14",
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+
+        val diff =
+            compareProjectToolchain(
+                listOf(
+                    InstallTarget("java", "21-tem"),
+                    InstallTarget("java", "17-tem"),
+                    InstallTarget("gradle", "8.14"),
+                ),
+                listOf(firstJava, secondJava, firstGradle, secondGradle),
+            )
+
+        assertEquals(
+            listOf(
+                ProjectTargetStatus.Current,
+                ProjectTargetStatus.DefaultChange,
+                ProjectTargetStatus.DefaultChange,
+            ),
+            diff.map(ProjectTargetDiff::status),
+        )
+    }
 }

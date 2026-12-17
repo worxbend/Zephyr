@@ -2,8 +2,6 @@ package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.data.CommandSatisfaction
 import com.worxbend.zephyr.data.SdkmanRepository
-import com.worxbend.zephyr.data.SensitiveTextRedactor
-import com.worxbend.zephyr.data.defaultSensitiveExportPaths
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateVersion
@@ -33,7 +31,9 @@ import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.domain.toTypedCommand
+import com.worxbend.zephyr.logging.SensitiveTextRedactor
 import com.worxbend.zephyr.logging.ZephyrLogger
+import com.worxbend.zephyr.logging.defaultSensitivePaths
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -289,13 +289,14 @@ class JvmSdkmanRepository internal constructor(
 
     override suspend fun mergedCandidate(candidate: String): Candidate? {
         validateCandidate(candidate)
-        val sdkmanHome = ensureEnvironment().home
+        val env = ensureEnvironment()
+        val sdkmanHome = env.home
         val (localVersions, default) =
             withContext(ioDispatcher) {
                 requireSafeCandidateDirectory(sdkmanHome, candidate)
                 installedVersionsFor(sdkmanHome, candidate).toSet() to defaultVersionFor(sdkmanHome, candidate)
             }
-        val report = versionReport(candidate)
+        val report = versionReport(candidate, env, validateDirectory = false)
         val remote =
             report.versions.map { version ->
                 if (report.isTrusted) {
@@ -959,7 +960,16 @@ class JvmSdkmanRepository internal constructor(
             DefaultVersionLookup.BrokenOrEscaping,
             -> {}
         }
-        if (ProtectedVersion(candidate, version) in protectedVersions()) {
+        val protected =
+            try {
+                protectedVersions()
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                ZephyrLogger.warn("Unable to read protected SDKMAN versions before uninstalling $candidate $version.", exception)
+                return failedPreDispatchOutcome("Unable to verify protected versions before uninstalling $version", exception)
+            }
+        if (ProtectedVersion(candidate, version) in protected) {
             return CommandOutcome(false, "Unpin $version before uninstalling it.")
         }
         invalidateCatalogCache()
@@ -1046,13 +1056,21 @@ class JvmSdkmanRepository internal constructor(
         if (eligible.size != requestedVersions.size) {
             return CommandOutcome(false, "Choose another default version before cleaning this one.")
         }
-        val protected = protectedVersions()
+        val protected =
+            try {
+                protectedVersions()
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                ZephyrLogger.warn("Unable to read protected SDKMAN versions before cleaning $candidate.", exception)
+                return failedPreDispatchOutcome("Unable to verify protected versions before cleaning", exception)
+            }
         if (eligible.any { ProtectedVersion(candidate, it) in protected }) {
             return CommandOutcome(false, "Unpin protected versions before cleaning them.")
         }
         val evidence =
             try {
-                versionReport(candidate)
+                versionReport(candidate, env, validateDirectory = false)
             } catch (exception: IllegalStateException) {
                 ZephyrLogger.warn("Unable to verify local-only versions before cleanup for $candidate.", exception)
                 return CommandOutcome(false, "Unable to verify local-only versions. Try scanning again.")
@@ -1063,7 +1081,13 @@ class JvmSdkmanRepository internal constructor(
             )
             return CommandOutcome(false, "Cleanup is blocked because live SDKMAN version evidence is incomplete.")
         }
-        val installed = withContext(ioDispatcher) { installedVersionsFor(env.home, candidate).toSet() }
+        val installed =
+            try {
+                withContext(ioDispatcher) { installedVersionsFor(env.home, candidate).toSet() }
+            } catch (exception: IllegalStateException) {
+                ZephyrLogger.warn("Unable to read installed versions for $candidate before cleanup.", exception)
+                return failedPreDispatchOutcome("Unable to verify installed versions for $candidate before cleaning", exception)
+            }
         val localOnlyVersions =
             evidence.versions
                 .filter { it.isConfirmedLocalOnly && it.version in installed }
@@ -1187,13 +1211,19 @@ class JvmSdkmanRepository internal constructor(
             }
         }
 
-    private suspend fun versionReport(candidate: String): VersionParseReport {
+    private suspend fun versionReport(
+        candidate: String,
+        env: ResolvedSdkmanEnvironment? = null,
+        validateDirectory: Boolean = true,
+    ): VersionParseReport {
         validateCandidate(candidate)
-        val env = ensureEnvironment()
-        withContext(ioDispatcher) {
-            requireSafeCandidateDirectory(env.home, candidate)
+        val resolvedEnv = env ?: ensureEnvironment()
+        if (validateDirectory) {
+            withContext(ioDispatcher) {
+                requireSafeCandidateDirectory(resolvedEnv.home, candidate)
+            }
         }
-        val result = env.runner.run(SdkmanCommand.ListVersions(candidate), 20.seconds)
+        val result = resolvedEnv.runner.run(SdkmanCommand.ListVersions(candidate), 20.seconds)
         if (result.timedOut) {
             val message = "Unable to list versions for $candidate (SDKMAN timed out, exit ${result.exitCode})."
             ZephyrLogger.warn(message)
@@ -1457,6 +1487,7 @@ class JvmSdkmanRepository internal constructor(
             parseNioPathOrNull(candidatePath.toString())?.toAbsolutePath()?.normalize()
                 ?: return DefaultVersionLookup.Unverifiable
         val rawTarget = parseNioPathOrNull(symlinkTarget.toString()) ?: return DefaultVersionLookup.BrokenOrEscaping
+        if (rawTarget.any { it.toString() == ".." }) return DefaultVersionLookup.BrokenOrEscaping
         val resolvedTarget =
             if (rawTarget.isAbsolute) {
                 rawTarget.normalize()
@@ -1500,29 +1531,48 @@ class JvmSdkmanRepository internal constructor(
                     DefaultVersionLookup.Unverifiable
                 }
             }
-        return if (canonicalTarget == candidatePath / version) {
+        val expectedVersionPath = candidatePath / version
+        if (canonicalTarget != expectedVersionPath) {
+            return DefaultVersionLookup.BrokenOrEscaping
+        }
+        val canonicalCurrent =
+            try {
+                fileSystem.canonicalize(currentPath)
+            } catch (exception: IOException) {
+                return if (exception.isMissingFileError()) {
+                    DefaultVersionLookup.BrokenOrEscaping
+                } else {
+                    DefaultVersionLookup.Unverifiable
+                }
+            }
+        return if (canonicalCurrent == expectedVersionPath) {
             DefaultVersionLookup.Resolved(version)
         } else {
             DefaultVersionLookup.BrokenOrEscaping
         }
     }
 
-    private fun locateHome(): Path {
-        val configured = sdkmanHomeResolver()
-        return try {
-            fileSystem.canonicalize(configured)
-        } catch (_: IOException) {
-            configured
-        }
+    private fun locateHome(): ResolvedSdkmanEnvironment {
+        val configuredHome = sdkmanHomeResolver()
+        val home =
+            try {
+                fileSystem.canonicalize(configuredHome)
+            } catch (_: IOException) {
+                configuredHome
+            }
+        return ResolvedSdkmanEnvironment(
+            configuredHome = configuredHome,
+            home = home,
+            runner = commandRunnerFactory(home),
+        )
     }
 
     private fun refreshEnvironment(): ResolvedSdkmanEnvironment =
         synchronized(environmentLock) {
             val previousHome = environment.get()?.home
-            val home = locateHome()
-            val resolved = ResolvedSdkmanEnvironment(home, commandRunnerFactory(home))
+            val resolved = locateHome()
             environment.set(resolved)
-            if (previousHome != null && previousHome != home) {
+            if (previousHome != null && previousHome != resolved.home) {
                 invalidateCatalogCache()
             }
             resolved
@@ -1572,10 +1622,7 @@ class JvmSdkmanRepository internal constructor(
     private fun resolvedEnvironment(): ResolvedSdkmanEnvironment {
         environment.get()?.let { return it }
         return synchronized(environmentLock) {
-            environment.get() ?: run {
-                val home = locateHome()
-                ResolvedSdkmanEnvironment(home, commandRunnerFactory(home)).also(environment::set)
-            }
+            environment.get() ?: locateHome().also(environment::set)
         }
     }
 
@@ -1583,16 +1630,25 @@ class JvmSdkmanRepository internal constructor(
         environment.get() ?: withContext(ioDispatcher) { resolvedEnvironment() }
 
     private fun redactErrorOutput(text: String): String {
-        val configuredPath =
-            try {
-                sdkmanHomeResolver().toString()
-            } catch (_: Exception) {
-                null
-            }
-        val sdkmanPath = environment.get()?.home?.toString()
+        val resolvedEnv = environment.get()
         val sensitivePaths =
-            defaultSensitiveExportPaths(configuredSdkmanHome = configuredPath) + listOfNotNull(sdkmanPath)
+            defaultSensitivePaths(
+                extraPaths = listOf(resolvedEnv?.configuredHome?.toString(), resolvedEnv?.home?.toString()),
+            )
         return SensitiveTextRedactor(sensitivePaths).redact(text)
+    }
+
+    private fun failedPreDispatchOutcome(
+        prefix: String,
+        exception: Exception,
+    ): CommandOutcome {
+        val detail =
+            exception.message
+                ?.let(::redactErrorOutput)
+                ?.trim()
+                ?.takeIf(String::isNotBlank)
+        val message = if (detail != null) "$prefix: $detail" else "$prefix."
+        return CommandOutcome(false, message, CommandOutcomeStatus.Failed)
     }
 
     private fun invalidCommandInput(
@@ -1691,6 +1747,7 @@ class JvmSdkmanRepository internal constructor(
     private fun indeterminate(message: String): CommandOutcome = CommandOutcome(false, message, CommandOutcomeStatus.Indeterminate)
 
     private data class ResolvedSdkmanEnvironment(
+        val configuredHome: Path,
         val home: Path,
         val runner: SdkmanCommandRunner,
     )

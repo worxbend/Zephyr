@@ -5,6 +5,7 @@ import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.candidateKindFor
+import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
@@ -47,13 +48,19 @@ object SdkmanListParser {
             val kind = candidateKindFor(name)
             val fallbackDisplay = displayNameFor(name)
             val stable =
-                title?.let { line ->
-                    parens
-                        .findAll(line)
-                        .map { it.groupValues[1] }
-                        .firstOrNull { value -> value.any(Char::isDigit) && !value.startsWith("http") }
-                }
-            val website = headerMatch?.websiteUrl?.trimEnd('.') ?: header?.let { url.find(it)?.value?.trimEnd('.') }
+                title
+                    ?.let { line ->
+                        parens
+                            .findAll(line)
+                            .map { it.groupValues[1] }
+                            .firstOrNull { value -> value.any(Char::isDigit) && !value.startsWith("http") }
+                    }?.takeUnless(String::containsControlCharacters)
+                    ?.trim()
+                    ?.takeIf(String::isNotBlank)
+            val rawWebsite =
+                headerMatch?.websiteUrl?.trimEnd('.')
+                    ?: header?.let { url.find(it)?.value?.trimEnd(')', ',', ';', '.') }
+            val website = rawWebsite?.takeIf(::isValidCachedWebsiteUrl)
             val display =
                 if (kind == CandidateKind.Jdk) {
                     "JDK"
@@ -62,6 +69,8 @@ object SdkmanListParser {
                         ?.substringBefore(" (")
                         ?.substringBefore(" https://")
                         ?.substringBefore(" http://")
+                        ?.takeUnless(String::containsControlCharacters)
+                        ?.trim()
                         ?.takeIf { it.length in 2..40 }
                         ?: fallbackDisplay
                 }
@@ -107,11 +116,14 @@ object SdkmanListParser {
         outputTruncated: Boolean = false,
     ): VersionParseReport {
         val versions = mutableMapOf<String, CandidateVersion>()
+        val duplicateVersions = mutableSetOf<String>()
         val rejectedRows = mutableListOf<String>()
         val unrecognizedLines = mutableListOf<String>()
         var hasVersionSection = false
         var hasPipeHeader = false
         var hasMissingPipeStatusColumn = false
+        var hasPipeRowWithoutHeader = false
+        var hasLooseRows = false
         var pipeHeaderLayout: PipeHeaderLayout? = null
         var hasLooseLegend = false
         var hasOfflineBanner = false
@@ -149,7 +161,7 @@ object SdkmanListParser {
                 pipeHeaderLayout = parsedHeader
                 return@forEach
             }
-            if (isLooseLegendLine(line)) {
+            if (!hasPipeHeader && isLooseLegendLine(line)) {
                 hasLooseLegend = true
                 return@forEach
             }
@@ -159,9 +171,20 @@ object SdkmanListParser {
             if (line.contains('|')) {
                 val parsed = parsePipeRow(line, pipeHeaderLayout)
                 if (parsed != null) {
-                    versions[parsed.version] = parsed
+                    if (pipeHeaderLayout == null) {
+                        hasPipeRowWithoutHeader = true
+                    }
+                    if (versions.put(parsed.version, parsed) != null) {
+                        duplicateVersions += parsed.version
+                    }
                     hasTrailingStructuralBoundary = false
                 } else if (hasPipeHeader || looksLikeRejectedVersionRow(line, emptyList())) {
+                    rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
+                } else {
+                    unrecognizedLines += line.take(MAX_REJECTED_ROW_LENGTH)
+                }
+            } else if (hasPipeHeader) {
+                if (looksLikeRejectedVersionRow(line, emptyList())) {
                     rejectedRows += line.take(MAX_REJECTED_ROW_LENGTH)
                 } else {
                     unrecognizedLines += line.take(MAX_REJECTED_ROW_LENGTH)
@@ -176,8 +199,11 @@ object SdkmanListParser {
                     }
                 }
                 if (loose.versions.isNotEmpty()) {
+                    hasLooseRows = true
                     loose.versions.forEach { version ->
-                        versions[version.version] = version
+                        if (versions.put(version.version, version) != null) {
+                            duplicateVersions += version.version
+                        }
                     }
                     hasTrailingStructuralBoundary = false
                 }
@@ -190,6 +216,9 @@ object SdkmanListParser {
                 if (!hasVersionSection) add("Version section header was not recognized.")
                 if (!hasPipeHeader && !hasLooseLegend) add("Version table structure was not recognized.")
                 if (hasMissingPipeStatusColumn) add("Version table header is missing a recognized Status column.")
+                if (hasPipeRowWithoutHeader) add("Pipe-delimited version row appeared without a recognized table header.")
+                if (hasPipeHeader && hasLooseRows) add("Mixed pipe-table and loose-grid version rows appeared in version output.")
+                if (duplicateVersions.isNotEmpty()) add("Duplicate version identifier(s) appeared in version output.")
                 if (structuralBoundaries < MIN_STRUCTURAL_BOUNDARIES || (versions.isNotEmpty() && !hasTrailingStructuralBoundary)) {
                     add("Version table boundary was incomplete.")
                 }
@@ -391,7 +420,10 @@ object SdkmanListParser {
 
     private val whitespace = Regex("""\s+""")
     private val versionSectionHeader =
-        Regex("""^available\s+[a-z0-9._-]+(?:\s+[a-z0-9._-]+)*\s+versions(?:\s+for\s+[a-z0-9._/ -]+)?$""", RegexOption.IGNORE_CASE)
+        Regex(
+            """^available\s+[a-z0-9._-]+(?:\s+[a-z0-9._-]+)*\s+versions(?:\s+for\s+[a-z0-9._/-]+(?:\s+[a-z0-9._/-]+)*)?$""",
+            RegexOption.IGNORE_CASE,
+        )
 
     private fun isLooseLegendLine(line: String): Boolean {
         val lowered = line.lowercase()

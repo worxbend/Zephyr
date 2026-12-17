@@ -3,8 +3,10 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.InMemoryPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import java.util.prefs.AbstractPreferences
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -476,6 +478,122 @@ class JvmProxyConfigurationServiceTest {
             assertEquals("rollback cancelled", failure.message)
         }
 
+    @Test
+    fun missingBoundCredentialFailsClosedInEnvironmentAndEnvironmentAsync() =
+        runBlocking {
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(InMemoryPreferences(), secrets)
+            assertTrue(service.save(ProxyConfiguration(true, "proxy.example.com", 8443, "fixture-user"), "synthetic").success)
+
+            // Simulate the stored secret disappearing out-of-band while the snapshot still holds a binding.
+            secrets.values.clear()
+
+            val asyncFailure = assertFailsWith<IllegalStateException> { service.environmentAsync() }
+            assertEquals("Stored proxy credential is missing; command environment was not created.", asyncFailure.message)
+            val syncFailure = assertFailsWith<IllegalStateException> { service.environment() }
+            assertEquals("Stored proxy credential is missing; command environment was not created.", syncFailure.message)
+        }
+
+    @Test
+    fun unboundUsernameOnlyProxyBuildsEnvironmentWithoutReadingSecrets() =
+        runBlocking {
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(InMemoryPreferences(), secrets)
+            assertTrue(service.save(ProxyConfiguration(true, "proxy.example.com", 8443, "build user"), null).success)
+            assertEquals(0, secrets.reads)
+
+            val asyncEnv = service.environmentAsync()
+            val syncEnv = service.environment()
+
+            assertEquals("http://build%20user@proxy.example.com:8443", asyncEnv["HTTPS_PROXY"])
+            assertEquals(asyncEnv, syncEnv)
+            assertEquals(0, secrets.reads)
+        }
+
+    @Test
+    fun environmentAsyncHonoursCancellationWhileWaitingForSecretRead() =
+        runBlocking {
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(InMemoryPreferences(), secrets)
+            assertTrue(service.save(ProxyConfiguration(true, "proxy.example.com", 8443, "fixture-user"), "synthetic").success)
+
+            secrets.readGate = CompletableDeferred()
+            val job =
+                launch {
+                    service.environmentAsync()
+                    error("Cancellation was swallowed")
+                }
+            secrets.readEntered.await()
+            job.cancelAndJoin()
+
+            assertTrue(job.isCancelled)
+            secrets.readGate = null
+            assertEquals(
+                "http://fixture-user:synthetic@proxy.example.com:8443",
+                service.environmentAsync()["HTTPS_PROXY"],
+            )
+        }
+
+    @Test
+    fun cancellationExceptionPropagatesFromSaveAndClearPassword() =
+        runBlocking {
+            val cancellingGetPreferences =
+                object : AbstractPreferences(null, "") {
+                    override fun get(
+                        key: String,
+                        def: String?,
+                    ): String? = throw CancellationException("read cancelled")
+
+                    override fun putSpi(
+                        key: String,
+                        value: String,
+                    ) = Unit
+
+                    override fun getSpi(key: String): String? = null
+
+                    override fun removeSpi(key: String) = Unit
+
+                    override fun removeNodeSpi() = Unit
+
+                    override fun keysSpi(): Array<String> = emptyArray()
+
+                    override fun childrenNamesSpi(): Array<String> = emptyArray()
+
+                    override fun childSpi(name: String): AbstractPreferences = this
+
+                    override fun syncSpi() = Unit
+
+                    override fun flushSpi() = Unit
+                }
+            val readCancellingService = JvmProxyConfigurationService(cancellingGetPreferences, RecordingProxySecrets())
+            val saveFailure =
+                assertFailsWith<CancellationException> {
+                    readCancellingService.save(ProxyConfiguration(true, "proxy.example.com", 8080, "alex"), null)
+                }
+            assertEquals("read cancelled", saveFailure.message)
+            val clearReadFailure =
+                assertFailsWith<CancellationException> {
+                    readCancellingService.clearPassword()
+                }
+            assertEquals("read cancelled", clearReadFailure.message)
+
+            val secrets = RecordingProxySecrets()
+            val persistCancellingPreferences =
+                flushControlledPreferences { flushNumber ->
+                    // Flushes 1-2: initial save (intent + commit); flush 3: clearPassword persist.
+                    if (flushNumber == 3) {
+                        throw CancellationException("clear persist cancelled")
+                    }
+                }
+            val clearPersistService = JvmProxyConfigurationService(persistCancellingPreferences, secrets)
+            assertTrue(clearPersistService.save(ProxyConfiguration(true, "proxy.example.com", 8080, "alex"), "synthetic").success)
+            val clearPersistFailure =
+                assertFailsWith<CancellationException> {
+                    clearPersistService.clearPassword()
+                }
+            assertEquals("clear persist cancelled", clearPersistFailure.message)
+        }
+
     private fun flushControlledPreferences(onFlush: (Int) -> Unit): InMemoryPreferences {
         var lastSeenFlush = 0
         lateinit var preferences: InMemoryPreferences
@@ -501,10 +619,16 @@ class JvmProxyConfigurationServiceTest {
         var writeAppliedButFailed = false
         var writeGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         val writeEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var readGate: CompletableDeferred<Unit>? = null
+        val readEntered = CompletableDeferred<Unit>()
         var reads = 0
 
         override suspend fun read(binding: ProxyCredentialBinding): ProxySecretLookup {
             reads++
+            readGate?.let {
+                readEntered.complete(Unit)
+                it.await()
+            }
             return lookupOverride ?: values[binding]?.let { ProxySecretLookup.Found(it) } ?: ProxySecretLookup.Missing
         }
 

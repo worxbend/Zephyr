@@ -174,4 +174,43 @@ class DesiredStateTest {
         assertEquals(listOf("21-tem"), java.installedVersions)
         assertNull(java.defaultVersion)
     }
+
+    @Test
+    fun rejectsUnsupportedSnapshotSchemaNegativeTimestampAndBlankOrControlOnlyProfileNames() {
+        val validCandidates = listOf(SnapshotCandidate("java", "21-tem", listOf("21-tem")))
+        assertNull(
+            desiredStateFromSnapshotOrNull(
+                EnvironmentSnapshot(
+                    schemaVersion = 99,
+                    capturedAtEpochMillis = 1,
+                    candidates = validCandidates,
+                ),
+            ),
+        )
+        assertNull(
+            desiredStateFromSnapshotOrNull(
+                EnvironmentSnapshot(
+                    schemaVersion = 0,
+                    capturedAtEpochMillis = 1,
+                    candidates = validCandidates,
+                ),
+            ),
+        )
+        assertNull(
+            desiredStateFromSnapshotOrNull(
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = -1,
+                    candidates = validCandidates,
+                ),
+            ),
+        )
+
+        val validTargets = listOf(InstallTarget("java", "21-tem"))
+        listOf("", "   ", "\n\r\t", "\u0000\u0085\u009B").forEach { blankName ->
+            assertNull(
+                desiredStateFromProfileOrNull(ToolchainProfile(blankName, validTargets)),
+                "Expected blank or control-only profile name to fail closed",
+            )
+        }
+    }
 }

@@ -7,7 +7,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.io.FilterInputStream
@@ -678,6 +681,83 @@ class SdkmanProcessSessionTest {
                 ),
                 capturedValidSignals,
             )
+        }
+
+    @Test
+    fun escalatesFatalCleanupErrorWhenFailureAlreadyHoldsAnException() =
+        runBlocking {
+            class FatalCleanupError(
+                message: String,
+                @Suppress("unused") val marker: Int,
+            ) : Error(message)
+
+            val launched = AtomicReference<Process?>()
+            val cleanupError = FatalCleanupError("fatal cleanup error", marker = 1)
+            try {
+                val error =
+                    assertFailsWith<FatalCleanupError> {
+                        SdkmanProcessSession(isolatedGroup = false) { builder ->
+                            val delegate = builder.start()
+                            val failingHandle =
+                                object : ProcessHandle by delegate.toHandle() {
+                                    override fun destroy(): Boolean = throw cleanupError
+                                }
+                            SpyProcess(
+                                delegate = delegate,
+                                customHandle = failingHandle,
+                                onWaitFor = { _, _ -> throw IllegalStateException("supervisor wait failed") },
+                            ).also { launched.set(it) }
+                        }.execute(listOf("/bin/bash", "-c", "sleep 30"), emptyMap(), 5.seconds)
+                    }
+                assertEquals("fatal cleanup error", error.message)
+                assertEquals(listOf("supervisor wait failed"), error.suppressed.map { it.message })
+            } finally {
+                launched.get()?.destroyForcibly()
+            }
+        }
+
+    @Test
+    fun reportsNonZeroExitCodeWhenSupervisorRecordsFailure() =
+        runBlocking {
+            val launched = AtomicReference<Process?>()
+            try {
+                val result =
+                    SdkmanProcessSession(isolatedGroup = false) { builder ->
+                        val delegate = builder.start()
+                        SpyProcess(
+                            delegate = delegate,
+                            onWaitFor = { _, _ -> throw IllegalStateException("supervisor failure") },
+                        ).also { launched.set(it) }
+                    }.execute(listOf("/bin/bash", "-c", "sleep 30"), emptyMap(), 5.seconds)
+
+                assertEquals(-1, result.exitCode)
+                assertFalse(result.success)
+                assertFalse(result.timedOut)
+                assertTrue(result.stderr.contains("Command could not be launched or completed."))
+            } finally {
+                launched.get()?.destroyForcibly()
+            }
+        }
+
+    @Test
+    fun alreadyCancelledCoroutineShortCircuitsBeforeLaunchingWithoutStalling() =
+        runBlocking {
+            val launched = AtomicBoolean(false)
+            val started = System.nanoTime()
+            val job =
+                launch {
+                    currentCoroutineContext().cancel()
+                    SdkmanProcessSession { builder ->
+                        launched.set(true)
+                        builder.start()
+                    }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 2.seconds)
+                }
+            job.join()
+            val elapsedMillis = (System.nanoTime() - started) / 1_000_000L
+
+            assertTrue(job.isCancelled)
+            assertFalse(launched.get(), "Pre-cancelled execute must not launch a subprocess")
+            assertTrue(elapsedMillis < 500L, "Pre-cancelled execute must not stall in finally: $elapsedMillis ms")
         }
 
     private class TrackingDescendantHandle(

@@ -146,32 +146,25 @@ internal class JvmTerminalLauncher(
 internal fun terminalCommand(
     terminal: File,
     bash: File,
-): List<String> {
-    val separator =
-        when (terminal.name) {
-            "gnome-terminal", "ptyxis" -> listOf("--")
-            "kitty" -> emptyList()
-            else -> listOf("-e")
-        }
-    return listOf(terminal.absolutePath) +
-        separator +
+): List<String> =
+    listOf(terminal.absolutePath) +
+        terminalCommandSeparator(terminal) +
         listOf(bash.absolutePath, "-lc", ACTIVATION_SCRIPT)
-}
 
 internal fun workspaceTerminalCommand(
     terminal: File,
     bash: File,
-): List<String> {
-    val separator =
-        when (terminal.name) {
-            "gnome-terminal", "ptyxis" -> listOf("--")
-            "kitty" -> emptyList()
-            else -> listOf("-e")
-        }
-    return listOf(terminal.absolutePath) +
-        separator +
+): List<String> =
+    listOf(terminal.absolutePath) +
+        terminalCommandSeparator(terminal) +
         listOf(bash.absolutePath, "-lc", WORKSPACE_ACTIVATION_SCRIPT)
-}
+
+private fun terminalCommandSeparator(terminal: File): List<String> =
+    when (terminal.name) {
+        "xdg-terminal-exec", "gnome-terminal", "ptyxis" -> listOf("--")
+        "kitty" -> emptyList()
+        else -> listOf("-e")
+    }
 
 private const val ACTIVATION_SCRIPT =
     """source "${'$'}SDKMAN_DIR/bin/sdkman-init.sh" && sdk use "${'$'}ZEPHYR_SDKMAN_CANDIDATE" "${'$'}ZEPHYR_SDKMAN_VERSION" && exec "${'$'}{SHELL:-/bin/bash}" -i"""
@@ -197,7 +190,9 @@ private fun normalizeAbsoluteSdkmanHome(value: String): String? =
 
 private fun safeWorkingDirectory(value: String): File? =
     try {
-        val path = Path.of(value).toAbsolutePath().normalize()
+        val raw = Path.of(value)
+        require(raw.isAbsolute) { "Project working directory must be an absolute path." }
+        val path = raw.normalize()
         var current = requireNotNull(path.root)
         path.forEach { segment ->
             current = current.resolve(segment)

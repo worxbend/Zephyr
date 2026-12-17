@@ -54,7 +54,11 @@ internal class OperationExecution(
         } catch (failure: Exception) {
             ZephyrLogger.warn("Task step ${command.action.name} failed with an unexpected exception.", failure)
             // A thrown adapter error does not prove the external effect did not happen.
-            CommandOutcome(false, failure.message ?: "Task outcome could not be verified.", CommandOutcomeStatus.Indeterminate)
+            CommandOutcome(
+                success = false,
+                message = failure.message?.takeIf(String::isNotBlank) ?: "Task outcome could not be verified.",
+                status = CommandOutcomeStatus.Indeterminate,
+            )
         }
 
     private suspend fun executeSelfUpdate(): CommandOutcome =

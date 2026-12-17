@@ -32,7 +32,9 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -1225,6 +1227,283 @@ class OperationCoordinatorTest {
             assertIs<OperationAdmission.Rejected>(rejected.await())
             assertFalse(rejectedAdmittedCalled)
             assertTrue(coordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun observerNeverSeesPhantomEntryWhilePreAdmissionSaveSuspendsOrFails() =
+        runTest {
+            val saveStarted = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            var failNextSave = false
+            var persisted = emptyList<OperationJournalEntry>()
+            val store =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = persisted
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        if (failNextSave) error("read-only ledger")
+                        if (!saveStarted.isCompleted) {
+                            saveStarted.complete(Unit)
+                            releaseSave.await()
+                        }
+                        persisted = entries
+                    }
+                }
+            val coordinator =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store = store,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 100L },
+                )
+            coordinator.initialize()
+
+            val observedStates = mutableListOf<OperationCoordinatorState>()
+            val collector =
+                backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                    coordinator.state.collect { observedStates += it }
+                }
+
+            val firstAdmission = coordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            saveStarted.await()
+
+            assertFalse(firstAdmission.isCompleted)
+            assertTrue(
+                coordinator.state.value.entries
+                    .isEmpty(),
+            )
+            assertTrue(
+                coordinator.state.value.liveOperationIds
+                    .isEmpty(),
+            )
+            assertTrue(observedStates.all { it.entries.isEmpty() && it.liveOperationIds.isEmpty() })
+
+            releaseSave.complete(Unit)
+            runCurrent()
+            val accepted = assertIs<OperationAdmission.Accepted>(firstAdmission.await())
+            assertEquals(1, coordinator.state.value.entries.size)
+            assertTrue(observedStates.any { accepted.operationId in it.liveOperationIds && it.entries.size == 1 })
+
+            observedStates.clear()
+            failNextSave = true
+            val rejectedAdmission = coordinator.submit(SdkmanTransaction.Install("kotlin", "2.2.0"))
+            runCurrent()
+            assertIs<OperationAdmission.Rejected>(rejectedAdmission.await())
+            assertTrue(observedStates.all { it.entries.size == 1 && it.liveOperationIds.isEmpty() })
+
+            collector.cancel()
+            assertTrue(coordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun cancellationCleanupFailureMarksUnpersistedAndAttachesSuppressedToPrimaryCancellation() =
+        runTest {
+            val primaryCancellation = CancellationException("cancelled externally")
+            val cleanupCrash = AssertionError("cleanup save crash")
+            val uncaught = mutableListOf<Throwable>()
+            var crashOnSave = false
+            var persisted = emptyList<OperationJournalEntry>()
+            val store =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = persisted
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        if (crashOnSave) throw cleanupCrash
+                        persisted = entries
+                    }
+                }
+            val coordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            installHandler = { _, _ ->
+                                crashOnSave = true
+                                throw primaryCancellation
+                            },
+                        ),
+                    store = store,
+                    dispatcher = CapturingTestDispatcher(StandardTestDispatcher(testScheduler)) { uncaught += it },
+                    clock = { 200L },
+                )
+            coordinator.initialize()
+
+            val admission = coordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(admission.await())
+
+            assertTrue(uncaught.isEmpty())
+            val suppressed = primaryCancellation.suppressedExceptions.single()
+            assertIs<AssertionError>(suppressed)
+            assertEquals("cleanup save crash", suppressed.message)
+            assertTrue(suppressed === cleanupCrash || suppressed.cause === cleanupCrash)
+            assertTrue(
+                coordinator.state.value.liveOperationIds
+                    .isEmpty(),
+            )
+            assertFalse(coordinator.shutdownAndJoin())
+
+            crashOnSave = false
+            assertTrue(coordinator.retryPersistence())
+            assertTrue(coordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun fatalErrorCleanupFailureMarksUnpersistedAndAttachesSuppressedToPrimaryError() =
+        runTest {
+            val primaryError = AssertionError("primary fatal error")
+            val cleanupCrash = AssertionError("cleanup clock crash")
+            val uncaught = mutableListOf<Throwable>()
+            var failClock = false
+            val store = MemoryOperationStore()
+            val coordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            installHandler = { _, _ ->
+                                failClock = true
+                                throw primaryError
+                            },
+                        ),
+                    store = store,
+                    dispatcher = CapturingTestDispatcher(StandardTestDispatcher(testScheduler)) { uncaught += it },
+                    clock = {
+                        if (failClock) throw cleanupCrash
+                        200L
+                    },
+                )
+            coordinator.initialize()
+
+            val admission = coordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(admission.await())
+
+            assertEquals(1, uncaught.size)
+            assertSame(primaryError, uncaught.single())
+            val suppressed = primaryError.suppressedExceptions.single()
+            assertIs<AssertionError>(suppressed)
+            assertEquals("cleanup clock crash", suppressed.message)
+            assertTrue(suppressed === cleanupCrash || suppressed.cause === cleanupCrash)
+            assertTrue(
+                coordinator.state.value.liveOperationIds
+                    .isEmpty(),
+            )
+            assertFalse(coordinator.shutdownAndJoin())
+
+            assertTrue(coordinator.retryPersistence())
+            assertTrue(coordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun blankExceptionMessagesUseFallbackTextAcrossLedgerAdmissionAndExecution() =
+        runTest {
+            // 1. Blank load failure falls back to "storage unavailable".
+            val unreadableStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = throw IllegalStateException("   ")
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) = Unit
+                }
+            val unreadableCoordinator =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store = unreadableStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 100L },
+                )
+            val unreadableState = unreadableCoordinator.initialize()
+            assertEquals(
+                "Task ledger could not be loaded: storage unavailable. " +
+                    "Mutations are blocked; the original ledger is preserved.",
+                unreadableState.ledgerFailure,
+            )
+            assertTrue(unreadableCoordinator.shutdownAndJoin())
+
+            // 2. Blank save failure falls back to "storage unavailable".
+            val unwritableStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>): Unit = throw IllegalStateException(" \t\n ")
+                }
+            val unwritableCoordinator =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store = unwritableStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 100L },
+                )
+            unwritableCoordinator.initialize()
+            val saveRejected = unwritableCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertIs<OperationAdmission.Rejected>(saveRejected.await())
+            assertEquals(
+                "Task ledger could not be saved: storage unavailable.",
+                unwritableCoordinator.state.value.ledgerFailure,
+            )
+            assertTrue(unwritableCoordinator.shutdownAndJoin())
+
+            // 3. Blank pre-admission failure falls back to "unexpected failure".
+            val preAdmissionCoordinator =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store = MemoryOperationStore(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { throw IllegalStateException("   ") },
+                )
+            preAdmissionCoordinator.initialize()
+            val clockRejected = preAdmissionCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertEquals(
+                OperationAdmission.Rejected("Task admission failed: unexpected failure."),
+                clockRejected.await(),
+            )
+            assertTrue(preAdmissionCoordinator.shutdownAndJoin())
+
+            // 4. Blank post-admission unexpected failure falls back to "unexpected failure".
+            val postAdmissionCoordinator =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store = MemoryOperationStore(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 200L },
+                )
+            postAdmissionCoordinator.initialize()
+            val postAdmission =
+                postAdmissionCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14")) {
+                    throw IllegalStateException("   ")
+                }
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(postAdmission.await())
+            val interrupted =
+                postAdmissionCoordinator.state.value.entries
+                    .single()
+            assertEquals(OperationStatus.Interrupted, interrupted.status)
+            assertEquals("Task execution stopped: unexpected failure.", interrupted.outcome)
+            assertTrue(postAdmissionCoordinator.shutdownAndJoin())
+
+            // 5. Blank executor exception falls back to "Task outcome could not be verified.".
+            val executionCoordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            installHandler = { _, _ -> throw IllegalStateException("   ") },
+                        ),
+                    store = MemoryOperationStore(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 300L },
+                )
+            executionCoordinator.initialize()
+            val executed = executionCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(executed.await())
+            val indeterminate =
+                executionCoordinator.state.value.entries
+                    .single()
+            assertEquals(OperationStatus.Indeterminate, indeterminate.status)
+            assertEquals("Task outcome could not be verified.", indeterminate.outcome)
+            assertEquals("Task outcome could not be verified.", indeterminate.steps.single().outcome)
+            assertTrue(executionCoordinator.shutdownAndJoin())
         }
 
     private suspend fun runSingleSelfUpdate(

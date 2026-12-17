@@ -22,18 +22,28 @@ import java.nio.file.Path as NioPath
 class ApacheCommonsSdkmanCommandRunner(
     private val sdkmanHome: Path,
     private val proxyEnvironment: () -> Map<String, String> = ::emptyMap,
+    private val proxyEnvironmentAsync: (suspend () -> Map<String, String>)? = null,
 ) : SdkmanCommandRunner {
+    constructor(
+        sdkmanHome: Path,
+        proxyEnvironment: () -> Map<String, String>,
+    ) : this(
+        sdkmanHome = sdkmanHome,
+        proxyEnvironment = proxyEnvironment,
+        proxyEnvironmentAsync = null,
+    )
+
     override suspend fun run(
         command: SdkmanCommand,
         timeout: Duration,
     ): SdkmanCommandResult =
         withContext(Dispatchers.IO) {
-            executeOnIo(command, timeout, sanitizedEnvironment())
+            executeOnIo(command, timeout, sanitizedEnvironmentAsync())
         }
 
     override suspend fun diagnoseConnectivity(timeout: Duration): ConnectivityDiagnostic =
         withContext(Dispatchers.IO) {
-            val environment = sanitizedEnvironment()
+            val environment = sanitizedEnvironmentAsync()
             val route =
                 if (!environment[CANONICAL_HTTPS_PROXY].isNullOrBlank()) {
                     ConnectivityRouteKind.Proxy
@@ -82,12 +92,27 @@ class ApacheCommonsSdkmanCommandRunner(
 
     private fun validateSdkmanBeforeSourcing(): String? = validateSdkmanHomeForSourcing(sdkmanHome.toString())
 
-    internal fun sanitizedEnvironment(baseEnvironment: Map<String, String> = System.getenv()): Map<String, String> {
+    private suspend fun sanitizedEnvironmentAsync(baseEnvironment: Map<String, String> = System.getenv()): Map<String, String> =
+        buildSanitizedEnvironment(
+            baseEnvironment = baseEnvironment,
+            resolvedProxyEnvironment = proxyEnvironmentAsync?.invoke() ?: proxyEnvironment(),
+        )
+
+    internal fun sanitizedEnvironment(baseEnvironment: Map<String, String> = System.getenv()): Map<String, String> =
+        buildSanitizedEnvironment(
+            baseEnvironment = baseEnvironment,
+            resolvedProxyEnvironment = proxyEnvironment(),
+        )
+
+    private fun buildSanitizedEnvironment(
+        baseEnvironment: Map<String, String>,
+        resolvedProxyEnvironment: Map<String, String>,
+    ): Map<String, String> {
         val environment = baseEnvironment.toMutableMap()
         ALL_PROXY_ENVIRONMENT_KEYS.forEach(environment::remove)
         STRIPPED_SHELL_ENVIRONMENT_KEYS.forEach(environment::remove)
         environment.keys.removeIf { it.startsWith(BASH_FUNCTION_ENV_PREFIX) }
-        proxyEnvironment()
+        resolvedProxyEnvironment
             .filterKeys { it in PROXY_ENVIRONMENT_KEYS }
             .filterValues { it.isNotBlank() }
             .forEach(environment::put)

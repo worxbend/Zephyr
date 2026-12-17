@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -873,7 +874,7 @@ private fun IntegrityCheckRow(check: IntegrityCheck) {
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        StatusDot(tone, Modifier.padding(top = 6.dp))
+        StatusDot(tone, Modifier.padding(top = 6.dp).clearAndSetSemantics {})
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -1025,13 +1026,17 @@ private fun DiagnosticRow(
     ZephyrRecordLayout(
         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
         content = {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.semantics(mergeDescendants = true) {},
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 StatusDot(if (healthy) StatusTone.Success else StatusTone.Warning)
                 Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
             }
         },
     ) {
         Text(value, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        CopyTextButton(value)
+        CopyTextButton(text = value, contentDescription = "Copy $label")
     }
 }

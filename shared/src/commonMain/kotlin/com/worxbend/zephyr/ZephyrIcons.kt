@@ -4,16 +4,18 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.dp
+
+private val ZephyrSymbolStroke = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
 /** Small, original symbolic drawings; labels belong to the surrounding control. */
 internal enum class ZephyrIcon(
@@ -35,6 +37,9 @@ internal enum class ZephyrIcon(
     ChevronDown("M6,9 L12,15 L18,9"),
     Check("M4,12 L9,17 L20,6"),
     Refresh("M20,9 A8,8 0 1,0 20,16 M20,3 V9 H14"),
+    ;
+
+    val path: Path by lazy { PathParser().parsePathString(pathData).toPath() }
 }
 
 @Composable
@@ -43,10 +48,10 @@ internal fun ZephyrSymbol(
     modifier: Modifier = Modifier,
     tint: Color = MaterialTheme.colorScheme.onSurface,
 ) {
-    val path = remember(icon) { PathParser().parsePathString(icon.pathData).toPath() }
+    val path = icon.path
     Canvas(modifier.size(20.dp)) {
         scale(size.width / 24f, size.height / 24f, pivot = Offset.Zero) {
-            drawPath(path, tint, style = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            drawPath(path, tint, style = ZephyrSymbolStroke)
         }
     }
 }

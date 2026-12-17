@@ -1,7 +1,10 @@
 package com.worxbend.zephyr
 
 import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateInstalledState
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.installedStateByName
+import com.worxbend.zephyr.domain.toInstalledState
 
 internal enum class ProjectTargetStatus(
     val label: String,
@@ -34,24 +37,29 @@ internal fun projectWorkspaceStatus(diff: List<ProjectTargetDiff>): ProjectWorks
 internal fun compareProjectToolchain(
     targets: List<InstallTarget>,
     candidates: List<Candidate>,
-): List<ProjectTargetDiff> = compareProjectToolchain(targets, candidates.associateBy(Candidate::name))
+): List<ProjectTargetDiff> = compareProjectToolchainByState(targets, candidates.installedStateByName())
 
 internal fun compareProjectToolchain(
     targets: List<InstallTarget>,
     candidatesByName: Map<String, Candidate>,
 ): List<ProjectTargetDiff> =
+    compareProjectToolchainByState(
+        targets,
+        candidatesByName.mapValues { (_, candidate) -> candidate.toInstalledState() },
+    )
+
+internal fun compareProjectToolchainByState(
+    targets: List<InstallTarget>,
+    installedByName: Map<String, CandidateInstalledState>,
+): List<ProjectTargetDiff> =
     targets.map { target ->
-        val candidate = candidatesByName[target.candidate]
-        val installed =
-            candidate?.installedVersions?.any {
-                it.isInstalled && it.version == target.version
-            } == true
+        val state = installedByName[target.candidate]
         ProjectTargetDiff(
             target = target,
             status =
                 when {
-                    installed && candidate.defaultVersion == target.version -> ProjectTargetStatus.Current
-                    installed -> ProjectTargetStatus.DefaultChange
+                    state?.isActiveDefault(target.version) == true -> ProjectTargetStatus.Current
+                    state != null && target.version in state.installedVersions -> ProjectTargetStatus.DefaultChange
                     else -> ProjectTargetStatus.Install
                 },
         )

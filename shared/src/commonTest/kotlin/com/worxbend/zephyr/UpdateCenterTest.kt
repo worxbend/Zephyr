@@ -155,6 +155,28 @@ class UpdateCenterTest {
         assertEquals("gradle", transaction.targets.single().candidate)
     }
 
+    @Test
+    fun duplicateCandidatesMergeInstalledVersionsAndRetainFirstSeenMetadata() {
+        val first =
+            candidate(
+                name = "gradle",
+                defaultVersion = "8.10",
+                installedVersions = listOf("8.10"),
+            ).copy(displayName = "Gradle Primary")
+        val duplicate =
+            candidate(
+                name = "gradle",
+                defaultVersion = "8.10",
+                installedVersions = listOf("8.14"),
+            ).copy(displayName = "Gradle Secondary")
+
+        val update = stableCandidateTargets(listOf(first, duplicate), listOf(catalog("gradle", "8.14"))).single()
+
+        assertEquals("Gradle Primary", update.displayName)
+        assertEquals("8.10", update.currentVersion)
+        assertEquals(StableTargetState.InstalledInactive, update.state)
+    }
+
     private fun candidate(
         name: String,
         defaultVersion: String,

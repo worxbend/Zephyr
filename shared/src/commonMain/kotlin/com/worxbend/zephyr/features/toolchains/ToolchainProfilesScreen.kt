@@ -20,12 +20,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.installedStateByName
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.ToolchainProfile
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
@@ -46,7 +46,7 @@ internal fun ToolchainProfilesScreen(
                 candidate.defaultVersion?.let { InstallTarget(candidate.name, it) }
             }
         }
-    val candidatesByName = remember(state.candidates) { state.candidates.associateBy(Candidate::name) }
+    val installedByName = remember(state.candidates) { state.candidates.installedStateByName() }
     val saveProfile: (String) -> Unit = { name ->
         val profile = ToolchainProfile(name.trim(), currentDefaults)
         onSettingsChange {
@@ -97,7 +97,7 @@ internal fun ToolchainProfilesScreen(
         ) {
             items(settings.toolchainProfiles, key = ToolchainProfile::name) { profile ->
                 val presentation =
-                    remember(profile, state.candidates, candidatesByName) {
+                    remember(profile, state.candidates, installedByName) {
                         val activationPlan = planToolchainActivation(profile.targets, state.candidates)
                         val desiredState = desiredStateFromProfileOrNull(profile)
                         val status =
@@ -110,7 +110,7 @@ internal fun ToolchainProfilesScreen(
                         val missingCount = activationPlan.count { it.action == SdkmanCommandAction.Install }
                         val defaultChangeCount = activationPlan.count { it.action == SdkmanCommandAction.SetDefault }
                         val targetBadges =
-                            compareProjectToolchain(profile.targets, candidatesByName).map { diff ->
+                            compareProjectToolchainByState(profile.targets, installedByName).map { diff ->
                                 ProfileTargetBadge(
                                     label = "${diff.target.candidate} ${diff.target.version}",
                                     tone = diff.status.badgeTone(),
@@ -180,7 +180,10 @@ internal fun ToolchainProfilesScreen(
                                         label = "Review activation (${activationPlan.size})",
                                         onClick = {
                                             viewModel.requestTransaction(
-                                                SdkmanTransaction.ToolchainActivation(profile.name, activationPlan),
+                                                SdkmanTransaction.ToolchainActivation(
+                                                    profileDesiredState?.sourceLabel ?: profile.name,
+                                                    activationPlan,
+                                                ),
                                             )
                                         },
                                     )

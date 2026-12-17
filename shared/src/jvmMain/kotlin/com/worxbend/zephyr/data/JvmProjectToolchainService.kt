@@ -81,7 +81,10 @@ private fun referenceFor(path: Path): ProjectWorkspaceReference {
 }
 
 internal fun validateWorkspacePath(input: Path): Path {
-    val normalized = input.toAbsolutePath().normalize()
+    require(input.isAbsolute) {
+        "Project workspace path must be an absolute path."
+    }
+    val normalized = input.normalize()
     require(normalized.fileName?.toString() == ".sdkmanrc") {
         "Choose a file named .sdkmanrc."
     }

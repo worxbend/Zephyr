@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
@@ -103,6 +102,18 @@ internal fun ZephyrRecordLayout(
 }
 
 @Composable
+private fun rememberCleanableVersions(
+    candidate: Candidate,
+    protectedVersions: Set<ProtectedVersion>,
+    trustedCleanupVersions: List<String>?,
+): List<String> =
+    remember(candidate, protectedVersions, trustedCleanupVersions) {
+        val eligibility = cleanupEligibility(candidate, protectedVersions, trustedCleanupVersions != null)
+        val trustedSet = trustedCleanupVersions?.toSet().orEmpty()
+        eligibility.eligibleVersions.filter { it in trustedSet }
+    }
+
+@Composable
 internal fun CandidateGrid(
     candidates: List<Candidate>,
     protectedVersions: Set<ProtectedVersion> = emptySet(),
@@ -112,20 +123,15 @@ internal fun CandidateGrid(
     onClean: (String, List<String>) -> Unit,
 ) {
     val spacing = LocalZephyrMetrics.current.spacing
-    LazyVerticalGrid(
+    ZephyrLazyGridScrollPane(
         columns = GridCells.Adaptive(280.dp * zephyrContentScale()),
-        verticalArrangement = Arrangement.spacedBy(spacing),
-        horizontalArrangement = Arrangement.spacedBy(spacing),
+        modifier = Modifier.fillMaxSize(),
+        spacing = spacing,
     ) {
-        items(candidates, key = { it.name }) { candidate ->
+        items(candidates, key = Candidate::name) { candidate ->
             val trustedCleanupVersions = cleanupVersionsByCandidate[candidate.name]
             val cleanupEvidenceTrusted = trustedCleanupVersions != null
-            val cleanableVersions =
-                remember(candidate, protectedVersions, trustedCleanupVersions) {
-                    val eligibility = cleanupEligibility(candidate, protectedVersions, cleanupEvidenceTrusted)
-                    val trustedSet = trustedCleanupVersions?.toSet().orEmpty()
-                    eligibility.eligibleVersions.filter { it in trustedSet }
-                }
+            val cleanableVersions = rememberCleanableVersions(candidate, protectedVersions, trustedCleanupVersions)
             val protectedLocalOnlyCount =
                 remember(candidate, protectedVersions) {
                     candidate.localOnlyVersions.count { version ->
@@ -166,13 +172,7 @@ internal fun CandidateTable(
         spacing = spacing,
     ) {
         items(candidates, key = Candidate::name) { candidate ->
-            val trustedCleanupVersions = cleanupVersionsByCandidate[candidate.name]
-            val cleanable =
-                remember(candidate, protectedVersions, trustedCleanupVersions) {
-                    val eligibility = cleanupEligibility(candidate, protectedVersions, trustedCleanupVersions != null)
-                    val trustedSet = trustedCleanupVersions?.toSet().orEmpty()
-                    eligibility.eligibleVersions.filter { it in trustedSet }
-                }
+            val cleanable = rememberCleanableVersions(candidate, protectedVersions, cleanupVersionsByCandidate[candidate.name])
             val installedCount =
                 remember(candidate) {
                     candidate.installedVersions.count { it.isInstalled }
@@ -362,7 +362,6 @@ internal fun CandidateCard(
                 }
                 LinkText(
                     text = candidate.description ?: "$installedCount installed version(s)",
-                    modifier = Modifier.weight(1f, fill = false),
                     maxLines = 2,
                 )
                 Spacer(Modifier.weight(1f))
@@ -442,7 +441,10 @@ internal fun PackageCard(
                         )
                     }
                 }
-                LinkText(item.description ?: "Available from SDKMAN.", Modifier.weight(1f, fill = false), maxLines = 2)
+                LinkText(
+                    text = item.description ?: "Available from SDKMAN.",
+                    maxLines = 2,
+                )
                 Spacer(Modifier.weight(1f))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     item.stableVersion?.let { Badge("Stable: $it", BadgeTone.Success) }

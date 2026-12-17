@@ -56,27 +56,21 @@ internal class UserDocumentFiles(
         currentCoroutineContext().ensureActive()
         val bytes = content.toByteArray(UTF_8)
         check(bytes.size <= maxBytes) { "The exported document exceeds the $maxBytes byte safety limit." }
-        val temporary = Files.createTempFile(directory, ".zephyr-export-", ".tmp")
-        var primaryFailure: Throwable? = null
-        try {
-            FileChannel.open(temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, NOFOLLOW_LINKS).use { channel ->
-                val buffer = ByteBuffer.wrap(bytes)
-                while (buffer.hasRemaining()) channel.write(buffer)
-                channel.force(true)
-            }
-            val current = attributes(destination)
-            check(current.sameVersionAs(original)) { "The selected document changed; choose it again before replacing it." }
-            currentCoroutineContext().ensureActive()
-            // Unsupported atomic moves fail; never fall back to truncating the old file.
-            move(temporary, destination)
-            syncDirectoryBestEffort(directory)
-            return true
-        } catch (failure: Throwable) {
-            primaryFailure = failure
-            throw failure
-        } finally {
-            deleteTemporaryFileSafely(temporary, primaryFailure, deleteTemporary)
-        }
+        writeFileAtomically(
+            resolvedDirectory = directory,
+            fileName = selected.fileName,
+            bytes = bytes,
+            temporaryPrefix = ".zephyr-export-",
+            move = move,
+            deleteTemporary = deleteTemporary,
+            enforceOwnerOnly = false,
+            beforeMove = {
+                val current = attributes(destination)
+                check(current.sameVersionAs(original)) { "The selected document changed; choose it again before replacing it." }
+                currentCoroutineContext().ensureActive()
+            },
+        )
+        return true
     }
 
     private fun attributes(path: Path): BasicFileAttributes? {

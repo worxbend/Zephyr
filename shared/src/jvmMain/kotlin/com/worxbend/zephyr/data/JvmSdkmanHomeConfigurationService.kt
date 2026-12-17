@@ -2,6 +2,7 @@ package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.logging.invalidateLogRedactor
 import com.worxbend.zephyr.sdkman.validateSdkmanHomeForSourcing
+import com.worxbend.zephyr.storage.restoreKeyAfterFailure
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -17,11 +18,14 @@ fun interface SdkmanHomePathResolver {
     fun resolveHome(): Path
 }
 
+interface DesktopSdkmanHomeConfigurationService :
+    SdkmanHomeConfigurationService,
+    SdkmanHomePathResolver
+
 internal class JvmSdkmanHomeConfigurationService(
     private val preferences: Preferences = Preferences.userNodeForPackage(JvmSdkmanHomeConfigurationService::class.java),
     private val chooseDirectory: () -> Path? = ::chooseSdkmanDirectory,
-) : SdkmanHomeConfigurationService,
-    SdkmanHomePathResolver {
+) : DesktopSdkmanHomeConfigurationService {
     override suspend fun configuredPath(): String? =
         withContext(Dispatchers.IO) {
             configuredHome()?.toString()
@@ -157,23 +161,6 @@ private fun chooseSdkmanDirectory(): Path? =
         if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) chooser.selectedFile.toPath() else null
     }
 
-internal fun Preferences.restoreKeyAfterFailure(
-    key: String,
-    priorValue: String?,
-    primaryFailure: Throwable,
-) {
-    try {
-        if (priorValue == null) {
-            remove(key)
-        } else {
-            put(key, priorValue)
-        }
-        flush()
-    } catch (rollbackFailure: Throwable) {
-        if (rollbackFailure !== primaryFailure) {
-            primaryFailure.addSuppressed(rollbackFailure)
-        }
-    }
-}
+fun createDesktopSdkmanHomeConfigurationService(): DesktopSdkmanHomeConfigurationService = JvmSdkmanHomeConfigurationService()
 
-actual fun createSdkmanHomeConfigurationService(): SdkmanHomeConfigurationService = JvmSdkmanHomeConfigurationService()
+actual fun createSdkmanHomeConfigurationService(): SdkmanHomeConfigurationService = createDesktopSdkmanHomeConfigurationService()

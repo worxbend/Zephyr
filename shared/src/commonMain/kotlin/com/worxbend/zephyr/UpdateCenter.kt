@@ -3,8 +3,7 @@ package com.worxbend.zephyr
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
-import com.worxbend.zephyr.domain.installedVersionNames
-import com.worxbend.zephyr.domain.isActiveDefault
+import com.worxbend.zephyr.domain.installedStateByName
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.settings.UpdateNotificationPolicy
@@ -93,6 +92,7 @@ internal fun stableCandidateTargets(
     catalog: List<CandidateCatalogItem>,
 ): List<CandidateUpdate> {
     val catalogByName = catalog.associateBy(CandidateCatalogItem::name)
+    val installedByName = candidates.installedStateByName()
     return candidates
         .distinctBy(Candidate::name)
         .mapNotNull { candidate ->
@@ -100,10 +100,11 @@ internal fun stableCandidateTargets(
             val target =
                 catalogByName[candidate.name]?.stableVersion?.takeIf(::isValidSdkmanVersion)
                     ?: return@mapNotNull null
-            val installed = candidate.installedVersionNames()
+            val installedState = installedByName[candidate.name]
+            val installed = installedState?.installedVersions.orEmpty()
             val state =
                 when {
-                    candidate.isActiveDefault(target, installed) -> StableTargetState.Active
+                    installedState?.isActiveDefault(target) == true -> StableTargetState.Active
                     target in installed -> StableTargetState.InstalledInactive
                     else -> StableTargetState.Missing
                 }
@@ -111,7 +112,7 @@ internal fun stableCandidateTargets(
                 candidate = candidate.name,
                 displayName = candidate.displayName,
                 kind = candidate.kind,
-                currentVersion = candidate.defaultVersion ?: installed.firstOrNull(),
+                currentVersion = installedState?.defaultVersion ?: installed.firstOrNull(),
                 targetVersion = target,
                 state = state,
             )

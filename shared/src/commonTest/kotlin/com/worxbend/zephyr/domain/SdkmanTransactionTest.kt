@@ -96,4 +96,15 @@ class SdkmanTransactionTest {
             installThenDefaultPlanViolation(conflicting),
         )
     }
+
+    @Test
+    fun toolchainActivationRejectsBlankAndControlCharacterProfileNames() {
+        val validPlan = listOf(PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"))
+        listOf("", "   ", "Backend\nTeam", "Backend\rTeam", "Backend\u0000Team", "Backend\u0085Team", "Backend\u009BTeam")
+            .forEach { badName ->
+                assertFailsWith<IllegalArgumentException> {
+                    SdkmanTransaction.ToolchainActivation(badName, validPlan)
+                }
+            }
+    }
 }

@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -38,9 +39,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
@@ -149,7 +155,9 @@ internal fun SearchField(
     val shape = RoundedCornerShape(metrics.cornerRadius)
     var focused by remember { mutableStateOf(false) }
     val latestOnClearFocusChanged by rememberUpdatedState(onClearFocusChanged)
-    val borderColor = zephyrAnimatedColor(if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+    val borderColor =
+        zephyrAnimatedColorState(if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+    val borderWidth = if (focused) 2.dp else 1.dp
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
@@ -161,8 +169,22 @@ internal fun SearchField(
                 .heightIn(min = metrics.controlHeight)
                 .clip(shape)
                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                .border(if (focused) 2.dp else 1.dp, borderColor, shape)
-                .onFocusChanged { focused = it.isFocused }
+                .drawWithCache {
+                    val strokeWidthPx = borderWidth.toPx()
+                    val halfStroke = strokeWidthPx / 2f
+                    val insetCorner = (metrics.cornerRadius.toPx() - halfStroke).coerceAtLeast(0f)
+                    val borderStroke = Stroke(width = strokeWidthPx)
+                    onDrawWithContent {
+                        drawContent()
+                        drawRoundRect(
+                            color = borderColor.value,
+                            topLeft = Offset(halfStroke, halfStroke),
+                            size = Size(size.width - strokeWidthPx, size.height - strokeWidthPx),
+                            cornerRadius = CornerRadius(insetCorner, insetCorner),
+                            style = borderStroke,
+                        )
+                    }
+                }.onFocusChanged { focused = it.isFocused }
                 .semantics {
                     if (value.isNotEmpty()) {
                         contentDescription = placeholder
@@ -174,12 +196,12 @@ internal fun SearchField(
                     Modifier
                         .fillMaxWidth()
                         .heightIn(min = metrics.controlHeight)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 ZephyrSymbol(ZephyrIcon.Search, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Box(Modifier.weight(1f)) {
+                Box(Modifier.weight(1f).padding(vertical = 6.dp)) {
                     if (value.isEmpty()) {
                         Text(
                             placeholder,
@@ -200,6 +222,7 @@ internal fun SearchField(
                     Box(
                         modifier =
                             Modifier
+                                .heightIn(min = metrics.controlHeight)
                                 .clip(clearShape)
                                 .border(
                                     2.dp,
@@ -231,14 +254,21 @@ internal fun CopyTextButton(
     text: String,
     label: String = "Copy",
     modifier: Modifier = Modifier,
+    contentDescription: String? = null,
 ) {
     val clipboard = LocalAppServices.current.clipboardService
     var result by remember(text) { mutableStateOf<Boolean?>(null) }
+    val buttonModifier =
+        if (contentDescription != null) {
+            modifier.semantics { this.contentDescription = contentDescription }
+        } else {
+            modifier
+        }
     TextButton(
         onClick = {
             result = clipboard.copy(text)
         },
-        modifier = modifier,
+        modifier = buttonModifier,
     ) {
         Text(
             when (result) {
@@ -303,7 +333,7 @@ internal fun ContextActionArea(
     var expanded by remember { mutableStateOf(false) }
     var offset by remember { mutableStateOf(DpOffset.Zero) }
     var anchorHeightPx by remember { mutableIntStateOf(0) }
-    val density = LocalDensity.current
+    val latestDensity by rememberUpdatedState(LocalDensity.current)
     val latestActions by rememberUpdatedState(actions)
     LaunchedEffect(actions.isEmpty()) {
         if (actions.isEmpty()) {
@@ -321,7 +351,7 @@ internal fun ContextActionArea(
                     if (event.buttons.isSecondaryPressed && latestActions.isNotEmpty()) {
                         event.changes.firstOrNull()?.position?.let { position ->
                             offset =
-                                with(density) {
+                                with(latestDensity) {
                                     DpOffset(position.x.toDp(), (position.y - anchorHeightPx).toDp())
                                 }
                         }
@@ -390,6 +420,7 @@ internal fun AccordionHeader(
     Row(
         Modifier
             .fillMaxWidth()
+            .heightIn(min = metrics.controlHeight)
             .clip(rowShape)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f))
             .border(
@@ -571,6 +602,28 @@ internal fun CodeBlock(text: String) {
     }
 }
 
+@Immutable
+internal data class MessageOverlayModel(
+    val eventId: Long,
+    val severity: ActivitySeverity,
+    val message: String,
+    val action: ActivityAction? = null,
+)
+
+internal fun ZephyrUiState.Ready.toMessageOverlayModel(): MessageOverlayModel? {
+    val event = activityEvents.firstOrNull { !it.acknowledged }
+    val legacyMessage = errorMessage ?: lastOutcome
+    val message = event?.message ?: legacyMessage ?: return null
+    val eventId = event?.id ?: LEGACY_MESSAGE_EVENT_ID
+    val severity = event?.severity ?: if (errorMessage != null) ActivitySeverity.Error else ActivitySeverity.Info
+    return MessageOverlayModel(
+        eventId = eventId,
+        severity = severity,
+        message = message,
+        action = event?.action,
+    )
+}
+
 @Composable
 internal fun MessageOverlay(
     state: ZephyrUiState.Ready,
@@ -578,20 +631,31 @@ internal fun MessageOverlay(
     onAction: (ActivityAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val event = state.activityEvents.firstOrNull { !it.acknowledged }
-    val legacyMessage = state.errorMessage ?: state.lastOutcome
-    val message = event?.message ?: legacyMessage ?: return
-    val eventId = event?.id ?: LEGACY_MESSAGE_EVENT_ID
-    val severity = event?.severity ?: if (state.errorMessage != null) ActivitySeverity.Error else ActivitySeverity.Info
+    MessageOverlay(
+        model = state.toMessageOverlayModel(),
+        onDismiss = onDismiss,
+        onAction = onAction,
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun MessageOverlay(
+    model: MessageOverlayModel?,
+    onDismiss: (Long) -> Unit,
+    onAction: (ActivityAction) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (model == null) return
     val latestOnDismiss by rememberUpdatedState(onDismiss)
-    LaunchedEffect(eventId, severity, message) {
-        if (severity != ActivitySeverity.Error) {
+    LaunchedEffect(model.eventId, model.severity, model.message) {
+        if (model.severity != ActivitySeverity.Error) {
             delay(10_000)
-            latestOnDismiss(eventId)
+            latestOnDismiss(model.eventId)
         }
     }
     val tone =
-        when (severity) {
+        when (model.severity) {
             ActivitySeverity.Error -> MaterialTheme.colorScheme.error
             ActivitySeverity.Warning -> LocalZephyrColors.current.warning
             ActivitySeverity.Info -> LocalZephyrColors.current.info
@@ -614,17 +678,17 @@ internal fun MessageOverlay(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(severity.label, color = tone, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-            Text(message, color = MaterialTheme.colorScheme.onSurface, maxLines = 5, overflow = TextOverflow.Ellipsis)
+            Text(model.severity.label, color = tone, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+            Text(model.message, color = MaterialTheme.colorScheme.onSurface, maxLines = 5, overflow = TextOverflow.Ellipsis)
             FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                event?.action?.let { action ->
+                model.action?.let { action ->
                     TextButton(onClick = { onAction(action) }) { Text(action.label) }
                 }
-                TextButton(onClick = { onDismiss(eventId) }) { Text("Dismiss") }
+                TextButton(onClick = { onDismiss(model.eventId) }) { Text("Dismiss") }
             }
         }
     }
@@ -692,9 +756,21 @@ internal fun ZephyrUiState.Ready.busyLabel(): String? =
             }
         }
 
+@Immutable
+internal data class BusyOverlayModel(
+    val label: String?,
+)
+
+internal fun ZephyrUiState.Ready.toBusyOverlayModel(): BusyOverlayModel = BusyOverlayModel(busyLabel())
+
 @Composable
 internal fun BusyOverlay(state: ZephyrUiState.Ready) {
-    val label = state.busyLabel() ?: return
+    BusyOverlay(state.toBusyOverlayModel())
+}
+
+@Composable
+internal fun BusyOverlay(model: BusyOverlayModel) {
+    val label = model.label ?: return
     Box(
         Modifier.fillMaxSize().padding(top = LocalZephyrMetrics.current.toolbarHeight + 12.dp),
         contentAlignment = Alignment.TopCenter,

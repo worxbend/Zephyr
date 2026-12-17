@@ -62,8 +62,10 @@ internal class JvmCandidateMetadataCacheStore(
 
     override fun save(items: List<CandidateCatalogItem>) {
         try {
-            val content = renderCandidateCache(CandidateMetadataCache(clock(), items)).toByteArray(StandardCharsets.UTF_8)
+            val rendered = renderCandidateCache(CandidateMetadataCache(clock(), items))
+            val content = rendered.toByteArray(StandardCharsets.UTF_8)
             require(content.size <= MAX_CANDIDATE_CACHE_BYTES) { "Candidate metadata cache is too large." }
+            parseCandidateCache(rendered)
             val destination = path.toAbsolutePath().normalize()
             val parent = requireNotNull(destination.parent) { "Cache path has no parent directory." }
             val resolvedParent = requireNotNull(validateCacheParent(parent, create = true)) { "Unsafe cache directory." }
@@ -185,8 +187,10 @@ private fun String.decoded(): String {
 
 private fun String.decodedNullable(): String? = if (this == "-") null else decoded()
 
-private fun isValidCachedWebsiteUrl(url: String): Boolean {
-    if (url.containsControlCharacters() || url.any(Char::isWhitespace)) return false
+internal fun isValidCachedWebsiteUrl(url: String): Boolean {
+    if (url.length > MAX_CACHED_WEBSITE_URL_LENGTH || url.containsControlCharacters() || url.any(Char::isWhitespace)) {
+        return false
+    }
     val schemePrefix =
         when {
             url.startsWith("https://") -> "https://"
@@ -195,7 +199,7 @@ private fun isValidCachedWebsiteUrl(url: String): Boolean {
         }
     val remainder = url.removePrefix(schemePrefix)
     val authority = remainder.substringBefore('/').substringBefore('?').substringBefore('#')
-    if (authority.isEmpty()) return false
+    if (authority.isEmpty() || '@' in authority) return false
     val uri =
         try {
             URI(url)
@@ -203,9 +207,10 @@ private fun isValidCachedWebsiteUrl(url: String): Boolean {
             return false
         }
     val scheme = uri.scheme
-    return (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+    return (scheme == "http" || scheme == "https") && uri.rawUserInfo == null && !uri.host.isNullOrBlank()
 }
 
+private const val MAX_CACHED_WEBSITE_URL_LENGTH = 2_048
 private const val MAX_CANDIDATE_CACHE_BYTES = 8 * 1_024 * 1_024
 
 internal fun defaultCandidateCachePath(

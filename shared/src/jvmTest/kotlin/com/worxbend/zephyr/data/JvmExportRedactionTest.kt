@@ -7,7 +7,10 @@ import com.worxbend.zephyr.logging.invalidateLogRedactor
 import com.worxbend.zephyr.logging.registerLogSensitivePathsProvider
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.PrintStream
+import java.nio.ByteBuffer
+import java.nio.channels.WritableByteChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -136,6 +139,56 @@ class JvmExportRedactionTest {
                     Files.getPosixFilePermissions(target),
                 )
             }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun writeNewExportChannelOrDeleteClosesChannelDeletesPartialFileAndSuppressesCleanupFailure() {
+        val directory = operationTestDirectory("zephyr-export-cleanup-")
+        try {
+            val target = directory.resolve("partial-export.txt")
+            Files.writeString(target, "partial")
+            var closed = false
+            val failingChannel =
+                object : WritableByteChannel {
+                    override fun write(src: ByteBuffer): Int = throw IOException("simulated write failure")
+
+                    override fun isOpen(): Boolean = !closed
+
+                    override fun close() {
+                        closed = true
+                    }
+                }
+            val writeFailure =
+                assertFailsWith<IOException> {
+                    writeNewExportChannelOrDelete(target, failingChannel, "payload".toByteArray(StandardCharsets.UTF_8))
+                }
+            assertEquals("simulated write failure", writeFailure.message)
+            assertTrue(closed, "Export channel must close before deleting destination")
+            assertFalse(Files.exists(target), "Partially written export file must be removed")
+
+            val secondTarget = directory.resolve("partial-suppressed.txt")
+            val secondChannel =
+                object : WritableByteChannel {
+                    override fun write(src: ByteBuffer): Int = throw IOException("primary export failure")
+
+                    override fun isOpen(): Boolean = true
+
+                    override fun close() = Unit
+                }
+            val suppressedFailure =
+                assertFailsWith<IOException> {
+                    writeNewExportChannelOrDelete(
+                        destination = secondTarget,
+                        channel = secondChannel,
+                        bytes = "payload".toByteArray(StandardCharsets.UTF_8),
+                        delete = { throw IOException("delete failed") },
+                    )
+                }
+            assertEquals("primary export failure", suppressedFailure.message)
+            assertEquals(listOf("delete failed"), suppressedFailure.suppressed.map { it.message })
         } finally {
             directory.toFile().deleteRecursively()
         }

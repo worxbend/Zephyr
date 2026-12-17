@@ -48,6 +48,15 @@ data class Candidate(
     val remoteEvidence: RemoteEvidenceState = RemoteEvidenceState.Unknown,
 )
 
+internal data class CandidateInstalledState(
+    val candidate: String,
+    val defaultVersion: String?,
+    val installedVersions: Set<String>,
+    val installedLocalOnlyVersions: Set<String> = emptySet(),
+) {
+    fun isActiveDefault(version: String): Boolean = defaultVersion == version && version in installedVersions
+}
+
 internal fun Candidate.installedVersionNames(): Set<String> =
     installedVersions
         .asSequence()
@@ -59,6 +68,50 @@ internal fun Candidate.isActiveDefault(
     version: String,
     installedNames: Set<String> = installedVersionNames(),
 ): Boolean = defaultVersion == version && version in installedNames
+
+internal fun Candidate.toInstalledState(): CandidateInstalledState {
+    val installed = installedVersionNames()
+    val localOnly =
+        installedVersions
+            .asSequence()
+            .filter { it.isInstalled && it.isConfirmedLocalOnly }
+            .map(CandidateVersion::version)
+            .toSet()
+    return CandidateInstalledState(
+        candidate = name,
+        defaultVersion = defaultVersion?.takeIf { it in installed },
+        installedVersions = installed,
+        installedLocalOnlyVersions = localOnly,
+    )
+}
+
+internal fun List<Candidate>.installedStateByName(): Map<String, CandidateInstalledState> =
+    groupBy(Candidate::name).mapValues { (name, entries) ->
+        val installed =
+            entries
+                .asSequence()
+                .flatMap { it.installedVersionNames().asSequence() }
+                .toSet()
+        val localOnly =
+            entries
+                .asSequence()
+                .flatMap { it.installedVersions.asSequence() }
+                .filter { it.isInstalled && it.isConfirmedLocalOnly }
+                .map(CandidateVersion::version)
+                .toSet()
+        val activeDefault =
+            entries
+                .mapNotNull(Candidate::defaultVersion)
+                .distinct()
+                .singleOrNull()
+                ?.takeIf { it in installed }
+        CandidateInstalledState(
+            candidate = name,
+            defaultVersion = activeDefault,
+            installedVersions = installed,
+            installedLocalOnlyVersions = localOnly,
+        )
+    }
 
 enum class CandidateKind {
     Sdk,

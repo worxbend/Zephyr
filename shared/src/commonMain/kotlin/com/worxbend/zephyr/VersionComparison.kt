@@ -1,6 +1,8 @@
 package com.worxbend.zephyr
 
 import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.javaProviderCode
@@ -22,19 +24,22 @@ internal fun Candidate.comparisonRows(
 ): List<VersionComparisonRow> =
     installedVersions
         .filter { it.version in selectedVersions }
-        .map { version ->
+        .groupBy(CandidateVersion::version)
+        .map { (version, entries) ->
+            val installed = entries.any(CandidateVersion::isInstalled)
+            val localOnly = entries.any(CandidateVersion::isConfirmedLocalOnly)
             VersionComparisonRow(
-                version = version.version,
+                version = version,
                 vendor =
-                    if (name == "java") {
-                        javaProviderName(javaProviderCode(version.version)) ?: "Unknown"
+                    if (kind == CandidateKind.Jdk || name == "java") {
+                        javaProviderName(javaProviderCode(version)) ?: "Unknown"
                     } else {
                         "—"
                     },
-                installed = version.isInstalled,
-                default = version.isDefault || defaultVersion == version.version,
-                available = version.isRemoteAvailable,
-                localOnly = version.isConfirmedLocalOnly,
-                protected = protectedVersions.containsTarget(name, version.version),
+                installed = installed,
+                default = entries.any(CandidateVersion::isDefault) || (installed && defaultVersion == version),
+                available = !localOnly && entries.any(CandidateVersion::isRemoteAvailable),
+                localOnly = localOnly,
+                protected = protectedVersions.containsTarget(name, version),
             )
         }

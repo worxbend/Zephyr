@@ -1,8 +1,10 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.logging.defaultSensitivePaths
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.channels.WritableByteChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
@@ -66,11 +68,31 @@ internal fun createNewUtf8ExportFile(
         } catch (_: UnsupportedOperationException) {
             FileChannel.open(destination, CREATE_NEW_WRITE_OPTIONS)
         }
-    channel.use { openChannel ->
-        val buffer = ByteBuffer.wrap(bytes)
-        while (buffer.hasRemaining()) {
-            openChannel.write(buffer)
+    writeNewExportChannelOrDelete(destination, channel, bytes)
+}
+
+internal fun writeNewExportChannelOrDelete(
+    destination: Path,
+    channel: WritableByteChannel,
+    bytes: ByteArray,
+    delete: (Path) -> Boolean = Files::deleteIfExists,
+) {
+    try {
+        channel.use { openChannel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                openChannel.write(buffer)
+            }
         }
+    } catch (failure: Throwable) {
+        try {
+            delete(destination)
+        } catch (cleanupFailure: Throwable) {
+            if (cleanupFailure !== failure) {
+                failure.addSuppressed(cleanupFailure)
+            }
+        }
+        throw failure
     }
 }
 
@@ -79,9 +101,11 @@ internal fun defaultSensitiveExportPaths(
     environmentSdkmanHome: String? = readSensitivePathOrNull { System.getenv("SDKMAN_DIR") },
     configuredSdkmanHome: String? = readSensitivePathOrNull { JvmSdkmanHomeConfigurationService().resolveHome().toString() },
 ): List<String> =
-    listOfNotNull(userHome, environmentSdkmanHome, configuredSdkmanHome)
-        .filter(String::isNotBlank)
-        .distinct()
+    defaultSensitivePaths(
+        userHome = userHome,
+        environmentSdkmanHome = environmentSdkmanHome,
+        extraPaths = listOf(configuredSdkmanHome),
+    )
 
 internal fun defaultSensitiveExportPaths(sdkmanHomePathResolver: SdkmanHomePathResolver): List<String> =
     defaultSensitiveExportPaths(

@@ -13,8 +13,10 @@ import kotlinx.coroutines.test.runTest
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -544,6 +546,101 @@ class SettingsWriterLifecycleTest {
             assertEquals(ThemePreference.Dark, durable.themePreference)
             assertScopeTerminated(dispatcher)
         }
+
+    @Test
+    fun fatalErrorDuringInFlightSaveCompletesFlushAndCloseWithFailedAndTerminatesScope() {
+        val fatalError = AssertionError("simulated fatal save error")
+        val thrown =
+            assertFailsWith<AssertionError> {
+                runTest {
+                    val saveGate = CompletableDeferred<Unit>()
+                    val dispatcher = JobTrackingDispatcher(StandardTestDispatcher(testScheduler))
+                    val store =
+                        AppSettingsStore(
+                            repository(save = {
+                                saveGate.await()
+                                throw fatalError
+                            }),
+                            dispatcher,
+                        )
+                    runCurrent()
+
+                    store.update { it.copy(themePreference = ThemePreference.Dark) }
+                    runCurrent()
+                    assertEquals(SettingsSaveStatus.Saving(1, 0), store.saveStatus.value)
+
+                    val closing = async { store.flushAndClose(timeoutMillis = 500) }
+                    runCurrent()
+                    assertFalse(closing.isCompleted)
+
+                    saveGate.complete(Unit)
+                    runCurrent()
+
+                    val expectedFailed = SettingsSaveStatus.Failed(1, 0, SettingsFailureReason.Save)
+                    assertEquals(expectedFailed, store.saveStatus.value)
+                    assertEquals(SettingsCloseResult.Failed(expectedFailed), closing.await())
+                    assertEquals(SettingsCloseResult.Failed(expectedFailed), store.flushAndClose())
+                    assertScopeTerminated(dispatcher)
+
+                    // Post-fatal operations must be rejected cleanly without hanging or mutating state.
+                    store.update { it.copy(uiDensity = UiDensity.Comfortable) }
+                    store.retry()
+                    runCurrent()
+                    assertEquals(UiDensity.Compact, store.state.value.uiDensity)
+                    assertEquals(SettingsCloseResult.Failed(expectedFailed), store.flushAndClose())
+                }
+            }
+        assertSame(fatalError, thrown)
+    }
+
+    @Test
+    fun fatalErrorDuringLoadTransitionsToClosedFailedAndDoesNotHangFutureFlushAndClose() {
+        val fatalError = AssertionError("simulated fatal load error")
+        val thrown =
+            assertFailsWith<AssertionError> {
+                runTest {
+                    val dispatcher = JobTrackingDispatcher(StandardTestDispatcher(testScheduler))
+                    val store =
+                        AppSettingsStore(
+                            repository(
+                                load = { throw fatalError },
+                                save = {},
+                            ),
+                            dispatcher,
+                        )
+
+                    runCurrent()
+
+                    val expectedFailed = SettingsSaveStatus.Failed(0, 0, SettingsFailureReason.Load)
+                    assertEquals(expectedFailed, store.saveStatus.value)
+                    assertEquals(SettingsCloseResult.Failed(expectedFailed), store.flushAndClose(timeoutMillis = 500))
+                    assertScopeTerminated(dispatcher)
+                }
+            }
+        assertSame(fatalError, thrown)
+    }
+
+    @Test
+    fun fatalErrorDuringTransformTransitionsToClosedFailedAndTerminatesScope() {
+        val fatalError = AssertionError("simulated fatal transform error")
+        val thrown =
+            assertFailsWith<AssertionError> {
+                runTest {
+                    val dispatcher = JobTrackingDispatcher(StandardTestDispatcher(testScheduler))
+                    val store = AppSettingsStore(repository(save = {}), dispatcher)
+                    runCurrent()
+
+                    store.update { throw fatalError }
+                    runCurrent()
+
+                    val expectedFailed = SettingsSaveStatus.Failed(0, 0, SettingsFailureReason.Transform)
+                    assertEquals(expectedFailed, store.saveStatus.value)
+                    assertEquals(SettingsCloseResult.Failed(expectedFailed), store.flushAndClose(timeoutMillis = 500))
+                    assertScopeTerminated(dispatcher)
+                }
+            }
+        assertSame(fatalError, thrown)
+    }
 
     private fun assertScopeActive(dispatcher: JobTrackingDispatcher) {
         assertTrue(dispatcher.parentJobs.isNotEmpty(), "Expected store actor scope job to be captured.")

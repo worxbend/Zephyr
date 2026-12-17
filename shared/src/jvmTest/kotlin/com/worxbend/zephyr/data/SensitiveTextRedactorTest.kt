@@ -280,4 +280,45 @@ class SensitiveTextRedactorTest {
             redactedMultiLine,
         )
     }
+
+    @Test
+    fun handlesAlternatingSchemeRunsLinearlyAndPreservesSchemesAfterPlus() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val alternatingAlpha = "a+".repeat(20_000)
+        val alternatingDigits = "1+".repeat(20_000)
+        val adversarialRuns =
+            listOf(
+                alternatingAlpha to alternatingAlpha,
+                "$alternatingAlpha://" to "$alternatingAlpha:<redacted-path>",
+                "$alternatingDigits://host" to "$alternatingDigits:<redacted-path>",
+                "$alternatingAlpha://alice:secret@proxy.example.com/path" to
+                    "$alternatingAlpha://<redacted-credentials>@proxy.example.com/path",
+            )
+        // Warm up scanner once before measuring.
+        redactor.redact("a+a+warmup")
+        adversarialRuns.forEach { (input, expected) ->
+            val started = System.nanoTime()
+            val redacted = redactor.redact(input)
+            val elapsedMillis = (System.nanoTime() - started) / 1_000_000
+            assertTrue(elapsedMillis < 10_000L, "Redaction took ${elapsedMillis}ms for input length ${input.length}")
+            kotlin.test.assertEquals(expected, redacted)
+        }
+
+        val plusPrefixedCases =
+            listOf(
+                "+https://alice:secret@proxy.example.com/path" to "+https://<redacted-credentials>@proxy.example.com/path",
+                "1+https://alice:secret@proxy.example.com/path" to "1+https://<redacted-credentials>@proxy.example.com/path",
+                "_a+https://alice:secret@proxy.example.com/path" to "_a+https://<redacted-credentials>@proxy.example.com/path",
+                "git+https://alice:secret@proxy.example.com/repo" to "git+https://<redacted-credentials>@proxy.example.com/repo",
+                "https://outer.test/go?next=+https://alice:secret@inner.test/v1" to
+                    "https://outer.test/go?next=+https://<redacted-credentials>@inner.test/v1",
+                "+https://example.test/'/public/project'" to "+https://example.test/'/public/project'",
+                "+file:///srv/customer-private/file" to "+<redacted-path>",
+            )
+        plusPrefixedCases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
 }

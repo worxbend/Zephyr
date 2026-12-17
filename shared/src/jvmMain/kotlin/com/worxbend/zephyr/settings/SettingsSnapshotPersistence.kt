@@ -1,6 +1,6 @@
 package com.worxbend.zephyr.settings
 
-import com.worxbend.zephyr.data.restoreKeyAfterFailure
+import com.worxbend.zephyr.storage.restoreKeyAfterFailure
 import java.util.prefs.Preferences
 
 /** Storage owns commit ordering; the codec owns representation and validation. */

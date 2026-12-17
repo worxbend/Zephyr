@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
@@ -43,8 +42,10 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -197,16 +198,23 @@ internal fun GlobalSearchDialog(
                     modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     onClearFocusChanged = { clearSearchFocused = it },
                 )
+                val resultCountModifier =
+                    if (query.isBlank()) {
+                        Modifier
+                    } else {
+                        Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    }
                 Text(
                     if (query.isBlank()) {
                         if (mode == SearchOverlayMode.CommandPalette) "Available commands" else "Quick access"
                     } else {
                         if (results.size == 1) "1 result" else "${results.size} results"
                     },
+                    modifier = resultCountModifier,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                LazyColumn(
+                ZephyrLazyScrollPane(
                     state = listState,
                     modifier =
                         Modifier
@@ -214,11 +222,11 @@ internal fun GlobalSearchDialog(
                             .weight(1f, fill = false)
                             .clip(MaterialTheme.shapes.large)
                             .background(MaterialTheme.colorScheme.surface),
+                    spacing = 2.dp,
                     contentPadding = PaddingValues(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     if (results.isEmpty()) {
-                        item {
+                        item(key = "empty-state", contentType = "search-empty") {
                             Column(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -236,7 +244,11 @@ internal fun GlobalSearchDialog(
                             }
                         }
                     }
-                    itemsIndexed(results, key = { _, item -> item.id }) { indexInList, item ->
+                    itemsIndexed(
+                        items = results,
+                        key = { _, item -> item.id },
+                        contentType = { _, _ -> "search-result" },
+                    ) { indexInList, item ->
                         GlobalSearchResultRow(
                             item = item,
                             selected = indexInList == clampedSelectedIndex,

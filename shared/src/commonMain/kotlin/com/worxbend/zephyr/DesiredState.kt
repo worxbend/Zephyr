@@ -1,5 +1,6 @@
 package com.worxbend.zephyr
 
+import com.worxbend.zephyr.data.CURRENT_SNAPSHOT_SCHEMA
 import com.worxbend.zephyr.data.EnvironmentSnapshot
 import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.DesiredStateSourceKind
@@ -16,6 +17,7 @@ internal fun desiredStateFromProfile(profile: ToolchainProfile): DesiredToolchai
     }
 
 internal fun desiredStateFromProfileOrNull(profile: ToolchainProfile): DesiredToolchainState? {
+    val sourceLabel = profile.name.normalizedDesiredSourceLabelOrNull() ?: return null
     if (profile.targets.any { !isValidSdkmanCandidateName(it.candidate) || !isValidSdkmanVersion(it.version) }) {
         return null
     }
@@ -33,7 +35,7 @@ internal fun desiredStateFromProfileOrNull(profile: ToolchainProfile): DesiredTo
     if (candidates.isEmpty()) return null
     return DesiredToolchainState(
         sourceKind = DesiredStateSourceKind.Profile,
-        sourceLabel = profile.name.normalizedDesiredSourceLabel(),
+        sourceLabel = sourceLabel,
         candidates = candidates,
     )
 }
@@ -44,6 +46,9 @@ internal fun desiredStateFromSnapshot(snapshot: EnvironmentSnapshot): DesiredToo
     }
 
 internal fun desiredStateFromSnapshotOrNull(snapshot: EnvironmentSnapshot): DesiredToolchainState? {
+    if (snapshot.schemaVersion != CURRENT_SNAPSHOT_SCHEMA || snapshot.capturedAtEpochMillis < 0) {
+        return null
+    }
     val allEntriesValid =
         snapshot.candidates.all { entry ->
             isValidSdkmanCandidateName(entry.candidate) &&
@@ -74,7 +79,7 @@ internal fun desiredStateFromSnapshotOrNull(snapshot: EnvironmentSnapshot): Desi
 
 private const val MAX_DESIRED_SOURCE_LABEL_LENGTH = 80
 
-private fun String.normalizedDesiredSourceLabel(): String {
+private fun String.normalizedDesiredSourceLabelOrNull(): String? {
     val trimmed = trim()
     val sanitized =
         if (trimmed.containsControlCharacters()) {
@@ -86,6 +91,7 @@ private fun String.normalizedDesiredSourceLabel(): String {
             trimmed
         }
     return sanitized
-        .ifBlank { "Saved profile" }
         .take(MAX_DESIRED_SOURCE_LABEL_LENGTH)
+        .trim()
+        .ifBlank { null }
 }
