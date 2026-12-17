@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dependency checks for Kotlin production packages; no compiler or third-party deps.
+"""Dependency and package-directory checks for Kotlin production code; no compiler or third-party deps.
 
 This is a lexical guard, not Kotlin name resolution. See ARCHITECTURE.md for
 scope and limitations. Comments/literal text are ignored, template expressions
@@ -238,9 +238,12 @@ def _check_tokens(path, source, tokens, factories=None):
     if COMMON not in path.parents:
         return []
     package = ""
+    # A missing header is Kotlin's default package; report it at the top.
+    package_token = Token("", 0)
     for i, token in enumerate(tokens[:-1]):
         if token.text == "package":
             package, _ = qualified(tokens, i + 1)
+            package_token = token
             break
     relative = path.relative_to(COMMON)
     package_parts = tuple(PACKAGE.split("."))
@@ -275,6 +278,16 @@ def _check_tokens(path, source, tokens, factories=None):
 
     def report(token, rule, detail):
         violations.add(Violation(path.as_posix(), source.count("\n", 0, token.offset) + 1, rule, detail))
+
+    # Directory and package must agree exactly, so a file cannot hide in
+    # another package's directory or name a package it does not live in.
+    directory_package = ".".join(dir_parts)
+    if package != directory_package:
+        report(
+            package_token,
+            "PACKAGE_DIRECTORY",
+            f"package {package or '<default>'} does not match directory; declare {directory_package or '<default>'}",
+        )
 
     imports = set()
     brace_depth = 0

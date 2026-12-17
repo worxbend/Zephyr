@@ -1,4 +1,4 @@
-package com.worxbend.zephyr
+package com.worxbend.zephyr.runtime
 
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus

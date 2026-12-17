@@ -5,7 +5,6 @@ import com.worxbend.zephyr.data.currentEpochMillis
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
-import com.worxbend.zephyr.operationNotification
 import com.worxbend.zephyr.settings.AppSettingsStore
 import com.worxbend.zephyr.settings.reconcileLocalOnlyObservations
 import com.worxbend.zephyr.viewmodel.ZephyrUiState

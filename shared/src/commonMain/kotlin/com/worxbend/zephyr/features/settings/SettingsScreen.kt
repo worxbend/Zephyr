@@ -1,4 +1,4 @@
-package com.worxbend.zephyr
+package com.worxbend.zephyr.features.settings
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -26,15 +26,29 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.Badge
+import com.worxbend.zephyr.BadgeTone
+import com.worxbend.zephyr.InlineFeedbackText
+import com.worxbend.zephyr.KeyValueRow
+import com.worxbend.zephyr.LocalAppServices
+import com.worxbend.zephyr.LocalZephyrMetrics
+import com.worxbend.zephyr.PageTitle
+import com.worxbend.zephyr.PanelHeading
+import com.worxbend.zephyr.ZephyrKeycap
+import com.worxbend.zephyr.ZephyrPanel
+import com.worxbend.zephyr.ZephyrProgressIndicator
+import com.worxbend.zephyr.ZephyrRecordLayout
+import com.worxbend.zephyr.ZephyrScrollPane
+import com.worxbend.zephyr.ZephyrSegmentedControl
+import com.worxbend.zephyr.ZephyrSettingsRow
+import com.worxbend.zephyr.ZephyrToggle
+import com.worxbend.zephyr.ZephyrToolbarButton
 import com.worxbend.zephyr.data.ProxyConfiguration
 import com.worxbend.zephyr.data.ProxyCredentialStatus
-import com.worxbend.zephyr.features.settings.SettingsPresenter
+import com.worxbend.zephyr.keyboardShortcutHelp
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.CleanupGracePeriod
 import com.worxbend.zephyr.settings.MetadataRefreshSchedule
@@ -46,6 +60,7 @@ import com.worxbend.zephyr.settings.TextScale
 import com.worxbend.zephyr.settings.ThemePreference
 import com.worxbend.zephyr.settings.UiDensity
 import com.worxbend.zephyr.settings.UpdateNotificationPolicy
+import com.worxbend.zephyr.zephyrContentScale
 
 @Composable
 internal fun SettingsScreen(
@@ -553,44 +568,6 @@ private fun KeyboardShortcutsSection() {
             )
         }
     }
-}
-
-internal enum class InlineFeedbackTone {
-    Neutral,
-    Accent,
-    Error,
-}
-
-@Composable
-internal fun InlineFeedbackText(
-    message: String,
-    tone: InlineFeedbackTone = InlineFeedbackTone.Neutral,
-    modifier: Modifier = Modifier,
-) {
-    Text(
-        text = message,
-        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        style = MaterialTheme.typography.bodySmall,
-        color =
-            when (tone) {
-                InlineFeedbackTone.Neutral -> MaterialTheme.colorScheme.onSurfaceVariant
-                InlineFeedbackTone.Accent -> MaterialTheme.colorScheme.primary
-                InlineFeedbackTone.Error -> MaterialTheme.colorScheme.error
-            },
-    )
-}
-
-@Composable
-internal fun InlineFeedbackText(
-    message: String,
-    isError: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    InlineFeedbackText(
-        message = message,
-        tone = if (isError) InlineFeedbackTone.Error else InlineFeedbackTone.Neutral,
-        modifier = modifier,
-    )
 }
 
 @Composable

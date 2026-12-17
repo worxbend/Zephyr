@@ -1,4 +1,4 @@
-package com.worxbend.zephyr
+package com.worxbend.zephyr.features.catalog
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,11 +16,25 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.CandidateGrid
+import com.worxbend.zephyr.CandidateTable
+import com.worxbend.zephyr.EmptyState
+import com.worxbend.zephyr.InlineFeedbackText
+import com.worxbend.zephyr.JavaVersionGrouping
+import com.worxbend.zephyr.JdkVersionCard
+import com.worxbend.zephyr.PageTitle
+import com.worxbend.zephyr.SearchField
+import com.worxbend.zephyr.ZephyrLazyScrollPane
+import com.worxbend.zephyr.ZephyrSectionHeading
+import com.worxbend.zephyr.ZephyrSegmentedControl
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.toJavaVersion
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersions
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersionsByCandidate
+import com.worxbend.zephyr.filterByQuery
+import com.worxbend.zephyr.groupBy
+import com.worxbend.zephyr.rememberVersionTerminalLaunchController
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.CollectionViewMode
 import com.worxbend.zephyr.viewmodel.ZephyrRoute

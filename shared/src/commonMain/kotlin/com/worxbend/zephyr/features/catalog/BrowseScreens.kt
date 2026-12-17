@@ -1,4 +1,4 @@
-package com.worxbend.zephyr
+package com.worxbend.zephyr.features.catalog
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +34,28 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.AccordionHeader
+import com.worxbend.zephyr.Badge
+import com.worxbend.zephyr.BadgeTone
+import com.worxbend.zephyr.EmptyState
+import com.worxbend.zephyr.InlineFeedbackText
+import com.worxbend.zephyr.InlineFeedbackTone
+import com.worxbend.zephyr.JavaVersionGrouping
+import com.worxbend.zephyr.JavaVersionSort
+import com.worxbend.zephyr.JavaVersionStatusFilter
+import com.worxbend.zephyr.LocalZephyrMetrics
+import com.worxbend.zephyr.PackageCard
+import com.worxbend.zephyr.PackageTable
+import com.worxbend.zephyr.PageTitle
+import com.worxbend.zephyr.SearchField
+import com.worxbend.zephyr.VersionTerminalLaunchController
+import com.worxbend.zephyr.ZephyrLazyGridScrollPane
+import com.worxbend.zephyr.ZephyrLazyScrollPane
+import com.worxbend.zephyr.ZephyrPanel
+import com.worxbend.zephyr.ZephyrProgressIndicator
+import com.worxbend.zephyr.ZephyrSegmentedControl
+import com.worxbend.zephyr.ZephyrToolbarButton
+import com.worxbend.zephyr.catalogFreshnessDescription
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.JDK_VENDOR_KNOWLEDGE_VERSION
@@ -44,13 +66,18 @@ import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.jdkVendorKnowledge
 import com.worxbend.zephyr.domain.toJavaVersion
-import com.worxbend.zephyr.features.catalog.CatalogActions
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersions
+import com.worxbend.zephyr.filterAndSort
+import com.worxbend.zephyr.groupBy
+import com.worxbend.zephyr.rememberVersionTerminalLaunchController
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.CollectionViewMode
 import com.worxbend.zephyr.settings.SavedJdkFilter
+import com.worxbend.zephyr.updateTargets
+import com.worxbend.zephyr.updated
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import com.worxbend.zephyr.zephyrContentScale
 
 @Composable
 internal fun BrowseScreen(
@@ -693,11 +720,6 @@ private fun SavedJdkFilter.toJdkFilterState(): JdkFilterState =
         providerCode = providerCode,
         sort = JavaVersionSort.entries.firstOrNull { it.name == sort } ?: JavaVersionSort.Catalog,
     )
-
-internal fun Set<String>.updated(
-    value: String,
-    included: Boolean,
-): Set<String> = if (included) this + value else this - value
 
 private enum class CatalogFilter(
     val label: String,

@@ -3,6 +3,7 @@ package com.worxbend.zephyr
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.runtime.operationNotification
 import com.worxbend.zephyr.settings.OperationNotificationPolicy
 import kotlin.test.Test
 import kotlin.test.assertEquals

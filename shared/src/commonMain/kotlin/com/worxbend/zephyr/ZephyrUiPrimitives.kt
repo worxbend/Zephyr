@@ -531,6 +531,49 @@ private fun EmptyStateContent(
     }
 }
 
+internal enum class InlineFeedbackTone {
+    Neutral,
+    Accent,
+    Error,
+}
+
+@Composable
+internal fun InlineFeedbackText(
+    message: String,
+    tone: InlineFeedbackTone = InlineFeedbackTone.Neutral,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = message,
+        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodySmall,
+        color =
+            when (tone) {
+                InlineFeedbackTone.Neutral -> MaterialTheme.colorScheme.onSurfaceVariant
+                InlineFeedbackTone.Accent -> MaterialTheme.colorScheme.primary
+                InlineFeedbackTone.Error -> MaterialTheme.colorScheme.error
+            },
+    )
+}
+
+@Composable
+internal fun InlineFeedbackText(
+    message: String,
+    isError: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    InlineFeedbackText(
+        message = message,
+        tone = if (isError) InlineFeedbackTone.Error else InlineFeedbackTone.Neutral,
+        modifier = modifier,
+    )
+}
+
+internal fun Set<String>.updated(
+    value: String,
+    included: Boolean,
+): Set<String> = if (included) this + value else this - value
+
 @Composable
 internal fun CandidateIcon(kind: CandidateKind) {
     val size = LocalZephyrMetrics.current.candidateIconSize

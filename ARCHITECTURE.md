@@ -16,12 +16,12 @@ Paths below are relative to `shared/src`, under `com/worxbend/zephyr`.
 | `commonMain/application` | Application use cases and operation ownership. May depend on domain, application, common `data` ports, settings and logging contracts, plus stdlib/coroutines. No viewmodel, feature, Compose or concrete adapter dependency. This boundary is enforced even before every use case is extracted. |
 | `commonMain/actions` | Versioned action contract identifiers, descriptors and request validation. Depends on `domain`, `actions`, Kotlin common stdlib and common coroutines only. No Compose, viewmodel, feature, application or concrete adapter dependencies. |
 | `commonMain/logging` | Common logging facade and `expect` platform logging seam. Depends on `logging`, Kotlin common stdlib and common coroutines only. No Compose, viewmodel, feature, domain, data, settings or concrete adapter dependencies. |
-| `commonMain/data` | Narrow contracts/results for SDKMAN, document workflows, notifications, launchers, exporters and storage. Depends on `domain`, `data`, and permitted `settings` model types (such as `PortablePreferences` and `ProjectWorkspaceReference`), plus stdlib/coroutines; no Compose, viewmodel, feature, application or concrete adapter dependencies. Existing `expect fun create…` declarations describe the JVM selection seam; callers must construct adapters in desktop, not common code. |
+| `commonMain/data` | Narrow contracts/results for SDKMAN, document workflows, notifications, launchers, exporters and storage. Depends on `domain`, `data`, and permitted `settings` model types (such as `PortablePreferences` and `ProjectWorkspaceReference`), plus stdlib/coroutines; no Compose, viewmodel, feature, application or concrete adapter dependencies. Existing `expect fun create…` declarations describe the JVM selection seam; callers must construct adapters in desktop, not common code. `OperationJournalExporter.kt` also declares the ambient time seams `expect fun currentEpochMillis()` and `formatLocalTimestamp(…)`; they are not factories. Runtime, viewmodel and presenter owners take `currentEpochMillis` as an injectable `clock` default; root UI files call both directly for display. |
 | `commonMain/settings` | Settings models, transformations and the application-owned revisioned writer. Depends on `domain`, `settings`, `logging`, and stdlib/coroutines only; no Compose, viewmodel, feature, data, application or concrete adapter dependencies. Persistence representation and JVM preferences access belong in `jvmMain/settings`. |
-| `commonMain/features/*` | Actual catalog, maintenance, tasks, settings and toolchain screens. `*Presenter.kt` owns feature IO/draft state through injected common ports and coroutines, without Compose, JVM, process or factory dependencies. Screens render presenter state and invoke callbacks. |
-| `commonMain/runtime` | Nonvisual application-lifetime policy. `AppPolicyCoordinator` observes relevant evidence/settings projections; it owns notification tracking, evidence-aware cleanup observations and the explicit opt-in metadata schedule. It currently depends on `ZephyrUiState`, so it is not yet a core application package, but is guarded against Compose and `features` dependencies. |
+| `commonMain/features/*` | Actual catalog, maintenance, tasks, settings and toolchain screens, each declaring its directory package (`com.worxbend.zephyr.features.<feature>`). `*Presenter.kt` owns feature IO/draft state through injected common ports and coroutines, without Compose, JVM, process or factory dependencies; `features/PresenterWorkRunner.kt` holds their shared child-scope/admission runner. Screens render presenter state and invoke callbacks. UI shared by more than one feature lives in common root files, not in another feature's screen; the remaining cross-feature import is catalog's use of the pure `features.maintenance` cleanup-eligibility helpers. |
+| `commonMain/runtime` | Nonvisual application-lifetime policy. `AppPolicyCoordinator` observes relevant evidence/settings projections; it owns notification tracking, evidence-aware cleanup observations and the explicit opt-in metadata schedule. `OperationNotification.kt` maps completed journal entries to notification text under the notification policy. `AppPolicyCoordinator` currently depends on `ZephyrUiState`, so `runtime` is not yet a core application package, but is guarded against Compose and `features` dependencies. |
 | `commonMain/viewmodel` | Nonvisual UI-facing facade and state/navigation bridge, guarded against Compose and `features` dependencies. `application/operation` owns admitted execution, receipts, recovery and interruption. Catalog/audit orchestration remains in this facade with generation-fenced publication; do not move it wholesale into application. |
-| common root UI files | `App(viewModel, settingsStore)`, shell, UI primitives and pure presentation helpers retained during the feature split. `AppServices` holds injected common ports. `LocalAppServices` has no production default: missing provision is an error. |
+| common root UI files | `App(viewModel, settingsStore)`, shell, routes, cross-feature UI primitives (`ZephyrUiPrimitives.kt`, including inline feedback text; `ZephyrTerminalUi.kt` for the version terminal launch controller/button) and pure presentation helpers retained during the feature split. `ZephyrRoutes.kt` is the root that imports feature screens. `AppServices` holds injected common ports. `LocalAppServices` has no production default: missing provision is an error. `Platform.kt` declares the `expect suspend` system dark-mode/reduced-motion queries, implemented by `jvmMain/Platform.jvm.kt` and probed by `App` and desktop startup. |
 | `jvmMain/data`, `logging`, `sdkman`, `settings`, `storage`, `Platform.jvm.kt` | Concrete process/filesystem/preferences/secret/dialog adapters, `jvmMain/logging` redaction/logger implementations, `Platform.jvm.kt` desktop environment queries and internal codecs. Depend inward on common contracts and domain. JVM implementations are not common presentation dependencies. |
 | `desktopApp/src/main/kotlin` | Composition and window lifecycle: production adapter construction, service provision, application startup and acknowledged shutdown. This is the only application assembly location. |
 
@@ -59,9 +59,14 @@ adapters and composition must be able to use platform APIs.
   `sdkman`/`storage` packages; depend on common service ports instead.
 - `COMMON_LIFECYCLE`: common code cannot directly use process/thread APIs or
   `GlobalScope`; lifecycle ownership must be explicit.
+- `PACKAGE_DIRECTORY`: every commonMain file declares exactly the package of
+  its directory under `commonMain/kotlin` (for example
+  `features/catalog/…` is `com.worxbend.zephyr.features.catalog`). A missing
+  header is the default package and is reported. No file is exempt.
 
-Both the declared package and directory determine core package scopes, so
-moving the file or renaming its package alone does not bypass these rules.
+Both the declared package and directory determine core package scopes, and
+`PACKAGE_DIRECTORY` requires them to agree, so moving the file or renaming its
+package alone does not bypass these rules.
 The checker lexes nested block/line comments, character literals, escaped/raw
 strings, backtick identifiers and executable `${…}`/`$name` interpolation;
 literal examples in comments/text do not become dependencies. Local candidate
@@ -233,13 +238,14 @@ References: [ktlint CLI](https://ktlint.github.io/ktlint/1.8.0/install/cli/),
 
 ## Acceptance criteria and integration status
 
-The final serialized integration check executed root architecture tasks and
+The serialized integration check executed root architecture tasks and
 shared/desktop checks with
 `env -u TMPDIR ./gradlew check :desktopApp:createDistributable --rerun-tasks --console=plain`.
-JUnit XML reports **373 Kotlin/Compose tests in 73 suites**, zero failures,
-errors or skips. The checker has **31 passing synthetic tests** and scans
-**97 production commonMain files with zero violations**. Packaging contract
-checks separately passed **42 tests** (13 release, 14 Flatpak, 15 Snap).
+Packaging contract checks separately passed **42 tests** (13 release,
+14 Flatpak, 15 Snap). After the feature-package alignment, root
+`./gradlew check` JUnit XML reports **781 Kotlin/Compose tests in 90 suites**,
+zero failures, errors or skips. The checker has **40 passing synthetic tests**
+and scans **101 production commonMain files with zero violations**.
 
 Desktop `Main.kt` constructs every production port and one `AppRuntime` before
 composition. It provides `LocalAppServices` and invokes injected `App`.

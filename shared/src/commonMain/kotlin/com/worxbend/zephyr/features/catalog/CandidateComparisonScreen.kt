@@ -1,4 +1,4 @@
-package com.worxbend.zephyr
+package com.worxbend.zephyr.features.catalog
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,9 +28,18 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.EmptyState
+import com.worxbend.zephyr.LocalZephyrMetrics
+import com.worxbend.zephyr.PageTitle
+import com.worxbend.zephyr.VersionComparisonRow
+import com.worxbend.zephyr.ZephyrLazyScrollPane
+import com.worxbend.zephyr.ZephyrPanel
+import com.worxbend.zephyr.ZephyrToolbarButton
+import com.worxbend.zephyr.comparisonRows
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import com.worxbend.zephyr.zephyrContentScale
 
 @Composable
 internal fun CandidateComparisonScreen(

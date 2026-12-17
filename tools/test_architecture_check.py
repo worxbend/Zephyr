@@ -12,13 +12,17 @@ import architecture_check
 from architecture_check import COMMON, PACKAGE, check_repository, check_source, tokenize
 
 
-class ArchitectureCheckTest(unittest.TestCase):
-    def check(self, source, suffix="domain/Plan.kt"):
-        path = COMMON / "com/worxbend/zephyr" / suffix
-        return check_source(path, source)
+LAYOUT = "PACKAGE_DIRECTORY"
 
-    def rules(self, source, suffix="domain/Plan.kt"):
-        return {item.rule for item in self.check(source, suffix)}
+
+class ArchitectureCheckTest(unittest.TestCase):
+    def check(self, source, suffix="domain/Plan.kt", layout=False):
+        # Dependency fixtures omit package headers; layout has dedicated tests.
+        path = COMMON / "com/worxbend/zephyr" / suffix
+        return [item for item in check_source(path, source) if layout or item.rule != LAYOUT]
+
+    def rules(self, source, suffix="domain/Plan.kt", layout=False):
+        return {item.rule for item in self.check(source, suffix, layout)}
 
     def test_domain_accepts_stdlib_coroutines_and_domain(self):
         self.assertEqual([], self.check(f"""package {PACKAGE}.domain
@@ -266,10 +270,49 @@ val quote = '\\''
         self.assertEqual(3, self.check(source, "App.kt")[0].line)
 
     def test_package_rename_does_not_bypass_directory_boundary(self):
-        self.assertIn("CORE_DEPENDENCY", self.rules("package migrated\nimport androidx.compose.runtime.Composable"))
+        rules = self.rules("package migrated\nimport androidx.compose.runtime.Composable", layout=True)
+        self.assertEqual({"CORE_DEPENDENCY", LAYOUT}, rules)
 
     def test_wrong_directory_does_not_bypass_declared_core_package(self):
-        self.assertIn("CORE_DEPENDENCY", self.rules(f"package {PACKAGE}.application\nimport androidx.compose.runtime.Composable", "Elsewhere.kt"))
+        rules = self.rules(f"package {PACKAGE}.application\nimport androidx.compose.runtime.Composable", "Elsewhere.kt", layout=True)
+        self.assertEqual({"CORE_DEPENDENCY", LAYOUT}, rules)
+
+    def test_package_matching_directory_passes_layout_rule(self):
+        for suffix, package in (
+            ("App.kt", PACKAGE),
+            ("domain/Plan.kt", f"{PACKAGE}.domain"),
+            ("application/operation/OperationCoordinator.kt", f"{PACKAGE}.application.operation"),
+            ("features/PresenterWorkRunner.kt", f"{PACKAGE}.features"),
+            ("features/catalog/BrowseScreens.kt", f"{PACKAGE}.features.catalog"),
+            ("features/toolchains/ToolchainProfilesScreen.kt", f"{PACKAGE}.features.toolchains"),
+        ):
+            with self.subTest(suffix=suffix):
+                self.assertEqual([], self.check(f"package {package}\n", suffix, layout=True))
+        self.assertEqual([], check_source(COMMON / "Loose.kt", "val loose = 1"))
+
+    def test_package_differing_from_directory_is_reported_at_package_directive(self):
+        for suffix, package in (
+            ("features/catalog/BrowseScreens.kt", PACKAGE),
+            ("features/settings/SettingsScreen.kt", f"{PACKAGE}.features.catalog"),
+            ("features/maintenance/CleanupPresentation.kt", f"{PACKAGE}.features"),
+            ("application/operation/OperationCoordinator.kt", f"{PACKAGE}.application"),
+            ("domain/Plan.kt", f"{PACKAGE}.domain.extra"),
+            ("runtime/OperationNotification.kt", PACKAGE),
+            ("App.kt", f"{PACKAGE}.features.catalog"),
+            ("App.kt", "com.worxbend"),
+        ):
+            with self.subTest(suffix=suffix, package=package):
+                source = f"@file:Suppress(\"unused\")\n\npackage {package}\n\nimport {PACKAGE}.domain.Candidate\n"
+                violations = [item for item in self.check(source, suffix, layout=True) if item.rule == LAYOUT]
+                self.assertEqual([3], [item.line for item in violations])
+                self.assertIn(f"package {package} does not match directory", violations[0].detail)
+
+    def test_missing_package_below_source_root_is_reported_on_first_line(self):
+        for suffix in ("App.kt", "features/catalog/BrowseScreens.kt", "runtime/Policy.kt"):
+            with self.subTest(suffix=suffix):
+                violations = self.check("// no header\nval value = 1", suffix, layout=True)
+                self.assertEqual([(1, LAYOUT)], [(item.line, item.rule) for item in violations])
+                self.assertIn("package <default> does not match directory", violations[0].detail)
 
     def test_jvm_desktop_and_tests_are_outside_scope(self):
         for path in ("shared/src/jvmMain/kotlin/Adapter.kt", "desktopApp/src/main/kotlin/main.kt", "shared/src/commonTest/kotlin/PlanTest.kt"):
@@ -282,7 +325,7 @@ val quote = '\\''
             directory = root / COMMON / "com/worxbend/zephyr/data"
             directory.mkdir(parents=True)
             (directory / "NewService.kt").write_text(f"package {PACKAGE}.data\nexpect fun createFutureService(): FutureService", encoding="utf-8")
-            (directory.parent / "Screen.kt").write_text("val service = createFutureService()\nfun createPureModel() = Model()", encoding="utf-8")
+            (directory.parent / "Screen.kt").write_text(f"package {PACKAGE}\nval service = createFutureService()\nfun createPureModel() = Model()", encoding="utf-8")
             with mock.patch.object(architecture_check, "tokenize", wraps=tokenize) as spy:
                 violations, count = check_repository(root)
             self.assertEqual(2, count)
@@ -314,6 +357,21 @@ val quote = '\\''
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(0, result.returncode)
             self.assertIn("1 commonMain Kotlin files, 0 violations", result.stdout)
+
+    def test_cli_rejects_feature_screen_declaring_root_package(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            directory = root / COMMON / "com/worxbend/zephyr/features/catalog"
+            directory.mkdir(parents=True)
+            screen = directory / "BrowseScreens.kt"
+            screen.write_text(f"package {PACKAGE}\n\ninternal fun BrowseScreen() = Unit\n", encoding="utf-8")
+            command = [sys.executable, str(Path(__file__).with_name("architecture_check.py")), "--root", str(root)]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(1, result.returncode)
+            self.assertIn("com/worxbend/zephyr/features/catalog/BrowseScreens.kt:1: PACKAGE_DIRECTORY", result.stdout)
+            screen.write_text(f"package {PACKAGE}.features.catalog\n\ninternal fun BrowseScreen() = Unit\n", encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(0, result.returncode, result.stdout)
 
 
 if __name__ == "__main__":

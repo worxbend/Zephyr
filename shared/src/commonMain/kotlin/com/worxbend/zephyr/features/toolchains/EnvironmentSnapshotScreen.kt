@@ -1,4 +1,4 @@
-package com.worxbend.zephyr
+package com.worxbend.zephyr.features.toolchains
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,15 +24,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.worxbend.zephyr.Badge
+import com.worxbend.zephyr.BadgeTone
+import com.worxbend.zephyr.EmptyState
+import com.worxbend.zephyr.InlineFeedbackText
+import com.worxbend.zephyr.InlineFeedbackTone
+import com.worxbend.zephyr.LocalAppServices
+import com.worxbend.zephyr.LocalZephyrMetrics
+import com.worxbend.zephyr.PageTitle
+import com.worxbend.zephyr.PanelHeading
+import com.worxbend.zephyr.StatusTone
+import com.worxbend.zephyr.ZephyrLazyScrollPane
+import com.worxbend.zephyr.ZephyrMetricTile
+import com.worxbend.zephyr.ZephyrPanel
+import com.worxbend.zephyr.ZephyrRecordLayout
+import com.worxbend.zephyr.ZephyrToolbarButton
 import com.worxbend.zephyr.data.SnapshotCandidateDiff
 import com.worxbend.zephyr.data.diffEnvironmentSnapshots
 import com.worxbend.zephyr.data.planSnapshotRestore
+import com.worxbend.zephyr.desiredStateFromSnapshotOrNull
 import com.worxbend.zephyr.domain.BatchItemStatus
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.displayNameFor
-import com.worxbend.zephyr.features.toolchains.EnvironmentSnapshotPresenter
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 
