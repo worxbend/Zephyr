@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -138,11 +137,10 @@ internal fun BrowseScreen(
             }
         } else {
             if (viewMode == CollectionViewMode.Cards) {
-                val spacing = LocalZephyrMetrics.current.spacing
-                LazyVerticalGrid(
+                ZephyrLazyGridScrollPane(
                     columns = GridCells.Adaptive(280.dp * zephyrContentScale()),
-                    verticalArrangement = Arrangement.spacedBy(spacing),
-                    horizontalArrangement = Arrangement.spacedBy(spacing),
+                    modifier = Modifier.fillMaxSize(),
+                    spacing = LocalZephyrMetrics.current.spacing,
                 ) {
                     items(filtered, key = { it.name }) { item ->
                         val favorite = item.name in favoriteCandidates
@@ -287,11 +285,7 @@ internal fun BrowseScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ZephyrProgressIndicator(compact = true)
-                    Text(
-                        "Loading JDK versions…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    InlineFeedbackText(message = "Loading JDK versions…", tone = InlineFeedbackTone.Neutral)
                 }
             }
             if (filteredVersions.isEmpty()) {

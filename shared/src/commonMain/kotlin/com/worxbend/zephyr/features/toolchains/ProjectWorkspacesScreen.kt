@@ -80,10 +80,13 @@ internal fun ProjectWorkspacesScreen(
         }
         if (settings.projectWorkspaces.isEmpty()) {
             EmptyState(
-                "No project workspaces pinned",
-                "Pin a real project .sdkmanrc. Its machine-local path stays out of portable preference exports.",
-                "Pin .sdkmanrc",
-            ) { presenter.pin(onSettingsChange) }
+                title = "No project workspaces pinned",
+                text = "Pin a real project .sdkmanrc. Its machine-local path stays out of portable preference exports.",
+                action = "Pin .sdkmanrc",
+                onAction = { presenter.pin(onSettingsChange) },
+                actionEnabled = !loading,
+                actionBusy = pinning,
+            )
             return@Column
         }
         ZephyrLazyScrollPane(
@@ -167,6 +170,8 @@ internal fun ProjectWorkspacesScreen(
                             }
                             ZephyrToolbarButton(
                                 "Remove",
+                                // A removal while the chooser is open would race the pin's own settings change.
+                                enabled = !pinning,
                                 onClick = {
                                     onSettingsChange {
                                         it.copy(

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -19,6 +20,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -158,8 +160,10 @@ private fun JdkDetailVersions(
     cleanupVersions: Set<String>,
     terminalLaunchController: VersionTerminalLaunchController,
 ) {
-    var grouping by remember { mutableStateOf(JavaVersionGrouping.FeatureVersion) }
-    var query by remember { mutableStateOf("") }
+    // Keyed so that navigating directly to another candidate starts from a clean search and grouping.
+    var grouping by remember(candidate.name) { mutableStateOf(JavaVersionGrouping.FeatureVersion) }
+    var query by remember(candidate.name) { mutableStateOf("") }
+    val listState = remember(candidate.name) { LazyListState() }
     val allJavaVersions =
         remember(candidate.installedVersions) {
             candidate.installedVersions.map { it.toJavaVersion() }
@@ -181,29 +185,21 @@ private fun JdkDetailVersions(
         )
     }
     if (groups.isEmpty()) {
-        val filteredOut = query.isNotBlank()
-        EmptyState(
-            if (filteredOut) "No matching versions" else "No versions available",
-            if (filteredOut) "No JDK versions match \"$query\"." else "Refresh SDKMAN metadata to load JDK versions.",
-            if (filteredOut) "Clear search" else "Refresh metadata",
-            if (filteredOut) {
-                ({ query = "" })
-            } else {
-                (
-                    {
-                        actions.review(SdkmanTransaction.RefreshMetadata)
-                    }
-                )
-            },
+        VersionsEmptyState(
+            query = query,
+            matchLabel = "JDK versions",
+            refreshLabel = "JDK versions",
+            onClearSearch = { query = "" },
+            actions = actions,
         )
         return
     }
-    ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
+    ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp, state = listState) {
         groups.forEach { (title, group) ->
             if (title.isNotBlank()) {
                 item(key = "header:$title") { ZephyrSectionHeading(title) }
             }
-            items(group, key = { it.identifier }) { java ->
+            items(group, key = { java -> "${candidate.name}:${java.identifier}" }) { java ->
                 VersionRow(
                     candidateName = candidate.name,
                     version = java.toCandidateVersion(),
@@ -234,7 +230,8 @@ private fun VersionList(
     cleanupVersions: Set<String>,
     terminalLaunchController: VersionTerminalLaunchController,
 ) {
-    var query by remember { mutableStateOf("") }
+    var query by remember(candidate.name) { mutableStateOf("") }
+    val listState = remember(candidate.name) { LazyListState() }
     val versions =
         remember(candidate.installedVersions, query) {
             candidate.installedVersions.filter { version ->
@@ -248,25 +245,18 @@ private fun VersionList(
         SearchField(query, { query = it }, "Search versions", Modifier.width(280.dp))
     }
     if (versions.isEmpty()) {
-        val filteredOut = query.isNotBlank()
-        EmptyState(
-            if (filteredOut) "No matching versions" else "No versions available",
-            if (filteredOut) "No versions match \"$query\"." else "Refresh SDKMAN metadata to load candidate versions.",
-            if (filteredOut) "Clear search" else "Refresh metadata",
-            if (filteredOut) {
-                ({ query = "" })
-            } else {
-                (
-                    {
-                        actions.review(SdkmanTransaction.RefreshMetadata)
-                    }
-                )
-            },
+        VersionsEmptyState(
+            query = query,
+            matchLabel = "versions",
+            refreshLabel = "candidate versions",
+            onClearSearch = { query = "" },
+            actions = actions,
         )
         return
     }
-    ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
-        items(versions, key = { it.version }) { version ->
+    ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp, state = listState) {
+        // Candidate-scoped keys: rows of another candidate with the same version never inherit row state.
+        items(versions, key = { version -> "${candidate.name}:${version.version}" }) { version ->
             VersionRow(
                 candidateName = candidate.name,
                 version = version,
@@ -282,6 +272,31 @@ private fun VersionList(
                 onOpenTerminal = { terminalLaunchController.launch(sdkmanHome, candidate.name, version.version) },
             )
         }
+    }
+}
+
+@Composable
+private fun VersionsEmptyState(
+    query: String,
+    matchLabel: String,
+    refreshLabel: String,
+    onClearSearch: () -> Unit,
+    actions: CatalogActions,
+) {
+    if (query.isNotBlank()) {
+        EmptyState(
+            title = "No matching versions",
+            text = "No $matchLabel match \"$query\".",
+            action = "Clear search",
+            onAction = onClearSearch,
+        )
+    } else {
+        EmptyState(
+            title = "No versions available",
+            text = "Refresh SDKMAN metadata to load $refreshLabel.",
+            action = "Refresh metadata",
+            onAction = { actions.review(SdkmanTransaction.RefreshMetadata) },
+        )
     }
 }
 
@@ -536,6 +551,8 @@ internal suspend fun TerminalLauncher.launchSafely(
         )
     }
 
+/** Snapshot-state backed, so Compose observes every launch and result change. */
+@Stable
 internal class VersionTerminalLaunchController(
     private val terminalLauncher: TerminalLauncher,
     private val coroutineScope: CoroutineScope,

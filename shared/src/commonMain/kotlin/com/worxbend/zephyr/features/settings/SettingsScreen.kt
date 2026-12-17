@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -26,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -419,15 +421,17 @@ private fun EnterpriseProxySection(
         "Coordinates stay in preferences; passwords use Linux Secret Service and never enter Zephyr settings.",
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier =
+                Modifier.fillMaxWidth().toggleable(
+                    value = proxyConfiguration.enabled,
+                    enabled = controlsEnabled,
+                    role = Role.Checkbox,
+                    onValueChange = { enabled -> onEditProxy { proxy -> proxy.copy(enabled = enabled) } },
+                ),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Checkbox(
-                checked = proxyConfiguration.enabled,
-                enabled = controlsEnabled,
-                onCheckedChange = { onEditProxy { proxy -> proxy.copy(enabled = it) } },
-            )
+            Checkbox(checked = proxyConfiguration.enabled, enabled = controlsEnabled, onCheckedChange = null)
             Text("Use proxy for SDKMAN network commands", modifier = Modifier.weight(1f))
         }
         if (proxyConfiguration.hasStoredPassword) {

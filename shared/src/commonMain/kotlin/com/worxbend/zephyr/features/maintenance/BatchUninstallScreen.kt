@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
@@ -23,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -172,19 +174,24 @@ internal fun BatchUninstallScreen(
                     items(versions, key = { "${it.target.candidate}:${it.target.version}" }) { item ->
                         val id = "${item.target.candidate}:${item.target.version}"
                         val enabled = item.blockedReason == null
+                        val checked = id in effectiveSelected
                         ZephyrPanel(Modifier.fillMaxWidth()) {
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .toggleable(
+                                            value = checked,
+                                            enabled = enabled,
+                                            role = Role.Checkbox,
+                                            onValueChange = { check ->
+                                                selected = if (check) effectiveSelected + id else effectiveSelected - id
+                                            },
+                                        ).padding(metrics.panelPadding),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Checkbox(
-                                    checked = id in effectiveSelected,
-                                    enabled = enabled,
-                                    onCheckedChange = { checked ->
-                                        selected = if (checked) effectiveSelected + id else effectiveSelected - id
-                                    },
-                                )
+                                Checkbox(checked = checked, enabled = enabled, onCheckedChange = null)
                                 CandidateIcon(item.kind)
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(item.target.version, fontWeight = FontWeight.SemiBold)

@@ -2155,6 +2155,93 @@ class HermeticFeatureRoutesTest {
             onNodeWithText("Automatic discovery").performScrollTo().assertExists()
         }
 
+    @Test
+    fun actualCandidateDetailNavigationToAnotherCandidateStartsWithClearSearch() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+
+            fun sdk(name: String) =
+                Candidate(
+                    name = name,
+                    displayName = name.replaceFirstChar(Char::uppercase),
+                    kind = CandidateKind.Sdk,
+                    installedVersions =
+                        listOf("1.0", "1.1", "2.0", "2.1").map { version ->
+                            CandidateVersion(version, true, version == "2.1", RemoteAvailability.Available)
+                        },
+                    defaultVersion = "2.1",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val gradle = sdk("gradle")
+            val maven = sdk("maven")
+            var candidateName by mutableStateOf("gradle")
+            setContent {
+                MemoryRouteHost(ports) {
+                    val candidate = if (candidateName == maven.name) maven else gradle
+                    // Same call site for both candidates, as in the SdkDetail route.
+                    CandidateDetailScreen(
+                        state = memoryReady(listOf(gradle, maven)).copy(selectedCandidate = candidate),
+                        candidateName = candidateName,
+                        jdk = false,
+                        actions = CatalogActions({}, { _, _, _ -> }),
+                        onClean = { _, _ -> },
+                        onUninstall = { _, _ -> },
+                    )
+                }
+            }
+            onNodeWithText("Search versions").performTextInput("2.1")
+            onNodeWithText("1.0").assertDoesNotExist()
+            onNodeWithContentDescription("Clear search").assertExists()
+
+            runOnIdle { candidateName = maven.name }
+            onNodeWithText("SDKMAN key: maven").assertExists()
+            onNodeWithContentDescription("Clear search").assertDoesNotExist()
+            onNodeWithText("Search versions").assertExists()
+            onNodeWithText("1.0").assertExists()
+            onNodeWithText("2.0").assertExists()
+        }
+
+    @Test
+    fun actualSnapshotRouteRendersCandidatesRemovedSinceBaselineEvenWhenNothingIsInstalled() =
+        runDesktopComposeUiTest(width = 1400, height = 1000) {
+            val ports = MemoryRouteServices()
+            val gradle =
+                memoryLocalOnlyCandidate().copy(
+                    installedVersions = listOf(CandidateVersion("9.0", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "9.0",
+                )
+            val maven =
+                gradle.copy(
+                    name = "maven",
+                    displayName = "Maven",
+                    installedVersions = listOf(CandidateVersion("3.9.9", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "3.9.9",
+                )
+            var candidates by mutableStateOf(listOf(gradle, maven))
+            setContent {
+                MemoryRouteHost(ports) {
+                    EnvironmentSnapshotScreen(memoryReady(candidates), {}, {}, {})
+                }
+            }
+            onNodeWithText("Capture baseline").performClick()
+            onNodeWithText("0 changed").assertExists()
+            onNodeWithText("Removed since baseline").assertDoesNotExist()
+
+            runOnIdle { candidates = listOf(gradle) }
+            onNodeWithText("1 changed").assertExists()
+            onNodeWithText("Removed since baseline").assertExists()
+            onNodeWithText("default 3.9.9 → none • removed 3.9.9").assertExists()
+
+            runOnIdle { candidates = emptyList() }
+            onNodeWithText("2 changed").assertExists()
+            onNodeWithText("Nothing to capture").assertExists()
+            assertEquals(2, onAllNodesWithText("Removed since baseline").fetchSemanticsNodes().size)
+            onNodeWithText("default 9.0 → none • removed 9.0").assertExists()
+            onNodeWithText("default 3.9.9 → none • removed 3.9.9").assertExists()
+        }
+
     private fun idleViewModel(): ZephyrViewModel {
         val repository =
             Proxy.newProxyInstance(

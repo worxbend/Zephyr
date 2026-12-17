@@ -5,20 +5,15 @@ import com.worxbend.zephyr.data.EnvironmentSnapshotService
 import com.worxbend.zephyr.data.captureEnvironmentSnapshot
 import com.worxbend.zephyr.data.currentEpochMillis
 import com.worxbend.zephyr.domain.Candidate
-import com.worxbend.zephyr.logging.ZephyrLogger
-import kotlinx.coroutines.CancellationException
+import com.worxbend.zephyr.features.childPresenterScope
+import com.worxbend.zephyr.features.launchPresenterWork
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
 data class EnvironmentSnapshotState(
     val current: EnvironmentSnapshot = EnvironmentSnapshot(capturedAtEpochMillis = 0, candidates = emptyList()),
@@ -36,7 +31,7 @@ class EnvironmentSnapshotPresenter(
     initialCandidates: List<Candidate> = emptyList(),
     private val clock: () -> Long = ::currentEpochMillis,
 ) {
-    private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
+    private val scope = childPresenterScope(parentScope)
     private val mutableState =
         MutableStateFlow(
             EnvironmentSnapshotState(
@@ -91,37 +86,20 @@ class EnvironmentSnapshotPresenter(
         exporting: Boolean,
         action: suspend (EnvironmentSnapshotState) -> Unit,
     ) {
-        if (!scope.isActive) return
-        var admitted: EnvironmentSnapshotState? = null
-        mutableState.update { current ->
-            admitted = null
-            if (current.choosing || current.exporting) {
-                current
-            } else {
-                admitted = current
-                current.copy(choosing = !exporting, exporting = exporting, error = null, message = null)
-            }
-        }
-        val snapshotState = admitted ?: return
-        val job =
-            scope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    action(snapshotState)
-                } catch (
-                    cancelled: CancellationException,
-                ) {
-                    throw cancelled
-                } catch (
-                    failure: Exception,
-                ) {
-                    ZephyrLogger.warn("Environment snapshot operation failed.", failure)
-                    mutableState.update {
-                        it.copy(error = failure.message?.takeIf(String::isNotBlank) ?: "Environment snapshot operation failed.")
-                    }
+        scope.launchPresenterWork(
+            state = mutableState,
+            failureLog = "Environment snapshot operation failed.",
+            admit = { current ->
+                if (current.choosing || current.exporting) {
+                    null
+                } else {
+                    current.copy(choosing = !exporting, exporting = exporting, error = null, message = null)
                 }
-            }
-        job.invokeOnCompletion { mutableState.update { it.copy(choosing = false, exporting = false) } }
-        job.start()
+            },
+            onFailure = { current, message -> current.copy(error = message) },
+            release = { it.copy(choosing = false, exporting = false) },
+            action = action,
+        )
     }
 
     fun close() = scope.cancel()

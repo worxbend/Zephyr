@@ -472,6 +472,31 @@ internal fun EmptyState(
     action: String? = null,
     onAction: (() -> Unit)? = null,
 ) {
+    EmptyStateContent(title, text, action, onAction, actionBusy = false, actionEnabled = true)
+}
+
+/** An [EmptyState] whose call to action is disabled while busy or not [actionEnabled], showing progress while busy. */
+@Composable
+internal fun EmptyState(
+    title: String,
+    text: String,
+    action: String,
+    onAction: () -> Unit,
+    actionBusy: Boolean,
+    actionEnabled: Boolean = true,
+) {
+    EmptyStateContent(title, text, action, onAction, actionBusy, actionEnabled)
+}
+
+@Composable
+private fun EmptyStateContent(
+    title: String,
+    text: String,
+    action: String?,
+    onAction: (() -> Unit)?,
+    actionBusy: Boolean,
+    actionEnabled: Boolean,
+) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
             modifier = Modifier.widthIn(max = 560.dp).padding(32.dp),
@@ -490,7 +515,18 @@ internal fun EmptyState(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
-            if (action != null && onAction != null) Button(onClick = onAction, shape = MaterialTheme.shapes.small) { Text(action) }
+            if (action != null && onAction != null) {
+                Button(onClick = onAction, enabled = actionEnabled && !actionBusy, shape = MaterialTheme.shapes.small) {
+                    if (actionBusy) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ZephyrProgressIndicator(compact = true)
+                            Text(action)
+                        }
+                    } else {
+                        Text(action)
+                    }
+                }
+            }
         }
     }
 }

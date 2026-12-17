@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -21,6 +22,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.domain.InstallTarget
@@ -115,22 +117,20 @@ internal fun ProjectToolchainExportScreen(
                     ZephyrRecordLayout(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
                         content = {
+                            val checked = item.candidate in selected
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier =
+                                    Modifier.fillMaxWidth().toggleable(
+                                        value = checked,
+                                        role = Role.Checkbox,
+                                        onValueChange = { check ->
+                                            excluded = if (check) excluded - item.candidate else excluded + item.candidate
+                                        },
+                                    ),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Checkbox(
-                                    checked = item.candidate in selected,
-                                    onCheckedChange = { checked ->
-                                        excluded =
-                                            if (checked) {
-                                                excluded - item.candidate
-                                            } else {
-                                                excluded + item.candidate
-                                            }
-                                    },
-                                )
+                                Checkbox(checked = checked, onCheckedChange = null)
                                 Column(Modifier.weight(1f)) {
                                     Text(item.displayName, fontWeight = FontWeight.SemiBold)
                                     Text(

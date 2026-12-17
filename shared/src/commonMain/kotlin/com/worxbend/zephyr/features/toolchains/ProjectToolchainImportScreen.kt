@@ -68,10 +68,11 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
             val current = document
             if (current == null) {
                 EmptyState(
-                    "Choose a project toolchain",
-                    "Zephyr reads candidate=version entries locally and shows a reviewable diff.",
-                    "Choose .sdkmanrc",
-                    chooseDocument,
+                    title = "Choose a project toolchain",
+                    text = "Zephyr reads candidate=version entries locally and shows a reviewable diff.",
+                    action = "Choose .sdkmanrc",
+                    onAction = chooseDocument,
+                    actionBusy = loading,
                 )
                 return@Column
             }
@@ -109,10 +110,11 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
             }
             if (diff.isEmpty()) {
                 EmptyState(
-                    "No valid targets",
-                    "The selected file contains no valid candidate=version entries.",
-                    "Choose another file",
-                    chooseDocument,
+                    title = "No valid targets",
+                    text = "The selected file contains no valid candidate=version entries.",
+                    action = "Choose another file",
+                    onAction = chooseDocument,
+                    actionBusy = loading,
                 )
             } else {
                 ZephyrLazyScrollPane(

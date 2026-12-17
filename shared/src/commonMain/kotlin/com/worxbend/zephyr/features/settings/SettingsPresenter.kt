@@ -6,23 +6,20 @@ import com.worxbend.zephyr.data.ProxyConfigurationService
 import com.worxbend.zephyr.data.ProxyCredentialStatus
 import com.worxbend.zephyr.data.ProxySaveResult
 import com.worxbend.zephyr.data.SdkmanHomeConfigurationService
+import com.worxbend.zephyr.features.childPresenterScope
+import com.worxbend.zephyr.features.launchPresenterWork
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.applyPortablePreferences
 import com.worxbend.zephyr.settings.portablePreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
 data class SettingsState(
     val proxy: ProxyConfiguration = ProxyConfiguration(),
@@ -53,7 +50,7 @@ class SettingsPresenter(
     private val preferencesService: PortablePreferencesService,
     parentScope: CoroutineScope,
 ) {
-    private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
+    private val scope = childPresenterScope(parentScope)
     private val mutableState = MutableStateFlow(SettingsState())
     val state = mutableState.asStateFlow()
 
@@ -214,32 +211,21 @@ class SettingsPresenter(
         requireLoaded: Boolean = false,
         action: suspend (SettingsState) -> Unit,
     ) {
-        if (!scope.isActive) return
-        var admitted: SettingsState? = null
-        mutableState.update { current ->
-            admitted = null
-            if (current.busy || (requireLoaded && !current.loaded)) {
-                current
-            } else {
-                admitted = current
-                current.clearSectionFeedback(section).copy(busy = true)
-            }
-        }
-        val draft = admitted ?: return
-        val job =
-            scope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    action(draft)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    ZephyrLogger.warn("Settings ${section.name.lowercase()} operation failed.", failure)
-                    val message = failure.message?.takeIf(String::isNotBlank) ?: "Settings operation failed."
-                    mutableState.update { it.withSectionError(section, message) }
+        scope.launchPresenterWork(
+            state = mutableState,
+            failureLog = "Settings ${section.name.lowercase()} operation failed.",
+            fallbackMessage = "Settings operation failed.",
+            admit = { current ->
+                if (current.busy || (requireLoaded && !current.loaded)) {
+                    null
+                } else {
+                    current.clearSectionFeedback(section).copy(busy = true)
                 }
-            }
-        job.invokeOnCompletion { mutableState.update { it.copy(busy = false) } }
-        job.start()
+            },
+            onFailure = { current, message -> current.withSectionError(section, message) },
+            release = { it.copy(busy = false) },
+            action = action,
+        )
     }
 
     fun close() = scope.cancel()

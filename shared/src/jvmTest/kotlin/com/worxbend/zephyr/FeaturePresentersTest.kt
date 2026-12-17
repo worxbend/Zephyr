@@ -1,5 +1,7 @@
 package com.worxbend.zephyr
 
+import com.worxbend.zephyr.data.ProjectToolchainService
+import com.worxbend.zephyr.data.ProjectWorkspaceDocument
 import com.worxbend.zephyr.data.SdkmanHomeSelectionResult
 import com.worxbend.zephyr.features.settings.SettingsPresenter
 import com.worxbend.zephyr.features.toolchains.EnvironmentSnapshotPresenter
@@ -177,6 +179,143 @@ class FeaturePresentersTest {
                     .isEmpty(),
             )
             assertFalse(presenter.state.value.loading)
+            presenter.close()
+        }
+
+    @Test
+    fun workspacePinSurvivesPrePinRefreshAndIsNotReReadWhenItsSettingsChangeLands() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val existing = ProjectWorkspaceReference("existing.sdkmanrc", "Existing")
+            val pinned = ProjectWorkspaceReference("pinned.sdkmanrc", "Pinned")
+            val pinnedDocument = ProjectWorkspaceDocument(pinned, "pinned-project", ports.project)
+            val reads = mutableListOf<String>()
+            ports.readWorkspace = { reference ->
+                reads += reference.sdkmanRcPath
+                ProjectWorkspaceDocument(reference, "memory-project", ports.project)
+            }
+            val projects =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun chooseWorkspace() = pinnedDocument
+                }
+            val presenter = ProjectWorkspacesPresenter(projects, ports.terminal, backgroundScope)
+            var settings = AppSettings(projectWorkspaces = listOf(existing))
+            presenter.refresh(settings.projectWorkspaces)
+            runCurrent()
+
+            // The settings store applies the pin's change asynchronously, after the pin has committed.
+            val settingsChanges = mutableListOf<(AppSettings) -> AppSettings>()
+            presenter.pin { settingsChanges += it }
+            runCurrent()
+            assertEquals(pinnedDocument, presenter.state.value.documents[pinned.sdkmanRcPath])
+
+            // A refresh that still uses the pre-pin list (e.g. manual Refresh) must not drop the pinned document.
+            presenter.refresh(settings.projectWorkspaces)
+            runCurrent()
+            assertEquals(pinnedDocument, presenter.state.value.documents[pinned.sdkmanRcPath])
+
+            // The pin's own settings change reuses the chosen document instead of reading it again.
+            settings = settingsChanges.single()(settings)
+            assertEquals(listOf(existing, pinned), settings.projectWorkspaces)
+            reads.clear()
+            presenter.refresh(settings.projectWorkspaces)
+            runCurrent()
+            assertEquals(listOf(existing.sdkmanRcPath), reads)
+            assertEquals(pinnedDocument, presenter.state.value.documents[pinned.sdkmanRcPath])
+            assertFalse(presenter.state.value.loading)
+
+            // Once observed, an explicit refresh reads every workspace from disk again.
+            reads.clear()
+            presenter.refresh(settings.projectWorkspaces)
+            runCurrent()
+            assertEquals(listOf(existing.sdkmanRcPath, pinned.sdkmanRcPath), reads)
+            assertEquals(
+                "memory-project",
+                presenter.state.value.documents[pinned.sdkmanRcPath]
+                    ?.projectDirectory,
+            )
+            presenter.close()
+        }
+
+    @Test
+    fun workspaceRefreshInFlightWhenPinCommitsDoesNotClobberPinnedDocument() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val existing = ProjectWorkspaceReference("existing.sdkmanrc", "Existing")
+            val pinned = ProjectWorkspaceReference("pinned.sdkmanrc", "Pinned")
+            val pinnedDocument = ProjectWorkspaceDocument(pinned, "pinned-project", ports.project)
+            val chooserGate = CompletableDeferred<Unit>()
+            val projects =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun chooseWorkspace(): ProjectWorkspaceDocument {
+                        chooserGate.await()
+                        return pinnedDocument
+                    }
+                }
+            val presenter = ProjectWorkspacesPresenter(projects, ports.terminal, backgroundScope)
+            presenter.refresh(listOf(existing))
+            runCurrent()
+
+            presenter.pin {}
+            runCurrent()
+            assertTrue(presenter.state.value.pinning)
+            // A refresh starts while the chooser is open and is still reading when the pin commits.
+            val readGate = CompletableDeferred<Unit>()
+            ports.readWorkspace = { reference ->
+                readGate.await()
+                ProjectWorkspaceDocument(reference, "memory-project", ports.project)
+            }
+            presenter.refresh(listOf(existing))
+            runCurrent()
+            chooserGate.complete(Unit)
+            runCurrent()
+            assertEquals(pinnedDocument, presenter.state.value.documents[pinned.sdkmanRcPath])
+
+            readGate.complete(Unit)
+            runCurrent()
+            assertEquals(setOf(existing.sdkmanRcPath, pinned.sdkmanRcPath), presenter.state.value.documents.keys)
+            assertEquals(pinnedDocument, presenter.state.value.documents[pinned.sdkmanRcPath])
+            assertFalse(presenter.state.value.loading)
+            assertFalse(presenter.state.value.pinning)
+            presenter.close()
+        }
+
+    @Test
+    fun workspacePinFailureIsReportedAndRepinOfListedWorkspaceIsReReadOnRefresh() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val pinned = ProjectWorkspaceReference("pinned.sdkmanrc", "Pinned")
+            var chosen: suspend () -> ProjectWorkspaceDocument? = { error("Chooser unavailable") }
+            val projects =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun chooseWorkspace() = chosen()
+                }
+            val presenter = ProjectWorkspacesPresenter(projects, ports.terminal, backgroundScope)
+            presenter.refresh(listOf(pinned))
+            runCurrent()
+
+            presenter.pin {}
+            runCurrent()
+            assertEquals("Chooser unavailable", presenter.state.value.launchMessages[ProjectWorkspacesPresenter.PIN_WORKSPACE_MESSAGE_KEY])
+            assertFalse(presenter.state.value.pinning)
+
+            // Re-pinning an already listed workspace leaves the settings unchanged, so no refresh reuses it.
+            chosen = { ProjectWorkspaceDocument(pinned, "stale-pin", ports.project) }
+            presenter.pin {}
+            runCurrent()
+            assertEquals(null, presenter.state.value.launchMessages[ProjectWorkspacesPresenter.PIN_WORKSPACE_MESSAGE_KEY])
+            assertEquals(
+                "stale-pin",
+                presenter.state.value.documents[pinned.sdkmanRcPath]
+                    ?.projectDirectory,
+            )
+            presenter.refresh(listOf(pinned))
+            runCurrent()
+            assertEquals(
+                "memory-project",
+                presenter.state.value.documents[pinned.sdkmanRcPath]
+                    ?.projectDirectory,
+            )
             presenter.close()
         }
 
