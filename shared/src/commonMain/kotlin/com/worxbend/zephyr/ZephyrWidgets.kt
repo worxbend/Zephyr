@@ -567,10 +567,6 @@ internal fun zephyrAnimatedColorState(target: Color): State<Color> =
         )
     }
 
-/** Only user-driven color transitions animate; reduced motion switches immediately. */
-@Composable
-internal fun zephyrAnimatedColor(target: Color): Color = zephyrAnimatedColorState(target).value
-
 internal fun Modifier.drawAnimatedBackground(
     colorState: State<Color>,
     shape: Shape,

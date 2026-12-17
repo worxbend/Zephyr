@@ -201,11 +201,14 @@ internal fun ZephyrScreen(
     val activeCollapsibleTask = navigationTaskFor(state.route)?.takeIf { it in COLLAPSIBLE_NAVIGATION_TASKS }
     var userExpandedTasks by remember { mutableStateOf(emptySet<NavigationTask>()) }
     var collapsedForActiveTask by remember(activeCollapsibleTask) { mutableStateOf(false) }
+    // Keep the set instance stable across unrelated recompositions so WorkbenchSidebar can skip.
     val expandedTasks =
-        if (activeCollapsibleTask != null && !collapsedForActiveTask) {
-            userExpandedTasks + activeCollapsibleTask
-        } else {
-            userExpandedTasks
+        remember(userExpandedTasks, activeCollapsibleTask, collapsedForActiveTask) {
+            if (activeCollapsibleTask != null && !collapsedForActiveTask) {
+                userExpandedTasks + activeCollapsibleTask
+            } else {
+                userExpandedTasks
+            }
         }
     val onToggleTask: (NavigationTask) -> Unit = { task ->
         if (task in COLLAPSIBLE_NAVIGATION_TASKS) {
