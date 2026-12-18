@@ -781,11 +781,7 @@ private fun <T> batchStepProgress(
     verb: String,
 ): String? {
     if (items.none { statusOf(it) == BatchItemStatus.Running }) return null
-    val completed =
-        items.count {
-            val status = statusOf(it)
-            status == BatchItemStatus.Succeeded || status == BatchItemStatus.Failed
-        }
+    val completed = items.count { statusOf(it).isFinished }
     return "$verb ${completed + 1} of ${items.size}"
 }
 

@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.data.BrowserLauncher
 import com.worxbend.zephyr.data.formatLocalTimestamp
-import com.worxbend.zephyr.domain.BatchItemStatus
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateMetadataStatus
 import com.worxbend.zephyr.domain.ConnectivityState
@@ -50,6 +49,7 @@ import com.worxbend.zephyr.domain.UpdateActivationTarget
 import com.worxbend.zephyr.domain.calculateDesiredStateDrift
 import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.domain.javaProviderName
+import com.worxbend.zephyr.features.maintenance.batchStatusTone
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
@@ -612,16 +612,7 @@ internal fun UpdateCenterScreen(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Badge(
-                                                item.status.label,
-                                                when (item.status) {
-                                                    BatchItemStatus.Succeeded -> BadgeTone.Success
-                                                    BatchItemStatus.Failed -> BadgeTone.Error
-                                                    BatchItemStatus.Skipped -> BadgeTone.Warning
-                                                    BatchItemStatus.Running -> BadgeTone.Primary
-                                                    BatchItemStatus.Pending -> BadgeTone.Neutral
-                                                },
-                                            )
+                                            Badge(item.status.label, batchStatusTone(item.status))
                                             Text(
                                                 "${item.command.action.label}: ${item.command.candidate} ${item.command.version}",
                                                 modifier = Modifier.weight(1f),

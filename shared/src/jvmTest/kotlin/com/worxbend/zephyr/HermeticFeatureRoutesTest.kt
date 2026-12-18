@@ -72,6 +72,7 @@ import com.worxbend.zephyr.domain.RemoteEvidenceState
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.SnapshotRestoreProgress
 import com.worxbend.zephyr.domain.UninstallTarget
 import com.worxbend.zephyr.domain.recoveryGuidance
 import com.worxbend.zephyr.domain.resumableCommands
@@ -232,6 +233,47 @@ class HermeticFeatureRoutesTest {
                         .installedVersions,
                 )
             }
+        }
+
+    @Test
+    fun actualSnapshotRouteAttributesLastRunOnlyToTheImportedSnapshotPlan() =
+        runDesktopComposeUiTest(width = 1400, height = 1000) {
+            val ports = MemoryRouteServices()
+            val unrelatedRun =
+                listOf(
+                    SnapshotRestoreProgress(
+                        PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21.0.5-tem"),
+                        BatchItemStatus.Failed,
+                    ),
+                )
+            var progress by mutableStateOf(unrelatedRun)
+            setContent {
+                MemoryRouteHost(ports) {
+                    EnvironmentSnapshotScreen(
+                        memoryReady(listOf(memoryLocalOnlyCandidate())).copy(snapshotRestoreProgress = progress),
+                        {},
+                        {},
+                        {},
+                    )
+                }
+            }
+            onNodeWithText("Import restore…").performClick()
+            onNodeWithText("Restore 2 step(s)").assertExists()
+            onNodeWithText("Last run", substring = true).assertDoesNotExist()
+
+            progress =
+                listOf(
+                    SnapshotRestoreProgress(
+                        PlannedSdkmanCommand(SdkmanCommandAction.Install, "gradle", "9.0"),
+                        BatchItemStatus.Succeeded,
+                    ),
+                    SnapshotRestoreProgress(
+                        PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "gradle", "9.0"),
+                        BatchItemStatus.Indeterminate,
+                    ),
+                )
+            onNodeWithText("Resume 2 step(s)").assertExists()
+            onNodeWithText("Last run: 1 succeeded, 1 could not verify").assertExists()
         }
 
     @Test

@@ -351,6 +351,23 @@ class ZephyrShellUiTest {
                 )
             assertEquals("Restoring snapshot step 1 of 1", snapshotState.busyLabel())
 
+            val skippedStepState =
+                memoryReady().copy(
+                    snapshotRestoreProgress =
+                        listOf(
+                            BatchItemStatus.Succeeded,
+                            BatchItemStatus.Skipped,
+                            BatchItemStatus.Running,
+                            BatchItemStatus.Pending,
+                        ).mapIndexed { index, status ->
+                            SnapshotRestoreProgress(
+                                command = PlannedSdkmanCommand(SdkmanCommandAction.Install, "sdk-$index", "1.$index"),
+                                status = status,
+                            )
+                        },
+                )
+            assertEquals("Restoring snapshot step 3 of 4", skippedStepState.busyLabel())
+
             val updateState =
                 memoryReady().copy(
                     updateActivationProgress =

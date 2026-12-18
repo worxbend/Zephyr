@@ -101,6 +101,7 @@ internal fun EnvironmentSnapshotScreen(
         remember(restoreSnapshot, state.candidates) {
             restoreSnapshot?.let { planSnapshotRestore(it, state.candidates) }.orEmpty()
         }
+    val lastRun = remember(restorePlan, state.snapshotRestoreProgress) { restoreRunFor(restorePlan, state.snapshotRestoreProgress) }
     val importedDesiredState =
         remember(restoreSnapshot) {
             restoreSnapshot?.let(::desiredStateFromSnapshotOrNull)
@@ -142,7 +143,7 @@ internal fun EnvironmentSnapshotScreen(
                                 "Already restored"
                             }
 
-                            state.snapshotRestoreProgress.any { it.status == BatchItemStatus.Failed } -> {
+                            lastRun?.any { it.status.isFinished && it.status != BatchItemStatus.Succeeded } == true -> {
                                 "Resume ${restorePlan.size} step(s)"
                             }
 
@@ -207,11 +208,11 @@ internal fun EnvironmentSnapshotScreen(
                                 }
                             }
                         }
-                        if (state.snapshotRestoreProgress.isNotEmpty()) {
+                        lastRun?.let { run ->
                             InlineFeedbackText(
                                 message =
                                     "Last run: " +
-                                        state.snapshotRestoreProgress
+                                        run
                                             .groupingBy { progress -> progress.status }
                                             .eachCount()
                                             .entries

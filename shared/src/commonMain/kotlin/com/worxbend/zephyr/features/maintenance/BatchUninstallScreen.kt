@@ -230,6 +230,8 @@ internal fun batchStatusTone(status: BatchItemStatus): BadgeTone =
         BatchItemStatus.Succeeded -> BadgeTone.Success
         BatchItemStatus.Failed -> BadgeTone.Error
         BatchItemStatus.Skipped -> BadgeTone.Warning
+        BatchItemStatus.Interrupted -> BadgeTone.Warning
+        BatchItemStatus.Indeterminate -> BadgeTone.Warning
         BatchItemStatus.Running -> BadgeTone.Primary
         BatchItemStatus.Pending -> BadgeTone.Neutral
     }

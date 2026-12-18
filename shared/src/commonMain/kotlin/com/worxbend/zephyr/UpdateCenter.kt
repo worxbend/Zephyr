@@ -112,7 +112,7 @@ internal fun stableCandidateTargets(
                 candidate = candidate.name,
                 displayName = candidate.displayName,
                 kind = candidate.kind,
-                currentVersion = installedState?.defaultVersion ?: installed.firstOrNull(),
+                currentVersion = installedState?.defaultVersion,
                 targetVersion = target,
                 state = state,
             )

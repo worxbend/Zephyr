@@ -944,6 +944,51 @@ class ZephyrViewModelTest {
     }
 
     @Test
+    fun batchProgressKeepsUnverifiedStepsDistinctFromFailures() {
+        val repository =
+            FakeSdkmanRepository(
+                installOutcomes =
+                    mapOf(
+                        ("gradle" to "8.14") to
+                            CommandOutcome(false, "Install could not be verified", CommandOutcomeStatus.Indeterminate),
+                    ),
+            )
+        val viewModel = ZephyrViewModel(repository, testScope())
+        val transaction =
+            SdkmanTransaction.BatchInstall(
+                listOf(
+                    InstallTarget("gradle", "8.14"),
+                    InstallTarget("kotlin", "2.2.0"),
+                ),
+            )
+        try {
+            viewModel.requestTransaction(transaction)
+            viewModel.confirmTransaction()
+
+            val ready = assertIs<ZephyrUiState.Ready>(viewModel.state.value)
+            assertEquals(
+                listOf(OperationStepStatus.Indeterminate, OperationStepStatus.Succeeded),
+                ready.operationJournal
+                    .single()
+                    .steps
+                    .map { it.status },
+            )
+            assertEquals(
+                listOf(BatchItemStatus.Indeterminate, BatchItemStatus.Succeeded),
+                ready.batchInstallProgress.map { it.status },
+            )
+            assertEquals(
+                "Could not verify",
+                ready.batchInstallProgress
+                    .first()
+                    .status.label,
+            )
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @Test
     fun snapshotRestoreRunsInstallsBeforeDefaultsAndRetainsProgress() {
         val repository = FakeSdkmanRepository()
         val viewModel = ZephyrViewModel(repository, testScope())
@@ -1366,6 +1411,10 @@ class ZephyrViewModelTest {
             assertEquals(
                 listOf(OperationStepStatus.Succeeded, OperationStepStatus.Interrupted),
                 interrupted.steps.map { it.status },
+            )
+            assertEquals(
+                listOf(BatchItemStatus.Succeeded, BatchItemStatus.Interrupted),
+                assertIs<ZephyrUiState.Ready>(viewModel.state.value).batchInstallProgress.map { it.status },
             )
 
             viewModel.requestResumeOperation(interrupted.id)

@@ -117,6 +117,21 @@ class UpdateCenterTest {
     }
 
     @Test
+    fun candidateWithoutDefaultReportsNoCurrentVersionInsteadOfAnArbitraryInstall() {
+        val noDefault =
+            candidate(
+                name = "gradle",
+                defaultVersion = null,
+                installedVersions = listOf("8.10", "8.9"),
+            )
+
+        val update = stableCandidateTargets(listOf(noDefault), listOf(catalog("gradle", "8.14"))).single()
+
+        assertEquals(null, update.currentVersion)
+        assertEquals(StableTargetState.Missing, update.state)
+    }
+
+    @Test
     fun malformedCandidateNamesAndStableVersionsAreIgnored() {
         val invalidCandidate = candidate("../gradle", "8.10")
         val validCandidate = candidate("gradle", "8.10")
@@ -179,8 +194,8 @@ class UpdateCenterTest {
 
     private fun candidate(
         name: String,
-        defaultVersion: String,
-        installedVersions: List<String> = listOf(defaultVersion),
+        defaultVersion: String?,
+        installedVersions: List<String> = listOfNotNull(defaultVersion),
     ) = Candidate(
         name = name,
         displayName = name.replaceFirstChar { it.titlecase() },

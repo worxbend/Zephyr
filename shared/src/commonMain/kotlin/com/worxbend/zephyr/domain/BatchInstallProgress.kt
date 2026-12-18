@@ -8,6 +8,13 @@ enum class BatchItemStatus(
     Succeeded("Succeeded"),
     Failed("Failed"),
     Skipped("Skipped"),
+    Interrupted("Interrupted"),
+    Indeterminate("Could not verify"),
+    ;
+
+    /** True once the step has reached a terminal state, whether or not it succeeded. */
+    val isFinished: Boolean
+        get() = this != Pending && this != Running
 }
 
 data class BatchInstallProgress(

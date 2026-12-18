@@ -2568,17 +2568,12 @@ private fun List<Candidate>.replaceCandidate(candidate: Candidate?): List<Candid
 private fun OperationStepStatus.toBatchItemStatus(): BatchItemStatus =
     when (this) {
         OperationStepStatus.Pending -> BatchItemStatus.Pending
-
         OperationStepStatus.Running -> BatchItemStatus.Running
-
         OperationStepStatus.Succeeded -> BatchItemStatus.Succeeded
-
         OperationStepStatus.Skipped -> BatchItemStatus.Skipped
-
-        OperationStepStatus.Failed,
-        OperationStepStatus.Interrupted,
-        OperationStepStatus.Indeterminate,
-        -> BatchItemStatus.Failed
+        OperationStepStatus.Failed -> BatchItemStatus.Failed
+        OperationStepStatus.Interrupted -> BatchItemStatus.Interrupted
+        OperationStepStatus.Indeterminate -> BatchItemStatus.Indeterminate
     }
 
 private fun ZephyrUiState.Ready.invalidateStorageInventory(): ZephyrUiState.Ready =
