@@ -59,6 +59,13 @@ interface SdkmanRepository :
 
     suspend fun installedCandidates(): List<Candidate>
 
+    /**
+     * Reads the remote candidate catalog.
+     *
+     * `refreshMetadata = true` first performs the same external `sdk update` mutation as
+     * [SdkmanCommandExecutor.refreshCandidateMetadata], so callers must request it only while no reviewed
+     * operation is live.
+     */
     suspend fun catalog(refreshMetadata: Boolean = false): List<CandidateCatalogItem>
 
     suspend fun cachedCatalog(): CandidateMetadataCache? = null

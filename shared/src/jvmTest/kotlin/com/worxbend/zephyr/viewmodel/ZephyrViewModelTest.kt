@@ -251,6 +251,117 @@ class ZephyrViewModelTest {
     }
 
     @Test
+    fun catalogReadRetriesNeverRepeatTheMetadataRefresh() {
+        val repository = FakeSdkmanRepository(catalogFailuresBeforeSuccess = 1)
+        val viewModel =
+            ZephyrViewModel(
+                repository = repository,
+                dispatcher = testScope(),
+                readRetryDelaysMillis = listOf(0, 0),
+            )
+        try {
+            viewModel.navigate(ZephyrRoute.BrowseSdks)
+
+            assertEquals(listOf(true, false), repository.catalogRefreshRequests)
+            assertFalse(assertIs<ZephyrUiState.Ready>(viewModel.state.value).catalogIsCached)
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @Test
+    fun navigationDuringALiveTaskKeepsTheCachedCatalogWithoutMetadataRefresh() =
+        runTest {
+            val installGate = CompletableDeferred<Unit>()
+            val cachedItem = catalogItem("gradle")
+            val repository =
+                FakeSdkmanRepository(
+                    cachedCatalog = CandidateMetadataCache(123_456L, listOf(cachedItem)),
+                    installGate = installGate,
+                )
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                vm.install("java", "21-tem")
+                runCurrent()
+                assertTrue(assertIs<ZephyrUiState.Ready>(vm.state.value).liveOperationIds.isNotEmpty())
+
+                vm.navigate(ZephyrRoute.UpdateCenter)
+                runCurrent()
+
+                val duringTask = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(0, repository.catalogCalls, "A live task must not share SDKMAN with an unreviewed sdk update")
+                assertEquals(listOf(cachedItem), duringTask.catalog)
+                assertTrue(duringTask.catalogIsCached)
+                assertEquals(123_456L, duringTask.catalogCachedAtEpochMillis)
+                assertEquals("Showing cached candidate metadata until the running task finishes.", duringTask.lastOutcome)
+
+                installGate.complete(Unit)
+                runCurrent()
+                assertTrue(assertIs<ZephyrUiState.Ready>(vm.state.value).liveOperationIds.isEmpty())
+                vm.navigate(ZephyrRoute.UpdateCenter)
+                runCurrent()
+
+                assertEquals(listOf(true), repository.catalogRefreshRequests)
+                assertFalse(assertIs<ZephyrUiState.Ready>(vm.state.value).catalogIsCached)
+            } finally {
+                installGate.complete(Unit)
+                vm.close()
+            }
+        }
+
+    @Test
+    fun navigationDuringALiveTaskDefersTheMetadataRefreshOfAnEmptyCatalog() =
+        runTest {
+            val installGate = CompletableDeferred<Unit>()
+            val listedItem = catalogItem("kotlin")
+            val repository = FakeSdkmanRepository(catalogItems = listOf(listedItem), installGate = installGate)
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                vm.install("java", "21-tem")
+                runCurrent()
+                assertTrue(assertIs<ZephyrUiState.Ready>(vm.state.value).liveOperationIds.isNotEmpty())
+
+                vm.navigate(ZephyrRoute.BrowseSdks)
+                runCurrent()
+
+                val duringTask = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(listOf(false), repository.catalogRefreshRequests)
+                assertEquals(listOf(listedItem), duringTask.catalog)
+                assertTrue(duringTask.catalogIsCached, "A deferred refresh must leave the catalog eligible for the next idle load")
+                assertFalse(duringTask.isCatalogLoading)
+
+                installGate.complete(Unit)
+                runCurrent()
+                vm.navigate(ZephyrRoute.BrowseSdks)
+                runCurrent()
+
+                assertEquals(listOf(false, true), repository.catalogRefreshRequests)
+                assertFalse(assertIs<ZephyrUiState.Ready>(vm.state.value).catalogIsCached)
+            } finally {
+                installGate.complete(Unit)
+                vm.close()
+            }
+        }
+
+    @Test
+    fun navigationDuringATransactionReviewDoesNotRefreshMetadata() {
+        val repository = FakeSdkmanRepository()
+        val viewModel = ZephyrViewModel(repository, testScope())
+        try {
+            viewModel.requestTransaction(SdkmanTransaction.Install("java", "21-tem"))
+            assertIs<SdkmanTransaction.Install>(assertIs<ZephyrUiState.Ready>(viewModel.state.value).pendingTransaction)
+
+            viewModel.navigate(ZephyrRoute.BrowseSdks)
+
+            assertEquals(listOf(false), repository.catalogRefreshRequests)
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @Test
     fun mutatingInstallIsNeverAutomaticallyRetried() {
         val repository = FakeSdkmanRepository(installFailure = IllegalStateException("connection reset"))
         val viewModel =
@@ -4065,9 +4176,21 @@ private fun remoteCandidate(
     localOnlyVersions = emptyList(),
 )
 
+private fun catalogItem(name: String) =
+    CandidateCatalogItem(
+        name = name,
+        displayName = name,
+        stableVersion = "1.0",
+        description = null,
+        websiteUrl = null,
+        kind = CandidateKind.Sdk,
+        isInstalled = false,
+    )
+
 private class FakeSdkmanRepository(
     private val catalogFailure: Throwable? = null,
     private val cachedCatalog: CandidateMetadataCache? = null,
+    private val catalogItems: List<CandidateCatalogItem> = emptyList(),
     catalogFailuresBeforeSuccess: Int = 0,
     private val selfUpdateFailure: Throwable? = null,
     private val remoteDetail: Candidate? = null,
@@ -4144,7 +4267,7 @@ private class FakeSdkmanRepository(
         if (catalogFailuresRemaining.getAndUpdate { if (it > 0) it - 1 else 0 } > 0) {
             throw IllegalStateException("temporary catalog failure")
         }
-        return emptyList()
+        return catalogItems
     }
 
     override suspend fun cachedCatalog(): CandidateMetadataCache? = cachedCatalog

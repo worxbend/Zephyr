@@ -1569,9 +1569,8 @@ class ZephyrViewModel(
         val ready = _state.value as? ZephyrUiState.Ready ?: return
         if (ready.catalog.isNotEmpty() && !ready.catalogIsCached) return
         launchQueuedOperation {
-            val current = _state.value as? ZephyrUiState.Ready ?: return@launchQueuedOperation
-            if (current.catalog.isNotEmpty() && !current.catalogIsCached) return@launchQueuedOperation
-            _state.updateReady { it.copy(isCatalogLoading = true) }
+            val claim = claimCatalogLoad() ?: return@launchQueuedOperation
+            val current = claim.snapshot
             try {
                 if (!checkOnline()) {
                     if (current.catalogIsCached && current.catalog.isNotEmpty()) {
@@ -1590,18 +1589,32 @@ class ZephyrViewModel(
                     return@launchQueuedOperation
                 }
                 runCatchingCancellable {
+                    var refreshPending = claim.refreshMetadata
                     val catalog =
                         retryRead(RetryableReadOperation.CandidateCatalog) {
-                            repository.catalog(refreshMetadata = true)
+                            val refreshMetadata = refreshPending
+                            refreshPending = false
+                            repository.catalog(refreshMetadata = refreshMetadata)
                         }
                     _state.updateReady {
-                        it.copy(
-                            catalog = catalog,
-                            catalogCachedAtEpochMillis = null,
-                            catalogIsCached = false,
-                            isCatalogLoading = false,
-                            lastOutcome = "Loaded ${catalog.size} SDKMAN packages.",
-                        )
+                        if (claim.refreshMetadata) {
+                            it.copy(
+                                catalog = catalog,
+                                catalogCachedAtEpochMillis = null,
+                                catalogIsCached = false,
+                                isCatalogLoading = false,
+                                lastOutcome = "Loaded ${catalog.size} SDKMAN packages.",
+                            )
+                        } else {
+                            it.copy(
+                                catalog = catalog,
+                                catalogCachedAtEpochMillis = current.catalogCachedAtEpochMillis,
+                                catalogIsCached = true,
+                                isCatalogLoading = false,
+                                lastOutcome =
+                                    "Loaded ${catalog.size} SDKMAN packages. Metadata refresh waits until the running task finishes.",
+                            )
+                        }
                     }
                 }.onFailure { failure ->
                     fail(
@@ -1617,6 +1630,41 @@ class ZephyrViewModel(
             }
         }
     }
+
+    /**
+     * Atomically decides how a navigation loads the catalog and marks the load busy before any repository call.
+     *
+     * A metadata refresh runs the external `sdk update` mutation outside [OperationCoordinator] ownership, so it is
+     * requested only while no reviewed operation is live, under review, or being submitted. Otherwise a non-empty
+     * catalog is kept as is, and an empty one is read without a refresh and stays marked cached, so the next idle
+     * navigation performs the deferred refresh.
+     */
+    private fun claimCatalogLoad(): CatalogLoadClaim? =
+        _state.tryUpdateReady(default = null) { current ->
+            val mayRefreshMetadata = current.allowsCatalogMetadataRefresh()
+            when {
+                current.catalog.isNotEmpty() && !current.catalogIsCached -> {
+                    current to null
+                }
+
+                !mayRefreshMetadata && current.catalog.isNotEmpty() -> {
+                    current.copy(lastOutcome = "Showing cached candidate metadata until the running task finishes.") to null
+                }
+
+                else -> {
+                    current.copy(isCatalogLoading = true) to
+                        CatalogLoadClaim(snapshot = current, refreshMetadata = mayRefreshMetadata)
+                }
+            }
+        }
+
+    private fun ZephyrUiState.Ready.allowsCatalogMetadataRefresh(): Boolean =
+        operations.state.value.liveOperationIds
+            .isEmpty() &&
+            liveOperationIds.isEmpty() &&
+            pendingTransaction == null &&
+            !transactionPreviewLoading &&
+            viewModelBusyTokens.isEmpty()
 
     private fun loadDetail(
         candidate: String,
@@ -2161,6 +2209,11 @@ internal sealed interface LocalOnlyAuditMode {
 private data class SubmissionClaim(
     val previewGeneration: Long,
     val auditGeneration: Long,
+)
+
+private data class CatalogLoadClaim(
+    val snapshot: ZephyrUiState.Ready,
+    val refreshMetadata: Boolean,
 )
 
 private data class LocalOnlyAuditPlan(

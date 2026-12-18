@@ -377,7 +377,7 @@ Every SDKMAN mutation is reviewed before execution:
 ### SDKMAN maintenance
 
 - **Refresh** — reloads the local filesystem state.
-- **Metadata** — runs `sdk update` to refresh the remote candidate catalog. Runs automatically before the first Browse load.
+- **Metadata** — runs `sdk update` to refresh the remote candidate catalog. Runs automatically before the first Browse load, at most once per load and only while no task is running or under review; otherwise Browse shows cached metadata and refreshes on the next idle visit.
 - **Check Updates** — runs `sdk selfupdate` after a confirmation dialog. SDKMAN may update itself if a new version is available.
 
 ### Connectivity awareness
