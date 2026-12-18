@@ -3,6 +3,7 @@ package com.worxbend.zephyr.viewmodel
 import com.worxbend.zephyr.application.operation.OperationAdmission
 import com.worxbend.zephyr.application.operation.OperationCoordinator
 import com.worxbend.zephyr.application.operation.OperationReview
+import com.worxbend.zephyr.busyLabel
 import com.worxbend.zephyr.data.ActivityStore
 import com.worxbend.zephyr.data.CandidateMetadataCache
 import com.worxbend.zephyr.data.CommandSatisfaction
@@ -77,6 +78,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1568,6 +1570,171 @@ class ZephyrViewModelTest {
             viewModel.close()
         }
     }
+
+    @Test
+    fun protectionToggleDuringALiveTaskReportsThatNothingChanged() =
+        runTest {
+            val installStarted = CompletableDeferred<Unit>()
+            val installGate = CompletableDeferred<Unit>()
+            val repository = FakeSdkmanRepository(installStarted = installStarted, installGate = installGate)
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                vm.install("java", "21-tem")
+                runCurrent()
+                installStarted.await()
+                assertTrue(assertIs<ZephyrUiState.Ready>(vm.state.value).liveOperationIds.isNotEmpty())
+
+                vm.setVersionProtected("java", "17", true)
+                runCurrent()
+
+                val refused = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertTrue(
+                    refused.errorMessage.orEmpty().contains("protection for java 17 was not changed"),
+                    "A refused protection toggle must explain itself, got: ${refused.errorMessage}",
+                )
+                assertEquals(0, repository.setVersionProtectedCalls)
+                assertTrue(refused.protectedVersions.isEmpty())
+            } finally {
+                installGate.complete(Unit)
+                runCurrent()
+                vm.close()
+            }
+        }
+
+    @Test
+    fun protectionToggleWhileARefreshOwnsTheOperationMutexReportsThatNothingChanged() =
+        runTest {
+            val refreshStarted = CompletableDeferred<Unit>()
+            val refreshGate = CompletableDeferred<Unit>()
+            val repository = FakeSdkmanRepository(refreshStarted = refreshStarted, refreshGate = refreshGate)
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                vm.refreshInstalled()
+                runCurrent()
+                refreshStarted.await()
+
+                vm.setVersionProtected("gradle", "8.14", false)
+                runCurrent()
+
+                assertTrue(
+                    assertIs<ZephyrUiState.Ready>(vm.state.value)
+                        .errorMessage
+                        .orEmpty()
+                        .contains("protection for gradle 8.14 was not changed"),
+                )
+                assertEquals(0, repository.setVersionProtectedCalls)
+            } finally {
+                refreshGate.complete(Unit)
+                runCurrent()
+                vm.close()
+            }
+        }
+
+    @Test
+    fun reviewingAnotherTaskWhileOneRunsIsRefusedImmediatelyWithoutReconciliation() =
+        runTest {
+            val transaction = SdkmanTransaction.Install("gradle", "8.14")
+            val interrupted =
+                OperationJournalEntry(
+                    id = 61L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 1L,
+                    status = OperationStatus.Interrupted,
+                    steps = listOf(OperationStep(0, transaction.commands.single(), OperationStepStatus.Interrupted)),
+                )
+            val installStarted = CompletableDeferred<Unit>()
+            val installGate = CompletableDeferred<Unit>()
+            val repository =
+                FakeSdkmanRepository(
+                    installStarted = installStarted,
+                    installGate = installGate,
+                    commandSatisfaction = mapOf(transaction.commands.single() to CommandSatisfaction.Unsatisfied),
+                )
+            val vm =
+                ZephyrViewModel(
+                    repository = repository,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    operationStore = InMemoryOperationStore(listOf(interrupted)),
+                )
+            runCurrent()
+            try {
+                vm.install("java", "21-tem")
+                runCurrent()
+                installStarted.await()
+                val liveIds = assertIs<ZephyrUiState.Ready>(vm.state.value).liveOperationIds
+                assertTrue(liveIds.isNotEmpty())
+                assertFalse(interrupted.id in liveIds)
+
+                vm.requestResumeOperation(interrupted.id)
+
+                assertEquals(
+                    "Wait for the running task to finish before reviewing another task.",
+                    assertIs<ZephyrUiState.Ready>(vm.state.value).errorMessage,
+                    "The refusal must be published synchronously instead of after the live task finishes",
+                )
+                installGate.complete(Unit)
+                runCurrent()
+
+                assertEquals(0, repository.commandSatisfactionCalls)
+                assertEquals(null, assertIs<ZephyrUiState.Ready>(vm.state.value).pendingTransaction)
+            } finally {
+                installGate.complete(Unit)
+                runCurrent()
+                vm.close()
+            }
+        }
+
+    @Test
+    fun submissionAdmissionIsBusyWithoutClaimingADiskImpactPreview() =
+        runTest {
+            val saveStarted = CompletableDeferred<Unit>()
+            val saveGate = CompletableDeferred<Unit>()
+            val store =
+                object : OperationStore {
+                    var entries = emptyList<OperationJournalEntry>()
+
+                    override suspend fun load(): List<OperationJournalEntry> = entries
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        saveStarted.complete(Unit)
+                        saveGate.await()
+                        this.entries = entries
+                    }
+                }
+            val vm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    operationStore = store,
+                )
+            runCurrent()
+            try {
+                val admission = assertNotNull(vm.install("gradle", "8.14"))
+                runCurrent()
+                saveStarted.await()
+                assertFalse(admission.isCompleted, "Admission must still be pending")
+
+                val admitting = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertFalse(admitting.transactionPreviewLoading)
+                assertTrue(admitting.isRefreshing)
+                assertEquals("Refreshing SDKMAN state", admitting.busyLabel())
+
+                vm.scanLocalOnly()
+                runCurrent()
+                assertEquals(null, assertIs<ZephyrUiState.Ready>(vm.state.value).errorMessage)
+
+                saveGate.complete(Unit)
+                runCurrent()
+                assertIs<OperationAdmission.Accepted>(admission.await())
+                assertFalse(assertIs<ZephyrUiState.Ready>(vm.state.value).transactionPreviewLoading)
+            } finally {
+                saveGate.complete(Unit)
+                runCurrent()
+                vm.close()
+            }
+        }
 
     @Test
     fun offlinePreflightBlocksNetworkTransactionsButAllowsLocalOnes() {
@@ -4449,6 +4616,9 @@ private class FakeSdkmanRepository(
     val storageInventoryCalls: Int
         get() = storageInventoryCallsCounter.get()
     private val protected: MutableSet<ProtectedVersion> = ConcurrentHashMap.newKeySet()
+    private val setVersionProtectedCallsCounter = AtomicInteger()
+    val setVersionProtectedCalls: Int
+        get() = setVersionProtectedCallsCounter.get()
     private val detailCallsCounter = AtomicInteger()
 
     override suspend fun detect(): SdkmanStatus = SdkmanStatus(isInstalled = true, home = "/tmp/sdkman")
@@ -4530,6 +4700,7 @@ private class FakeSdkmanRepository(
         version: String,
         protected: Boolean,
     ): CommandOutcome {
+        setVersionProtectedCallsCounter.incrementAndGet()
         val target = ProtectedVersion(candidate, version)
         if (protected) this.protected += target else this.protected -= target
         return CommandOutcome(true, if (protected) "Protected" else "Unprotected")

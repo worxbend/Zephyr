@@ -781,6 +781,15 @@ class ZephyrViewModel(
 
     fun requestResumeOperation(entryId: Long) {
         if (!workScope.isActive) return
+        val live = operations.state.value.liveOperationIds
+        // A live owner keeps the coordinator lifecycle until it finishes; reviewing another task would wait silently.
+        // The live entry itself falls through so the coordinator still reports Busy for it.
+        if (entryId !in live && live.isNotEmpty()) {
+            _state.updateReady {
+                it.copy(errorMessage = "Wait for the running task to finish before reviewing another task.")
+            }
+            return
+        }
         val generation = resumeReviewSlot.nextGeneration()
         val job =
             workScope.launch(start = CoroutineStart.LAZY) {
@@ -899,10 +908,12 @@ class ZephyrViewModel(
                 } else {
                     val previewGeneration = ready.transactionPreviewGeneration + 1L
                     val auditInvalidated = ready.invalidateLocalOnlyAudit()
+                    // The busy token marks admission. The generation bump supersedes any disk-impact preview,
+                    // so the preview flag is cleared rather than reused as an admission label.
                     auditInvalidated
                         .withDerivedRefreshing(busyTokens = ready.viewModelBusyTokens + submissionToken)
                         .copy(
-                            transactionPreviewLoading = true,
+                            transactionPreviewLoading = false,
                             transactionPreviewGeneration = previewGeneration,
                             errorMessage = null,
                         ) to
@@ -1072,6 +1083,15 @@ class ZephyrViewModel(
                     )
                 }
             },
+            onRefused = {
+                _state.updateReady {
+                    it.copy(
+                        errorMessage =
+                            "Another task is running; protection for $candidate $version was not changed. " +
+                                "Try again when it finishes.",
+                    )
+                }
+            },
         )
     }
 
@@ -1145,13 +1165,19 @@ class ZephyrViewModel(
         }
     }
 
+    /** [onRefused] runs when another operation owns the mutex or keeps the UI busy; omit it to stay first-wins and silent. */
     private fun <T> runBusyRefresh(
         failurePrefix: String,
         load: suspend () -> T,
         onSuccess: (T) -> Unit,
+        onRefused: (() -> Unit)? = null,
     ) {
-        launchOperation { onAfterUnlock ->
-            val token = beginRefresh() ?: return@launchOperation
+        launchOperation(onRefused = onRefused) { onAfterUnlock ->
+            val token =
+                beginRefresh() ?: run {
+                    onRefused?.invoke()
+                    return@launchOperation
+                }
             onAfterUnlock { releaseBusyToken(token) }
             runCatchingCancellable { load() }
                 .onSuccess { result -> onSuccess(result) }
@@ -1802,9 +1828,15 @@ class ZephyrViewModel(
             isRefreshing = busyTokens.isNotEmpty() || liveOperationIds.isNotEmpty(),
         )
 
-    private fun launchOperation(block: suspend (onAfterUnlock: (() -> Unit) -> Unit) -> Unit) {
+    private fun launchOperation(
+        onRefused: (() -> Unit)? = null,
+        block: suspend (onAfterUnlock: (() -> Unit) -> Unit) -> Unit,
+    ) {
         workScope.launch {
-            if (!operationMutex.tryLock()) return@launch
+            if (!operationMutex.tryLock()) {
+                onRefused?.invoke()
+                return@launch
+            }
             var afterUnlock: (() -> Unit)? = null
             try {
                 try {
