@@ -41,7 +41,6 @@ import com.worxbend.zephyr.data.OperationStore
 import com.worxbend.zephyr.data.ProxyConfiguration
 import com.worxbend.zephyr.data.SdkmanHomeSelectionResult
 import com.worxbend.zephyr.data.SdkmanRcDocument
-import com.worxbend.zephyr.data.SdkmanRepository
 import com.worxbend.zephyr.data.SnapshotCandidate
 import com.worxbend.zephyr.data.TerminalLaunchResult
 import com.worxbend.zephyr.data.TerminalLauncher
@@ -112,14 +111,21 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
 class HermeticFeatureRoutesTest {
+    private val repositoryCalls = RepositoryCallLog()
+
+    @AfterTest
+    fun repositoryDoublesReceiveOnlyExpectedCalls() {
+        assertEquals(emptyList(), repositoryCalls.unexpectedCalls)
+    }
+
     @Test
     fun actualSettingsRouteLoadsMemoryPortsAndImportsPreferences() =
         runDesktopComposeUiTest(width = 1000, height = 900) {
@@ -1576,11 +1582,8 @@ class HermeticFeatureRoutesTest {
                     }
                 }
             val repository =
-                Proxy.newProxyInstance(
-                    SdkmanRepository::class.java.classLoader,
-                    arrayOf(SdkmanRepository::class.java),
-                ) { _, method, args ->
-                    when (method.name) {
+                repositoryCalls.repository { method, args ->
+                    when (method) {
                         "detect" -> {
                             SdkmanStatus(true, "memory-home")
                         }
@@ -1626,10 +1629,10 @@ class HermeticFeatureRoutesTest {
                         }
 
                         else -> {
-                            error("Unexpected repository call: ${method.name}")
+                            repositoryCalls.reject(method)
                         }
                     }
-                } as SdkmanRepository
+                }
             val viewModel =
                 ZephyrViewModel(
                     repository = repository,
@@ -2419,16 +2422,9 @@ class HermeticFeatureRoutesTest {
 
     private fun idleViewModel(): ZephyrViewModel {
         val repository =
-            Proxy.newProxyInstance(
-                SdkmanRepository::class.java.classLoader,
-                arrayOf(SdkmanRepository::class.java),
-            ) { _, method, _ ->
-                if (method.name == "detect") {
-                    SdkmanStatus(true, "memory-home")
-                } else {
-                    error("Unexpected repository call: ${method.name}")
-                }
-            } as SdkmanRepository
+            repositoryCalls.repository { method, _ ->
+                if (method == "detect") SdkmanStatus(true, "memory-home") else repositoryCalls.reject(method)
+            }
         return ZephyrViewModel(repository, StandardTestDispatcher())
     }
 

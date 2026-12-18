@@ -356,15 +356,15 @@ class SiteBuildTest(unittest.TestCase):
             self.assertIn("Site build failed:", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
-            bad_target = tmp_path / "target"
-            bad_target.mkdir()
-            bad_output = tmp_path / "symlink-output"
-            bad_output.symlink_to(bad_target, target_is_directory=True)
+            # Out-of-repository output, placed beside the checkout because Gradle puts TMPDIR inside build/.
+            # Symlinked output is covered by test_output_rejects_symlinked_build_root_and_nested_aliases.
+            outside_output = ROOT.parent / f"{ROOT.name}-outside-repository" / "site"
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
-                code = main(["--release-json", str(ROOT / "site/release.json"), "--output", str(bad_output)])
+                code = main(["--release-json", str(ROOT / "site/release.json"), "--output", str(outside_output)])
             self.assertEqual(code, 2)
             self.assertIn("Site build failed:", stderr.getvalue())
+            self.assertIn("subdirectory of the repository build directory", stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
 
 

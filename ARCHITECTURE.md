@@ -182,9 +182,10 @@ SDKMAN/JVM services. Their Gradle scratch roots are
 `build/architecture-tests/scratch`, `build/site-builder-tests/scratch`, and
 `build/dependency-audit-tests/scratch`.
 
-`shared` JVM tests redirect Java preferences to `shared/build/test-preferences/<task>`
-and both `java.io.tmpdir` and `TMPDIR` to `shared/build/test-fixtures/<task>`
-(`jvmTest` for the shared suite). These roots are internal task inputs, so cache
+`shared` and `desktopApp` JVM tests redirect Java preferences to
+`<module>/build/test-preferences/<task>` and both `java.io.tmpdir` and `TMPDIR` to
+`<module>/build/test-fixtures/<task>` (`jvmTest` for the shared suite, `test` for
+the desktop suite). These roots are internal task inputs, so cache
 keys stay relocatable. A caller need not supply an ambient `TMPDIR`: jvmTest
 `JvmTestFixtures.kt` resolves scratch directories as `TMPDIR`, `RUNNER_TEMP`,
 then `java.io.tmpdir`, so IDE and Gradle runs agree. Explicit shell/process
@@ -194,6 +195,10 @@ properties do not sandbox arbitrary scripts or Secret Service calls. Retain
 warnings-as-errors, strict dependency verification, CodeQL and separate native
 packaging gates. Application race tests use injected dispatchers and
 `kotlinx-coroutines-test`/suspension gates, not elapsed-time guesses.
+View models turn repository failures into UI state, so the runtime and reflective
+repository doubles (`AppRuntimeTest`, `MainRuntimeTest`, jvmTest
+`RepositoryCallLog.kt`) record each unexpected call before failing, and tests
+assert that record stays empty.
 
 ## Formatting, coverage and dependency analysis
 

@@ -38,6 +38,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -64,7 +65,8 @@ class AppRuntimeTest {
                     },
                     dispatcher,
                 )
-            val viewModel = ZephyrViewModel(missingRepository(), dispatcher)
+            val repository = missingRepository()
+            val viewModel = ZephyrViewModel(repository, dispatcher)
             val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
             val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies)
             runCurrent()
@@ -76,6 +78,7 @@ class AppRuntimeTest {
             assertIs<SettingsCloseResult.Saved>(runtime.requestClose(retry = true))
             assertEquals(ThemePreference.Dark, saved.themePreference)
             assertEquals(true, runtime.isClosed)
+            assertEquals(emptyList(), repository.unexpectedCalls)
         }
 
     @Test
@@ -94,7 +97,8 @@ class AppRuntimeTest {
                     },
                     dispatcher,
                 )
-            val viewModel = ZephyrViewModel(missingRepository(), dispatcher)
+            val repository = missingRepository()
+            val viewModel = ZephyrViewModel(repository, dispatcher)
             val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
             val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies)
             runCurrent()
@@ -109,6 +113,7 @@ class AppRuntimeTest {
             gate.complete(Unit)
             runCurrent()
             assertIs<SettingsCloseResult.Saved>(runtime.requestClose())
+            assertEquals(emptyList(), repository.unexpectedCalls)
         }
 
     @Test
@@ -127,7 +132,8 @@ class AppRuntimeTest {
                     },
                     dispatcher,
                 )
-            val viewModel = ZephyrViewModel(missingRepository(), dispatcher)
+            val repository = missingRepository()
+            val viewModel = ZephyrViewModel(repository, dispatcher)
             val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
             val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies)
             runCurrent()
@@ -137,6 +143,7 @@ class AppRuntimeTest {
             assertIs<SettingsCloseResult.Saved>(runtime.requestClose(retry = true))
             assertEquals(savesAfterClose, saveCalls)
             assertEquals(true, runtime.isClosed)
+            assertEquals(emptyList(), repository.unexpectedCalls)
         }
 
     @Test
@@ -152,7 +159,8 @@ class AppRuntimeTest {
                     },
                     dispatcher,
                 )
-            val viewModel = ZephyrViewModel(missingRepository(), dispatcher)
+            val repository = missingRepository()
+            val viewModel = ZephyrViewModel(repository, dispatcher)
             val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
             val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies)
             runCurrent()
@@ -160,6 +168,7 @@ class AppRuntimeTest {
             runtime.closeBestEffort()
             runCurrent()
             assertFalse(runtime.isClosed)
+            assertEquals(emptyList(), repository.unexpectedCalls)
         }
 
     @Test
@@ -181,9 +190,10 @@ class AppRuntimeTest {
 
                     override suspend fun save(entries: List<OperationJournalEntry>) = error("ledger write denied")
                 }
+            val failedRepository = missingRepository()
             val failedViewModel =
                 ZephyrViewModel(
-                    repository = missingRepository(),
+                    repository = failedRepository,
                     dispatcher = dispatcher,
                     operationStore = failingOperationStore,
                 )
@@ -215,9 +225,10 @@ class AppRuntimeTest {
                         awaitCancellation()
                     }
                 }
+            val hangingRepository = installedRepository()
             val hangingViewModel =
                 ZephyrViewModel(
-                    repository = installedRepository(),
+                    repository = hangingRepository,
                     dispatcher = dispatcher,
                     operationStore = hangingOperationStore,
                 )
@@ -234,6 +245,8 @@ class AppRuntimeTest {
                     assertIs<SettingsCloseResult.Saved>(close.await())
                 }
             assertTrue(timeoutOutput.contains("timed out"))
+            assertEquals(emptyList(), failedRepository.unexpectedCalls)
+            assertEquals(emptyList(), hangingRepository.unexpectedCalls)
         }
 
     private suspend inline fun captureStderr(block: suspend () -> Unit): String {
@@ -248,9 +261,9 @@ class AppRuntimeTest {
         }
     }
 
-    private fun installedRepository(): SdkmanRepository = StartupOnlySdkmanRepository(installed = true)
+    private fun installedRepository() = StartupOnlySdkmanRepository(installed = true)
 
-    private fun missingRepository(): SdkmanRepository = StartupOnlySdkmanRepository(installed = false)
+    private fun missingRepository() = StartupOnlySdkmanRepository(installed = false)
 
     private val silentNotifications =
         object : DesktopNotificationService {
@@ -264,10 +277,14 @@ class AppRuntimeTest {
 /**
  * Typed SDKMAN double answering only the startup reads the runtime performs. A missing installation is only
  * detected; every other call, including mutations, fails loudly so unexpected repository traffic surfaces.
+ * The view model turns repository failures into UI state, so each such call is also recorded in
+ * [unexpectedCalls] for the test to assert on.
  */
 private class StartupOnlySdkmanRepository(
     private val installed: Boolean,
 ) : SdkmanRepository {
+    val unexpectedCalls = CopyOnWriteArrayList<String>()
+
     override suspend fun detect(): SdkmanStatus =
         if (installed) SdkmanStatus(true, "/tmp/sdkman") else SdkmanStatus(false, null, reason = "Memory-only missing SDKMAN")
 
@@ -331,5 +348,8 @@ private class StartupOnlySdkmanRepository(
         answer: () -> T,
     ): T = if (installed) answer() else unexpected(call)
 
-    private fun unexpected(call: String): Nothing = error("Unexpected repository call: $call")
+    private fun unexpected(call: String): Nothing {
+        unexpectedCalls += call
+        error("Unexpected repository call: $call")
+    }
 }

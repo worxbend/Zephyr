@@ -60,7 +60,6 @@ import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.actions.ZephyrActionIds
 import com.worxbend.zephyr.actions.ZephyrActionRequest
 import com.worxbend.zephyr.data.BrowserLauncher
-import com.worxbend.zephyr.data.SdkmanRepository
 import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
 import com.worxbend.zephyr.domain.BatchItemStatus
@@ -91,9 +90,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import java.lang.reflect.Proxy
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -103,6 +102,13 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
 class ZephyrShellUiTest {
+    private val repositoryCalls = RepositoryCallLog()
+
+    @AfterTest
+    fun repositoryDoublesReceiveOnlyExpectedCalls() {
+        assertEquals(emptyList(), repositoryCalls.unexpectedCalls)
+    }
+
     @Test
     fun sidebarResizeHandleSupportsConsecutiveDragsWithoutStaleState() =
         runDesktopComposeUiTest(width = 1280, height = 820) {
@@ -1454,11 +1460,8 @@ class ZephyrShellUiTest {
 
     private fun readyViewModel(): ZephyrViewModel {
         val repository =
-            Proxy.newProxyInstance(
-                SdkmanRepository::class.java.classLoader,
-                arrayOf(SdkmanRepository::class.java),
-            ) { _, method, _ ->
-                when (method.name) {
+            repositoryCalls.repository { method, _ ->
+                when (method) {
                     "detect" -> SdkmanStatus(true, "memory-home")
                     "cliVersion" -> "5.18.2"
                     "installedCandidates" -> emptyList<Any>()
@@ -1468,24 +1471,17 @@ class ZephyrShellUiTest {
                     "integrityChecks" -> emptyList<Any>()
                     "protectedVersions" -> emptySet<Any>()
                     "estimateDiskImpact" -> DiskImpactEstimate(DiskImpactKind.None, null, null, EstimateConfidence.Exact, "No disk change")
-                    else -> error("Unexpected repository call: ${method.name}")
+                    else -> repositoryCalls.reject(method)
                 }
-            } as SdkmanRepository
+            }
         return ZephyrViewModel(repository, UnconfinedTestDispatcher())
     }
 
     private fun idleViewModel(): ZephyrViewModel {
         val repository =
-            Proxy.newProxyInstance(
-                SdkmanRepository::class.java.classLoader,
-                arrayOf(SdkmanRepository::class.java),
-            ) { _, method, _ ->
-                if (method.name == "detect") {
-                    SdkmanStatus(true, "memory-home")
-                } else {
-                    error("Unexpected repository call: ${method.name}")
-                }
-            } as SdkmanRepository
+            repositoryCalls.repository { method, _ ->
+                if (method == "detect") SdkmanStatus(true, "memory-home") else repositoryCalls.reject(method)
+            }
         return ZephyrViewModel(repository, StandardTestDispatcher())
     }
 }

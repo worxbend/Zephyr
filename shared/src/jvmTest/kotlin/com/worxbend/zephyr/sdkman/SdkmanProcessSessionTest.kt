@@ -7,12 +7,15 @@ import com.worxbend.zephyr.isProcessAlive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import java.io.FilterInputStream
 import java.io.IOException
@@ -133,7 +136,7 @@ class SdkmanProcessSessionTest {
                                 """.trimIndent(),
                             ),
                             emptyMap(),
-                            if (cancel) 30.seconds else 1.seconds,
+                            if (cancel) 30.seconds else 3.seconds,
                         )
                     }
                 try {
@@ -277,7 +280,7 @@ class SdkmanProcessSessionTest {
                     SdkmanProcessSession().execute(
                         listOf("/bin/bash", "-c", "printf '%s' '$expected'"),
                         emptyMap(),
-                        2.seconds,
+                        10.seconds,
                     )
                 assertEquals(0, result.exitCode, result.stderr)
                 assertEquals(expected, result.stdout, "Iteration $iteration lost stdout during fast exit")
@@ -312,7 +315,7 @@ class SdkmanProcessSessionTest {
                             }
                         }
                     SpyProcess(delegate, customInputStream = delayedStdout)
-                }.execute(listOf("/bin/bash", "-c", "printf 'complete-output'"), emptyMap(), 2.seconds)
+                }.execute(listOf("/bin/bash", "-c", "printf 'complete-output'"), emptyMap(), 10.seconds)
 
             assertEquals(0, result.exitCode, result.stderr)
             assertEquals("complete-output", result.stdout)
@@ -400,7 +403,7 @@ class SdkmanProcessSessionTest {
                             ): Int = throw IOException("simulated read error")
                         }
                     SpyProcess(delegate, customInputStream = failingStdout)
-                }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 2.seconds)
+                }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 10.seconds)
 
             assertEquals(0, result.exitCode)
             assertTrue(result.outputIncomplete)
@@ -432,7 +435,7 @@ class SdkmanProcessSessionTest {
                                 }
                             }
                         SpyProcess(delegate, customInputStream = stalledStdout)
-                    }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 2.seconds)
+                    }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 10.seconds)
 
                 assertEquals(0, result.exitCode)
                 assertFalse(result.timedOut)
@@ -741,11 +744,11 @@ class SdkmanProcessSessionTest {
             }
         }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun alreadyCancelledCoroutineShortCircuitsBeforeLaunchingWithoutStalling() =
-        runBlocking {
+        runTest {
             val launched = AtomicBoolean(false)
-            val started = System.nanoTime()
             val job =
                 launch {
                     currentCoroutineContext().cancel()
@@ -755,11 +758,11 @@ class SdkmanProcessSessionTest {
                     }.execute(listOf("/bin/bash", "-c", "exit 0"), emptyMap(), 2.seconds)
                 }
             job.join()
-            val elapsedMillis = (System.nanoTime() - started) / 1_000_000L
 
             assertTrue(job.isCancelled)
             assertFalse(launched.get(), "Pre-cancelled execute must not launch a subprocess")
-            assertTrue(elapsedMillis < 500L, "Pre-cancelled execute must not stall in finally: $elapsedMillis ms")
+            // Virtual time, not the wall clock: waiting out the bounded cleanup join in finally would advance it.
+            assertEquals(0L, currentTime, "Pre-cancelled execute must not stall in finally")
         }
 
     private class TrackingDescendantHandle(

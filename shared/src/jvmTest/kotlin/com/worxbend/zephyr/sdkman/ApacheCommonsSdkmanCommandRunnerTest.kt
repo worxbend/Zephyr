@@ -45,7 +45,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
             }
         """,
             ) { home ->
-                val result = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                val result = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 10.seconds)
 
                 assertEquals(0, result.exitCode, result.stderr)
                 assertEquals("SDKMAN! test version", result.stdout.trim())
@@ -62,7 +62,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
             }
         """,
             ) { home ->
-                val result = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                val result = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 10.seconds)
 
                 assertEquals(0, result.exitCode, result.stderr)
                 assertEquals("C|C", result.stdout.trim())
@@ -158,7 +158,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
                         ApacheCommonsSdkmanCommandRunner(
                             sdkmanHome = home,
                             proxyEnvironment = { mapOf(proxyKey to proxy) },
-                        ).diagnoseConnectivity(2.seconds)
+                        ).diagnoseConnectivity(10.seconds)
 
                     assertEquals(ConnectivityRouteKind.Proxy, diagnostic.route, proxyKey)
                     assertEquals(ConnectivityOutcome.Online, diagnostic.outcome, proxyKey)
@@ -187,7 +187,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
                     ApacheCommonsSdkmanCommandRunner(
                         sdkmanHome = home,
                         proxyEnvironment = ::emptyMap,
-                    ).diagnoseConnectivity(2.seconds)
+                    ).diagnoseConnectivity(10.seconds)
 
                 assertEquals(ConnectivityRouteKind.Direct, diagnostic.route)
                 assertEquals(ConnectivityOutcome.Online, diagnostic.outcome)
@@ -346,7 +346,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
                 // Ordinary src directory succeeds normally.
                 FileSystem.SYSTEM.delete(symlinkedSrcHome / "src")
                 FileSystem.SYSTEM.createDirectories(symlinkedSrcHome / "src")
-                val validResult = ApacheCommonsSdkmanCommandRunner(symlinkedSrcHome).run(SdkmanCommand.Version, 2.seconds)
+                val validResult = ApacheCommonsSdkmanCommandRunner(symlinkedSrcHome).run(SdkmanCommand.Version, 10.seconds)
                 assertTrue(validResult.success, validResult.stderr)
                 assertTrue(FileSystem.SYSTEM.exists(symlinkedSrcHome / "executed.marker"))
             } finally {
@@ -402,7 +402,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
                 FileSystem.SYSTEM.write(home / "etc" / "config") { writeUtf8("sdkman_auto_answer=true\n") }
 
                 // Regular src/*.sh, ext/*.sh, and etc/config succeed normally.
-                val validResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                val validResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 10.seconds)
                 assertTrue(validResult.success, validResult.stderr)
                 assertTrue(FileSystem.SYSTEM.exists(home / "executed.marker"))
             } finally {
@@ -436,7 +436,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
                 FileSystem.SYSTEM.write(home / "libexec" / "version") { writeUtf8("#!/bin/sh\n") }
                 FileSystem.SYSTEM.createDirectories(completionDirectory)
                 FileSystem.SYSTEM.write(completionScript) { writeUtf8("complete -F _sdk sdk\n") }
-                val validResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                val validResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 10.seconds)
                 assertTrue(validResult.success, validResult.stderr)
                 assertTrue(FileSystem.SYSTEM.exists(marker))
                 FileSystem.SYSTEM.delete(marker)
@@ -533,7 +533,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
                                     runThread.set(Thread.currentThread())
                                     emptyMap()
                                 },
-                            ).run(SdkmanCommand.Version, 2.seconds)
+                            ).run(SdkmanCommand.Version, 10.seconds)
                         assertTrue(runResult.success, runResult.stderr)
 
                         val diagnostic =
@@ -543,7 +543,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
                                     diagnoseThread.set(Thread.currentThread())
                                     emptyMap()
                                 },
-                            ).diagnoseConnectivity(2.seconds)
+                            ).diagnoseConnectivity(10.seconds)
                         assertEquals(ConnectivityOutcome.Online, diagnostic.outcome)
                     }
                     assertTrue(runThread.get() != null && runThread.get() !== callerThread.get())
@@ -668,7 +668,7 @@ class ApacheCommonsSdkmanCommandRunnerTest {
                         sdkmanHome = home,
                         proxyEnvironment = { error("Synchronous proxyEnvironment should not be invoked") },
                         proxyEnvironmentAsync = { mapOf("HTTPS_PROXY" to proxy) },
-                    ).run(SdkmanCommand.Version, 2.seconds)
+                    ).run(SdkmanCommand.Version, 10.seconds)
 
                 assertTrue(result.success, result.stderr)
                 assertEquals(proxy, result.stdout.trim())

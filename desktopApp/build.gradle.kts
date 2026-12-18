@@ -1,3 +1,4 @@
+import org.gradle.process.CommandLineArgumentProvider
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
 plugins {
@@ -21,6 +22,35 @@ dependencies {
     implementation(libs.compose.uiToolingPreview)
 
     testImplementation(libs.kotlin.test)
+}
+
+/**
+ * Points a test JVM's preference tree and temporary directory at task-owned scratch roots. The roots are
+ * internal: their absolute location never affects results, so build-cache keys stay relocatable.
+ */
+class DesktopTestScratchArguments(
+    @get:Internal val fixtureRoot: Provider<Directory>,
+    @get:Internal val preferencesRoot: Provider<Directory>,
+) : CommandLineArgumentProvider {
+    override fun asArguments(): Iterable<String> =
+        listOf(
+            "-Djava.util.prefs.userRoot=${preferencesRoot.get().asFile.absolutePath}",
+            "-Djava.io.tmpdir=${fixtureRoot.get().asFile.absolutePath}",
+        )
+}
+
+// Tests must never consult or mutate the developer's ambient preference tree.
+tasks.withType<Test>().configureEach {
+    val fixtureRoot = layout.buildDirectory.dir("test-fixtures/$name")
+    val preferencesRoot = layout.buildDirectory.dir("test-preferences/$name")
+    jvmArgumentProviders.add(DesktopTestScratchArguments(fixtureRoot, preferencesRoot))
+    doFirst {
+        val fixtures = fixtureRoot.get().asFile
+        val preferences = preferencesRoot.get().asFile
+        fixtures.mkdirs()
+        preferences.mkdirs()
+        environment("TMPDIR", fixtures.absolutePath)
+    }
 }
 
 compose.desktop {

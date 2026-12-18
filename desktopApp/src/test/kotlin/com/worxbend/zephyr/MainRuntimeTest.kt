@@ -50,10 +50,13 @@ import com.worxbend.zephyr.settings.PortablePreferences
 import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import com.worxbend.zephyr.settings.SettingsCloseResult
 import com.worxbend.zephyr.settings.ThemePreference
+import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -63,6 +66,11 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 class MainRuntimeTest {
+    @BeforeTest
+    fun clearUnexpectedPortCalls() {
+        unexpectedPortCalls.clear()
+    }
+
     @Test
     fun createRuntimeWiresInjectedAdaptersIntoOneOwnedRuntime() =
         runBlocking {
@@ -76,10 +84,15 @@ class MainRuntimeTest {
                 withTimeout(10.seconds) {
                     sdkman.detected.await()
                     runtime.settings.state.first { it.themePreference == ThemePreference.Dark }
+                    assertEquals(
+                        ZephyrUiState.SdkmanMissing("Memory-only missing SDKMAN"),
+                        runtime.viewModel.state.first { it !is ZephyrUiState.Loading },
+                    )
                 }
                 // Shutdown joins the policies, view model and settings store the runtime was assembled with.
                 assertIs<SettingsCloseResult.Saved>(runtime.requestClose())
                 assertTrue(runtime.isClosed)
+                assertEquals(emptyList(), unexpectedPortCalls)
             } finally {
                 if (!runtime.isClosed) runtime.closeBestEffort()
             }
@@ -295,4 +308,15 @@ private fun unusedServices() =
             },
     )
 
-private fun unused(): Nothing = error("Runtime assembly must not use this port")
+/**
+ * Stack traces of calls to [unused]; each names the port method. The view model turns repository failures into
+ * UI state, so a throwing port alone cannot fail a test: the list is cleared before each test, and runtime tests
+ * assert it stays empty.
+ */
+private val unexpectedPortCalls = CopyOnWriteArrayList<String>()
+
+private fun unused(): Nothing {
+    val failure = IllegalStateException("Runtime assembly must not use this port")
+    unexpectedPortCalls += failure.stackTraceToString()
+    throw failure
+}
