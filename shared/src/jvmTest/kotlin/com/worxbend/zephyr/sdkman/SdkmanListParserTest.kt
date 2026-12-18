@@ -4,9 +4,11 @@ import com.worxbend.zephyr.data.CandidateMetadataCache
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.RemoteAvailability
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -758,5 +760,104 @@ class SdkmanListParserTest {
 
         val roundTripped = parseCandidateCache(renderCandidateCache(CandidateMetadataCache(42L, catalog)))
         assertEquals(catalog.sortedBy { it.name }, roundTripped.items)
+    }
+
+    @Test
+    fun recognizesVersionSectionHeaderGrammarUpToLengthCap() {
+        val validAtLengthCap = "Available " + "j".repeat(256 - "Available  Versions".length) + " Versions"
+        val recognized =
+            listOf(
+                "Available Java Versions for Linux 64bit",
+                "Available Gradle Versions",
+                "available kotlin versions for darwin arm64",
+                "AVAILABLE Spring-Boot VERSIONS FOR linux/x86_64",
+                "Available\tJava \t Versions\tfor\tLinux",
+                "Available Java Versions Versions",
+                "Available Java versions for versions",
+                validAtLengthCap,
+            )
+        val rejected =
+            listOf(
+                "available versions",
+                "Available Java Versions.",
+                "Available Java Versions for Linux 64bit!",
+                "Available Java Versions for",
+                "Available Java Versions Linux",
+                "Available Java/Corretto Versions",
+                "Available Java Versions for Linux 64bit" + " x".repeat(110),
+                "Available " + "j".repeat(257 - "Available  Versions".length) + " Versions",
+            )
+
+        assertEquals(256, validAtLengthCap.length)
+        recognized.forEach { header -> assertTrue(recognizesVersionSectionHeader(header), "Expected header: $header") }
+        rejected.forEach { header -> assertFalse(recognizesVersionSectionHeader(header), "Unexpected header: $header") }
+    }
+
+    @Test
+    fun parsesLongVersionSectionHeaderCandidateOnSmallStackWithoutOverflow() {
+        val output = "available java" + " x".repeat(5_000) + " versions\n"
+
+        val report = runParserOnBoundedWorker(SMALL_STACK_BYTES) { SdkmanListParser.parseVersionsReport(output) }
+
+        assertEquals(VersionParseConfidence.Degraded, report.confidence)
+        assertTrue(SECTION_HEADER_NOT_RECOGNIZED in report.issues)
+    }
+
+    @Test
+    fun parsesCatalogTitleWithUnclosedParenthesesInLinearTime() {
+        val output = "(".repeat(200_000) + "\n${'$'} sdk install foo"
+
+        val catalog = runParserOnBoundedWorker { SdkmanListParser.parseCatalog(output, emptySet()) }
+
+        assertEquals(listOf("foo"), catalog.map { it.name })
+        assertNull(catalog.single().stableVersion)
+        assertEquals("Foo", catalog.single().displayName)
+    }
+
+    @Test
+    fun extractsStableVersionFromFirstNumericParenthesizedTitleValue() {
+        val expectedStableByName =
+            linkedMapOf(
+                "gradle" to ("Gradle (8.14) https://gradle.org" to "8.14"),
+                "empties" to ("() (x) (1.2.3)" to "1.2.3"),
+                "links" to ("Links (http://1.example) (2.0)" to "2.0"),
+                "nested" to ("Nested ((1.0) (2.0)" to "(1.0"),
+                "padded" to ("Padded ( 3.1 )" to "3.1"),
+                "unclosed" to ("Unclosed (1.0" to null),
+                "wordy" to ("Wordy (beta) (alpha)" to null),
+            )
+        val output =
+            expectedStableByName.entries.joinToString("\n---\n") { (name, headerAndStable) ->
+                "${headerAndStable.first}\n${'$'} sdk install $name"
+            }
+
+        val stableByName = SdkmanListParser.parseCatalog(output, emptySet()).associate { it.name to it.stableVersion }
+
+        assertEquals(expectedStableByName.mapValues { (_, headerAndStable) -> headerAndStable.second }, stableByName)
+    }
+
+    private fun recognizesVersionSectionHeader(line: String): Boolean =
+        SECTION_HEADER_NOT_RECOGNIZED !in SdkmanListParser.parseVersionsReport(line).issues
+
+    private fun <T : Any> runParserOnBoundedWorker(
+        stackSizeBytes: Long = 0L,
+        parse: () -> T,
+    ): T {
+        val result = AtomicReference<T>()
+        val failure = AtomicReference<Throwable>()
+        val worker = Thread(null, { result.set(parse()) }, "sdkman-parser-test", stackSizeBytes)
+        worker.isDaemon = true
+        worker.setUncaughtExceptionHandler { _, error -> failure.set(error) }
+        worker.start()
+        worker.join(PARSE_TIME_BOUND_MILLIS)
+        assertFalse(worker.isAlive, "Parsing did not finish within $PARSE_TIME_BOUND_MILLIS ms")
+        assertNull(failure.get(), "Parsing failed with ${failure.get()}")
+        return assertNotNull(result.get())
+    }
+
+    private companion object {
+        const val PARSE_TIME_BOUND_MILLIS = 10_000L
+        const val SMALL_STACK_BYTES = 512L * 1024L
+        const val SECTION_HEADER_NOT_RECOGNIZED = "Version section header was not recognized."
     }
 }

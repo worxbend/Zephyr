@@ -13,7 +13,6 @@ import com.worxbend.zephyr.domain.isValidSdkmanVersion
 object SdkmanListParser {
     private val installLine = Regex("""^\s*\$\s+sdk\s+install\s+([a-zA-Z0-9._-]+)\s*$""")
     private val url = Regex("""https?://\S+""")
-    private val parens = Regex("""\(([^)]+)\)""")
 
     fun parseCatalog(
         output: String,
@@ -50,10 +49,7 @@ object SdkmanListParser {
             val stable =
                 title
                     ?.let { line ->
-                        parens
-                            .findAll(line)
-                            .map { it.groupValues[1] }
-                            .firstOrNull { value -> value.any(Char::isDigit) && !value.startsWith("http") }
+                        firstParenthesizedValue(line) { value -> value.any(Char::isDigit) && !value.startsWith("http") }
                     }?.takeUnless(String::containsControlCharacters)
                     ?.trim()
                     ?.takeIf(String::isNotBlank)
@@ -108,6 +104,26 @@ object SdkmanListParser {
                     trimmed.startsWith("j-") ||
                     trimmed.startsWith("k-")
             }.dropLastWhile { it.trim().isBlank() }
+
+    /**
+     * Returns the first non-empty `(...)` body (up to the first following `)`) that [accept]s, scanning [line] once.
+     * Stops at the first `(` that has no later `)`, since no later pair can close either.
+     */
+    private fun firstParenthesizedValue(
+        line: String,
+        accept: (String) -> Boolean,
+    ): String? {
+        var from = 0
+        while (true) {
+            val open = line.indexOf('(', from)
+            if (open < 0) return null
+            val close = line.indexOf(')', open + 1)
+            if (close < 0) return null
+            val value = line.substring(open + 1, close)
+            if (value.isNotEmpty() && accept(value)) return value
+            from = close + 1
+        }
+    }
 
     fun parseVersions(output: String): List<CandidateVersion> = parseVersionsReport(output).versions
 
@@ -348,7 +364,42 @@ object SdkmanListParser {
             "only showing installed" in lowered
     }
 
-    private fun isVersionSectionHeader(line: String): Boolean = versionSectionHeader.matches(line)
+    /**
+     * Recognizes `available <name>... versions [for <platform>...]` (case-insensitive, whitespace-separated)
+     * with a token scan instead of a backtracking regex, so long hostile lines cannot overflow the stack.
+     */
+    private fun isVersionSectionHeader(line: String): Boolean {
+        if (line.length > MAX_VERSION_SECTION_HEADER_LENGTH) return false
+        val tokens = line.split(*asciiWhitespaceChars).filter(String::isNotEmpty)
+        if (tokens.isEmpty() || !tokens[0].equals("available", ignoreCase = true)) return false
+        return (2..tokens.lastIndex).any { versionsIndex -> isVersionSectionHeaderSplitAt(tokens, versionsIndex) }
+    }
+
+    private fun isVersionSectionHeaderSplitAt(
+        tokens: List<String>,
+        versionsIndex: Int,
+    ): Boolean =
+        tokens[versionsIndex].equals("versions", ignoreCase = true) &&
+            (1 until versionsIndex).all { index -> tokens[index].isSectionHeaderToken(allowSlash = false) } &&
+            hasSectionHeaderPlatformSuffix(tokens, platformStart = versionsIndex + 1)
+
+    private fun hasSectionHeaderPlatformSuffix(
+        tokens: List<String>,
+        platformStart: Int,
+    ): Boolean =
+        platformStart > tokens.lastIndex ||
+            (
+                tokens[platformStart].equals("for", ignoreCase = true) &&
+                    platformStart < tokens.lastIndex &&
+                    (platformStart + 1..tokens.lastIndex).all { index -> tokens[index].isSectionHeaderToken(allowSlash = true) }
+            )
+
+    private fun String.isSectionHeaderToken(allowSlash: Boolean): Boolean =
+        all { char -> char.isSectionHeaderTokenChar() || (allowSlash && char == '/') }
+
+    // `[a-z0-9._-]` under regex IGNORE_CASE, whose Unicode case folding also admits U+017F and U+212A.
+    private fun Char.isSectionHeaderTokenChar(): Boolean =
+        uppercaseChar().lowercaseChar() in 'a'..'z' || this in '0'..'9' || this == '.' || this == '_' || this == '-'
 
     private fun isSeparatorLine(line: String): Boolean = line.all { it == '=' } || line.all { it == '-' }
 
@@ -419,11 +470,9 @@ object SdkmanListParser {
     )
 
     private val whitespace = Regex("""\s+""")
-    private val versionSectionHeader =
-        Regex(
-            """^available\s+[a-z0-9._-]+(?:\s+[a-z0-9._-]+)*\s+versions(?:\s+for\s+[a-z0-9._/-]+(?:\s+[a-z0-9._/-]+)*)?$""",
-            RegexOption.IGNORE_CASE,
-        )
+
+    // The ASCII whitespace set matched by java.util.regex `\s`.
+    private val asciiWhitespaceChars = charArrayOf(' ', '\t', '\n', '\u000B', '\u000C', '\r')
 
     private fun isLooseLegendLine(line: String): Boolean {
         val lowered = line.lowercase()
@@ -467,6 +516,7 @@ object SdkmanListParser {
     private const val MIN_STRUCTURAL_SEPARATOR_LENGTH = 8
     private const val MIN_STRUCTURAL_BOUNDARIES = 2
     private const val MAX_REJECTED_ROW_LENGTH = 160
+    private const val MAX_VERSION_SECTION_HEADER_LENGTH = 256
 }
 
 enum class VersionParseConfidence {
