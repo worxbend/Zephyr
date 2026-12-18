@@ -9,9 +9,17 @@ import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.UpdateActivationTarget
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assume.assumeTrue
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -246,6 +254,74 @@ class JvmOperationStoreTest {
                 Files.delete(path)
                 kotlin.test.assertFailsWith<CorruptOperationLedgerException> { store.save(emptyList()) }
                 assertFalse(Files.exists(path))
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun transientReadFailureIsRetriedOnTheNextSaveInsteadOfPoisoningTheStore() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-transient-read-")
+            try {
+                val path = directory.resolve("tasks.ledger")
+                val store = JvmOperationStore(path, sensitivePaths = { emptyList() })
+                val first = OperationJournalEntry(1, SdkmanTransaction.Install("gradle", "9.0"), 100)
+                val second = OperationJournalEntry(2, SdkmanTransaction.Install("maven", "3.9"), 200)
+                store.save(listOf(first))
+                val permissions = Files.getPosixFilePermissions(directory)
+                Files.setPosixFilePermissions(directory, emptySet())
+                try {
+                    assumeTrue("Directory permissions are not enforced for this user.", !Files.isReadable(path))
+                    kotlin.test.assertFailsWith<UnreadableOperationLedgerException> { store.save(listOf(second, first)) }
+                } finally {
+                    Files.setPosixFilePermissions(directory, permissions)
+                }
+                assertEquals(listOf(first), JvmOperationStore(path, sensitivePaths = { emptyList() }).load())
+
+                store.save(listOf(second, first))
+
+                assertEquals(listOf(second, first), store.load())
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun cancellingABlockedSaveInterruptsItAndLeavesTheOriginalAndStoreUsable() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-interruptible-save-")
+            try {
+                val path = directory.resolve("tasks.ledger")
+                val blockNextSave = AtomicBoolean(false)
+                val entered = CompletableDeferred<Unit>()
+                val interrupted = AtomicBoolean(false)
+                val store =
+                    JvmOperationStore(path, sensitivePaths = {
+                        if (blockNextSave.getAndSet(false)) {
+                            entered.complete(Unit)
+                            try {
+                                CountDownLatch(1).await(10, TimeUnit.SECONDS)
+                            } catch (failure: InterruptedException) {
+                                interrupted.set(true)
+                                throw failure
+                            }
+                        }
+                        emptyList()
+                    })
+                val original = OperationJournalEntry(1, SdkmanTransaction.Install("gradle", "9.0"), 100)
+                val updated = OperationJournalEntry(2, SdkmanTransaction.Install("maven", "3.9"), 200)
+                store.save(listOf(original))
+                blockNextSave.set(true)
+                val save = launch { store.save(listOf(updated, original)) }
+                entered.await()
+
+                withTimeout(5_000) { save.cancelAndJoin() }
+
+                assertTrue(interrupted.get())
+                assertEquals(listOf(original), JvmOperationStore(path, sensitivePaths = { emptyList() }).load())
+                store.save(listOf(updated, original))
+                assertEquals(listOf(updated, original), store.load())
             } finally {
                 directory.toFile().deleteRecursively()
             }

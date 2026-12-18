@@ -2465,6 +2465,73 @@ class ZephyrViewModelTest {
         }
 
     @Test
+    fun retryOperationLedgerSaveUnblocksNewTasksWithoutRestart() =
+        runTest {
+            val vm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    operationStore = FailingOperationStore(failOnSaveCalls = setOf(1)),
+                )
+            runCurrent()
+            try {
+                assertFalse(assertIs<ZephyrUiState.Ready>(vm.state.value).operationLedgerRetryAvailable)
+                val rejected = requireNotNull(vm.install("gradle", "8.14"))
+                runCurrent()
+                assertIs<OperationAdmission.Rejected>(rejected.await())
+                val blocked = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertTrue(blocked.operationLedgerError.orEmpty().contains("ledger unavailable"))
+                assertTrue(blocked.operationLedgerRetryAvailable)
+
+                vm.retryOperationLedgerSave()
+                runCurrent()
+
+                val recovered = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(null, recovered.operationLedgerError)
+                assertFalse(recovered.operationLedgerRetryAvailable)
+                assertEquals(null, recovered.errorMessage)
+                assertEquals("Task ledger saved. New tasks can start again.", recovered.lastOutcome)
+                val accepted = requireNotNull(vm.install("gradle", "8.14"))
+                runCurrent()
+                assertIs<OperationAdmission.Accepted>(accepted.await())
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
+    fun startupLoadFailureNeverOffersInSessionLedgerRetry() =
+        runTest {
+            val vm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    operationStore =
+                        object : OperationStore {
+                            override suspend fun load(): List<OperationJournalEntry> = error("corrupt ledger")
+
+                            override suspend fun save(entries: List<OperationJournalEntry>) = error("must not overwrite evidence")
+                        },
+                )
+            runCurrent()
+            try {
+                val ready = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertTrue(ready.operationLedgerError.orEmpty().contains("corrupt ledger"))
+                assertFalse(ready.operationLedgerRetryAvailable)
+
+                vm.retryOperationLedgerSave()
+                runCurrent()
+
+                val stillBlocked = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(ready.operationLedgerError, stillBlocked.operationLedgerError)
+                assertEquals(ready.operationLedgerError, stillBlocked.errorMessage)
+                assertFalse(stillBlocked.operationLedgerRetryAvailable)
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
     fun rejectedScheduledMetadataRefreshDoesNotMislabelManualRefresh() =
         runTest {
             val store = FailingOperationStore(failOnSaveCalls = setOf(1))

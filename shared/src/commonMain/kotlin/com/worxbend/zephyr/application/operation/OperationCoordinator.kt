@@ -64,6 +64,8 @@ data class OperationCoordinatorState(
     val initialized: Boolean = false,
     val accepting: Boolean = true,
     val ledgerFailure: String? = null,
+    /** True once the startup load succeeded, so a save failure can be retried without risking evidence. */
+    val ledgerReadable: Boolean = false,
 )
 
 /**
@@ -123,7 +125,7 @@ class OperationCoordinator(
                     }
                 readable = true
                 nextId = (loaded.maxOfOrNull(OperationJournalEntry::id) ?: 0L) + 1L
-                _state.update { it.copy(entries = reconciled, initialized = true) }
+                _state.update { it.copy(entries = reconciled, initialized = true, ledgerReadable = true) }
                 if (loaded != reconciled) {
                     persistStartupReconciliation()
                 }

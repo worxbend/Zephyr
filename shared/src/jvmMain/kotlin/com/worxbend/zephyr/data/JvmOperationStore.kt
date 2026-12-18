@@ -5,11 +5,19 @@ import com.worxbend.zephyr.storage.AtomicDocumentStore
 import com.worxbend.zephyr.storage.resolveXdgDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.nio.charset.CharacterCodingException
 import java.nio.file.Path
 
+/**
+ * Every save revalidates the original first. Environmental I/O errors (permissions, interrupts, device
+ * failures) are retried on the next call; content or structure failures poison this instance so an empty
+ * caller fallback cannot erase evidence. Callers must not save after a failed load.
+ */
 internal class JvmOperationStore(
     destination: Path = defaultOperationStorePath(),
     private val sensitivePaths: () -> List<String> = ::defaultSensitiveExportPaths,
@@ -26,18 +34,22 @@ internal class JvmOperationStore(
     override suspend fun load(): List<OperationJournalEntry> =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                checkReadable().sortedByDescending(OperationJournalEntry::startedAtEpochMillis).take(retentionLimit)
+                runInterruptible {
+                    checkReadable().sortedByDescending(OperationJournalEntry::startedAtEpochMillis).take(retentionLimit)
+                }
             }
         }
 
     override suspend fun save(entries: List<OperationJournalEntry>) =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                // Revalidate even if load was not called or the file changed after successful hydration.
-                // A failed read poisons this instance: an empty caller fallback cannot erase evidence.
-                checkReadable()
-                val retained = entries.sortedByDescending(OperationJournalEntry::startedAtEpochMillis).take(retentionLimit)
-                document.replace(OperationLedgerCodec.encode(retained, sensitivePaths()))
+                // Interrupting the blocking work is safe: replacement is temp-file-then-atomic-move.
+                runInterruptible {
+                    // Revalidate even if load was not called or the file changed after successful hydration.
+                    checkReadable()
+                    val retained = entries.sortedByDescending(OperationJournalEntry::startedAtEpochMillis).take(retentionLimit)
+                    document.replace(OperationLedgerCodec.encode(retained, sensitivePaths()))
+                }
             }
         }
 
@@ -48,17 +60,24 @@ internal class JvmOperationStore(
                 document.read()
             } catch (cancellation: CancellationException) {
                 throw cancellation
+            } catch (malformed: CharacterCodingException) {
+                throw poison(UnreadableOperationLedgerException(malformed))
+            } catch (environmental: IOException) {
+                // Includes ClosedByInterruptException: the original is untouched, so the next call re-reads it.
+                throw UnreadableOperationLedgerException(environmental)
             } catch (failure: Exception) {
-                val exception = UnreadableOperationLedgerException(failure)
-                blocked = exception
-                throw exception
+                throw poison(UnreadableOperationLedgerException(failure))
             }
         return try {
             content?.let(OperationLedgerCodec::decode).orEmpty()
         } catch (failure: OperationLedgerLoadException) {
-            blocked = failure
-            throw failure
+            throw poison(failure)
         }
+    }
+
+    private fun poison(failure: OperationLedgerLoadException): OperationLedgerLoadException {
+        blocked = failure
+        return failure
     }
 }
 

@@ -53,6 +53,7 @@ internal fun OperationHistoryScreen(
     onOpenUpdateCenter: () -> Unit,
     onRecovery: (OperationJournalEntry, RecoveryAction) -> Unit,
     onResume: (Long) -> Unit,
+    onRetryLedgerSave: (() -> Unit)? = null,
 ) {
     val metrics = LocalZephyrMetrics.current
     var query by remember { mutableStateOf("") }
@@ -97,6 +98,13 @@ internal fun OperationHistoryScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
+                    if (state.operationLedgerRetryAvailable && onRetryLedgerSave != null) {
+                        ZephyrToolbarButton(
+                            "Retry saving",
+                            onClick = onRetryLedgerSave,
+                            enabled = state.liveOperationIds.isEmpty(),
+                        )
+                    }
                 }
             }
         }

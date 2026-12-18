@@ -169,6 +169,7 @@ sealed interface ZephyrUiState {
         val storageInventoryGeneration: Long = 0L,
         val transactionPreviewGeneration: Long = 0L,
         val viewModelBusyTokens: Set<Long> = emptySet(),
+        val operationLedgerRetryAvailable: Boolean = false,
     ) : ZephyrUiState
 }
 
@@ -235,6 +236,7 @@ class ZephyrViewModel(
                         operationJournal = latest.entries,
                         liveOperationIds = latest.liveOperationIds,
                         operationLedgerError = latest.ledgerFailure,
+                        operationLedgerRetryAvailable = latest.ledgerRetryAvailable,
                         errorMessage = nextErrorMessage,
                     )
             val withProgress = latest.entries.firstOrNull()?.let(updated::withBatchProgress) ?: updated
@@ -304,6 +306,21 @@ class ZephyrViewModel(
     }
 
     suspend fun retryOperationPersistence(): Boolean = operations.retryPersistence()
+
+    /** In-session recovery after a save failure; the coordinator never overwrites an unreadable ledger. */
+    fun retryOperationLedgerSave() {
+        if (!workScope.isActive) return
+        workScope.launch {
+            val saved = operations.retryPersistence()
+            _state.updateReady { ready ->
+                if (saved) {
+                    ready.copy(lastOutcome = "Task ledger saved. New tasks can start again.", errorMessage = null)
+                } else {
+                    ready.copy(errorMessage = operations.state.value.ledgerFailure ?: "Task ledger could not be saved.")
+                }
+            }
+        }
+    }
 
     fun refreshAll() {
         if (!workScope.isActive) return
@@ -495,6 +512,7 @@ class ZephyrViewModel(
                     },
                 operationJournal = operationJournal,
                 operationLedgerError = ledgerFailure,
+                operationLedgerRetryAvailable = operationState.ledgerRetryAvailable,
                 liveOperationIds = operationState.liveOperationIds,
                 activityEvents = activityEvents.value,
                 protectedVersions = protectedVersions.value,
@@ -1439,6 +1457,7 @@ class ZephyrViewModel(
                         operationJournal = operationState.entries,
                         liveOperationIds = operationState.liveOperationIds,
                         operationLedgerError = operationState.ledgerFailure,
+                        operationLedgerRetryAvailable = operationState.ledgerRetryAvailable,
                         transactionPreviewLoading = false,
                         lastOutcome = message,
                         errorMessage = operationState.ledgerFailure ?: operationErrorMessage(entry),
@@ -1823,11 +1842,14 @@ class ZephyrViewModel(
                     ready to false
                 } else {
                     val cleared = clearBusy(ready)
-                    val ledgerError = if (preserveLedgerError) operations.state.value.ledgerFailure else null
+                    val ledgerState = operations.state.value
+                    val ledgerError = if (preserveLedgerError) ledgerState.ledgerFailure else null
                     cleared
                         .withDerivedRefreshing()
                         .copy(
                             operationLedgerError = ledgerError ?: cleared.operationLedgerError,
+                            operationLedgerRetryAvailable =
+                                if (ledgerError != null) ledgerState.ledgerRetryAvailable else cleared.operationLedgerRetryAvailable,
                             errorMessage = ledgerError ?: message,
                         ) to true
                 }
@@ -2354,6 +2376,9 @@ private fun ZephyrUiState.Ready.withBatchProgress(entry: OperationJournalEntry):
         }
     }
 }
+
+private val OperationCoordinatorState.ledgerRetryAvailable: Boolean
+    get() = ledgerReadable && ledgerFailure != null
 
 private fun resolveOperationErrorMessage(
     currentErrorMessage: String?,

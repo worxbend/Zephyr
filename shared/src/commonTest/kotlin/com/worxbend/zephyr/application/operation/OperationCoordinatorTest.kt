@@ -87,6 +87,33 @@ class OperationCoordinatorTest {
         }
 
     @Test
+    fun ledgerIsReadableOnlyAfterASuccessfulStartupLoad() =
+        runTest {
+            fun coordinatorFor(storedEntries: () -> List<OperationJournalEntry>) =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store =
+                        object : OperationStore {
+                            override suspend fun load(): List<OperationJournalEntry> = storedEntries()
+
+                            override suspend fun save(entries: List<OperationJournalEntry>) = Unit
+                        },
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 100L },
+                )
+            val readable = coordinatorFor { emptyList() }
+            val unreadable = coordinatorFor { error("permission denied") }
+
+            assertFalse(readable.state.value.ledgerReadable)
+            assertTrue(readable.initialize().ledgerReadable)
+            assertFalse(unreadable.initialize().ledgerReadable)
+            assertFalse(unreadable.state.value.ledgerReadable)
+
+            assertTrue(readable.shutdownAndJoin())
+            assertTrue(unreadable.shutdownAndJoin())
+        }
+
+    @Test
     fun shutdownFailsWhenStartupReconciliationSaveFailsUntilRetrySucceeds() =
         runTest {
             val transaction = SdkmanTransaction.Install("gradle", "8.14")

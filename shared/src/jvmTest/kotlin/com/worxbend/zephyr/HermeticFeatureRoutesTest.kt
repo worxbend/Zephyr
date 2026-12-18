@@ -782,6 +782,42 @@ class HermeticFeatureRoutesTest {
         }
 
     @Test
+    fun actualTaskRouteOffersRetrySavingOnlyWhenTheLedgerCanBeRetried() =
+        runDesktopComposeUiTest(width = 1100, height = 900) {
+            val ports = MemoryRouteServices()
+            var retryAvailable by mutableStateOf(false)
+            var liveOperationIds by mutableStateOf(emptySet<Long>())
+            var retries = 0
+            setContent {
+                MemoryRouteHost(ports) {
+                    OperationHistoryScreen(
+                        state =
+                            memoryReady().copy(
+                                operationLedgerError = "Task ledger could not be saved: disk full.",
+                                operationLedgerRetryAvailable = retryAvailable,
+                                liveOperationIds = liveOperationIds,
+                            ),
+                        onExport = {},
+                        onOpenUpdateCenter = {},
+                        onRecovery = { _, _ -> },
+                        onResume = {},
+                        onRetryLedgerSave = { retries += 1 },
+                    )
+                }
+            }
+            onNodeWithText("Task ledger could not be saved: disk full.").assertExists()
+            onNodeWithText("Retry saving").assertDoesNotExist()
+
+            runOnIdle { retryAvailable = true }
+            onNodeWithText("Retry saving").assertIsEnabled().performClick()
+            runOnIdle { assertEquals(1, retries) }
+
+            runOnIdle { liveOperationIds = setOf(7L) }
+            onNodeWithText("Retry saving").assertIsNotEnabled().performClick()
+            runOnIdle { assertEquals(1, retries) }
+        }
+
+    @Test
     fun actualDetailShowsUnavailableEmptyStateWithRefreshWhenCandidateMissingAndNotLoading() =
         runDesktopComposeUiTest(width = 1100, height = 900) {
             val ports = MemoryRouteServices()

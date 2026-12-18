@@ -215,6 +215,7 @@ internal fun Content(
                             }
                         },
                         viewModel::requestResumeOperation,
+                        onRetryLedgerSave = viewModel::retryOperationLedgerSave,
                     )
                 }
 
