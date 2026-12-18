@@ -253,10 +253,10 @@ shared/desktop checks with
 `env -u TMPDIR ./gradlew check :desktopApp:createDistributable --rerun-tasks --console=plain`.
 Packaging contract checks separately passed **42 tests** (13 release,
 14 Flatpak, 15 Snap). After the feature-package alignment and test-placement
-cleanup, root `./gradlew check` JUnit XML reports **788 Kotlin/Compose tests in
-91 suites** (`shared`: 263 commonTest tests in 47 suites and 522 jvmTest tests
+cleanup, root `./gradlew check` JUnit XML reports **835 Kotlin/Compose tests in
+92 suites** (`shared`: 273 commonTest tests in 48 suites and 559 jvmTest tests
 in 43 suites; `desktopApp`: 3 tests in 1 suite), zero failures, errors or skips.
-The checker has **40 passing synthetic tests** and scans **101 production
+The checker has **40 passing synthetic tests** and scans **102 production
 commonMain files with zero violations**.
 
 Desktop `Main.kt` constructs every production port and one `AppRuntime` before
