@@ -587,6 +587,7 @@ internal fun ZephyrScreen(
             },
             onAction = viewModel::handleActivityAction,
             modifier = Modifier.isolateBackgroundFocus(overlayOpen),
+            onDismissedWhileFocused = { shellFocusRequester.requestFocus() },
         )
     }
 }
@@ -1118,7 +1119,14 @@ internal fun ActivityCenterPanel(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                             if (!event.acknowledged) {
-                                                TextButton(onClick = { onDismissEvent(event.id) }) { Text("Dismiss") }
+                                                TextButton(
+                                                    onClick = {
+                                                        onDismissEvent(event.id)
+                                                        // The button leaves composition once the event is acknowledged;
+                                                        // keep focus inside the panel so Escape still closes it.
+                                                        closeButtonFocusRequester.requestFocus()
+                                                    },
+                                                ) { Text("Dismiss") }
                                             }
                                         }
                                         Text(event.message, style = MaterialTheme.typography.bodyMedium)

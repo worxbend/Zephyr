@@ -718,19 +718,34 @@ internal fun MessageOverlay(
     )
 }
 
+/**
+ * Shows the newest unacknowledged message as a toast.
+ *
+ * [onDismissedWhileFocused] runs after [onDismiss] when the toast held keyboard focus, so the caller can move focus
+ * somewhere that survives the toast leaving composition.
+ */
 @Composable
 internal fun MessageOverlay(
     model: MessageOverlayModel?,
     onDismiss: (Long) -> Unit,
     onAction: (ActivityAction) -> Unit,
     modifier: Modifier = Modifier,
+    onDismissedWhileFocused: () -> Unit = {},
 ) {
     if (model == null) return
+    var hasFocus by remember { mutableStateOf(false) }
     val latestOnDismiss by rememberUpdatedState(onDismiss)
-    LaunchedEffect(model.eventId, model.severity, model.message) {
-        if (model.severity != ActivitySeverity.Error) {
+    val latestOnDismissedWhileFocused by rememberUpdatedState(onDismissedWhileFocused)
+    val dismiss: (Long) -> Unit = { eventId ->
+        val wasFocused = hasFocus
+        latestOnDismiss(eventId)
+        if (wasFocused) latestOnDismissedWhileFocused()
+    }
+    LaunchedEffect(model.eventId, model.severity, model.message, hasFocus) {
+        // A focused toast stays until the user acts on it; the timer restarts once focus leaves.
+        if (model.severity != ActivitySeverity.Error && !hasFocus) {
             delay(10_000)
-            latestOnDismiss(model.eventId)
+            dismiss(model.eventId)
         }
     }
     val tone =
@@ -744,7 +759,8 @@ internal fun MessageOverlay(
     Box(
         modifier
             .fillMaxSize()
-            .padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = metrics.statusBarHeight + 8.dp),
+            .padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = metrics.statusBarHeight + 8.dp)
+            .onFocusChanged { hasFocus = it.hasFocus },
         contentAlignment = Alignment.BottomEnd,
     ) {
         Column(
@@ -767,7 +783,7 @@ internal fun MessageOverlay(
                 model.action?.let { action ->
                     TextButton(onClick = { onAction(action) }) { Text(action.label) }
                 }
-                TextButton(onClick = { onDismiss(model.eventId) }) { Text("Dismiss") }
+                TextButton(onClick = { dismiss(model.eventId) }) { Text("Dismiss") }
             }
         }
     }

@@ -248,6 +248,7 @@ internal fun ZephyrToolbarButton(
     enabled: Boolean = true,
     suggested: Boolean = false,
     leadingGlyph: String? = null,
+    detailTone: StatusTone = StatusTone.Accent,
 ) {
     val metrics = LocalZephyrMetrics.current
     val interactionSource = remember { MutableInteractionSource() }
@@ -315,7 +316,8 @@ internal fun ZephyrToolbarButton(
                 color = foregroundColor,
             )
             detail?.let {
-                StatusDot(tone = if (it == "failed" || it == "offline") StatusTone.Error else StatusTone.Accent)
+                // Decorative: the detail text already names the state, so the dot must not add to the button name.
+                StatusDot(tone = detailTone, modifier = Modifier.clearAndSetSemantics {})
                 Text(
                     it,
                     style = MaterialTheme.typography.labelSmall,
@@ -468,8 +470,13 @@ internal fun <T> ZephyrSegmentedControl(
 internal fun ZephyrToggle(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    label: String? = null,
 ) {
-    Switch(checked = checked, onCheckedChange = onCheckedChange)
+    Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = if (label == null) Modifier else Modifier.semantics { contentDescription = label },
+    )
 }
 
 @Composable

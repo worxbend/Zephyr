@@ -373,6 +373,7 @@ private fun PrivacySettingsSection(
             ZephyrToggle(
                 checked = settings.showSdkmanHome,
                 onCheckedChange = { visible -> onSettingsChange { it.copy(showSdkmanHome = visible) } },
+                label = "Show SDKMAN home path",
             )
         }
     }

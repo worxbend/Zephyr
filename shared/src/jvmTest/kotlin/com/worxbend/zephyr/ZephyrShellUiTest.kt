@@ -1,10 +1,12 @@
 package com.worxbend.zephyr
 
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
@@ -257,6 +259,155 @@ class ZephyrShellUiTest {
             onNodeWithContentDescription("Close activity panel").performClick()
             waitForIdle()
             assertEquals(2, closeCount)
+        }
+
+    @Test
+    fun activityCenterKeepsFocusInPanelAfterKeyboardDismissSoEscapeStillCloses() =
+        runDesktopComposeUiTest(width = 1000, height = 800) {
+            var closeCount = 0
+            var events by mutableStateOf(listOf(ActivityEvent(1L, 1_000L, ActivitySeverity.Info, "Synced state")))
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    ActivityCenterPanel(
+                        state = memoryReady().copy(activityCenterOpen = true, activityEvents = events),
+                        onDismissEvent = { id ->
+                            events = events.map { if (it.id == id) it.copy(acknowledged = true) else it }
+                        },
+                        onAction = {},
+                        onClose = { closeCount++ },
+                    )
+                }
+            }
+            waitForIdle()
+            val dismiss = onNodeWithText("Dismiss")
+            dismiss.performSemanticsAction(SemanticsActions.RequestFocus)
+            waitForIdle()
+            dismiss.assertIsFocused()
+
+            onRoot().performKeyInput { pressKey(Key.Enter) }
+            waitForIdle()
+            onNodeWithText("Dismiss").assertDoesNotExist()
+            onNodeWithText("Close").assertIsFocused()
+
+            onRoot().performKeyInput { pressKey(Key.Escape) }
+            waitForIdle()
+            assertEquals(1, closeCount, "Escape must still close the panel after the focused Dismiss button disappears")
+        }
+
+    @Test
+    fun focusedMessageOverlayIsNotAutoDismissedAndReportsKeyboardDismissal() =
+        runDesktopComposeUiTest(width = 1000, height = 800) {
+            mainClock.autoAdvance = false
+            val dismissed = mutableListOf<Long>()
+            var dismissedWhileFocused = 0
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    Column {
+                        Box(Modifier.testTag("elsewhere").size(10.dp).focusable())
+                        MessageOverlay(
+                            model = MessageOverlayModel(eventId = 5L, severity = ActivitySeverity.Info, message = "Settings saved"),
+                            onDismiss = { dismissed += it },
+                            onAction = {},
+                            onDismissedWhileFocused = { dismissedWhileFocused++ },
+                        )
+                    }
+                }
+            }
+            mainClock.advanceTimeByFrame()
+            val dismiss = onNodeWithText("Dismiss")
+            dismiss.performSemanticsAction(SemanticsActions.RequestFocus)
+            mainClock.advanceTimeByFrame()
+            dismiss.assertIsFocused()
+
+            mainClock.advanceTimeBy(15_000)
+            assertTrue(dismissed.isEmpty(), "A focused toast must stay until the user acts on it")
+
+            onNodeWithTag("elsewhere").performSemanticsAction(SemanticsActions.RequestFocus)
+            mainClock.advanceTimeByFrame()
+            mainClock.advanceTimeBy(9_000)
+            assertTrue(dismissed.isEmpty(), "Moving focus away must restart the full 10-second timer")
+            mainClock.advanceTimeBy(2_000)
+            assertEquals(listOf(5L), dismissed)
+            assertEquals(0, dismissedWhileFocused, "An unfocused auto-dismiss must not move focus")
+
+            dismiss.performSemanticsAction(SemanticsActions.RequestFocus)
+            mainClock.advanceTimeByFrame()
+            onRoot().performKeyInput { pressKey(Key.Enter) }
+            mainClock.advanceTimeByFrame()
+            assertEquals(listOf(5L, 5L), dismissed)
+            assertEquals(1, dismissedWhileFocused)
+        }
+
+    @Test
+    fun dismissingFocusedToastReturnsFocusToShellSoShortcutsKeepWorking() =
+        runDesktopComposeUiTest(width = 1000, height = 800) {
+            val viewModel = readyViewModel()
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+                runOnIdle { viewModel.refreshIntegrity() }
+                waitForIdle()
+
+                val dismiss = onNodeWithText("Dismiss")
+                dismiss.performSemanticsAction(SemanticsActions.RequestFocus)
+                waitForIdle()
+                dismiss.assertIsFocused()
+                onRoot().performKeyInput { pressKey(Key.Enter) }
+                waitForIdle()
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun toolbarButtonDetailDotIsDecorative() =
+        runDesktopComposeUiTest(width = 600, height = 200) {
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    ZephyrToolbarButton(label = "Vendor", onClick = {}, detail = "all")
+                }
+            }
+            waitForIdle()
+            onNode(hasText("Vendor") and hasText("all")).assertHasClickAction()
+            onAllNodesWithContentDescription("In progress status", useUnmergedTree = true).assertCountEquals(0)
+        }
+
+    @Test
+    fun settingsToggleExposesItsLabelAsTheSwitchName() =
+        runDesktopComposeUiTest(width = 600, height = 200) {
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    ZephyrToggle(checked = false, onCheckedChange = {}, label = "Show SDKMAN home path")
+                }
+            }
+            waitForIdle()
+            onNodeWithContentDescription("Show SDKMAN home path")
+                .assertExists()
+                .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState))
         }
 
     @Test
