@@ -1826,7 +1826,8 @@ internal fun measureStorageDirectory(
             observed += child to metadata.storageFingerprint()
             when {
                 metadata.symlinkTarget != null -> {
-                    return StorageMeasurement.Unknown(StorageUnknownReason.SymbolicLink)
+                    // JDKs ship relative links (e.g. legal/). Never follow or list one: it adds no payload
+                    // bytes, and its recorded fingerprint still detects a change during the scan.
                 }
 
                 metadata.isDirectory -> {

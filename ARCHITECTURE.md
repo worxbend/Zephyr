@@ -157,7 +157,8 @@ do not hide genuine violations behind an allowlist.
 - Document workflows retain their common chooser/read-write facades. JVM services
   inject `DocumentDialogs` and use `UserDocumentFiles` for 1 MiB opened-channel
   reads, strict UTF-8, leaf-symlink rejection, overwrite confirmation, cancellation
-  checks and atomic same-directory replacement. User directories are not created
+  checks and atomic same-directory replacement that keeps an overwritten file's
+  permissions (new files get the umask default). User directories are not created
   or chmodded; parent aliases are allowed except for existing project-workspace
   path validation. Destination-change checks are not hostile-race protection.
   The proposed standalone common `FileSelection` port is not fully extracted.

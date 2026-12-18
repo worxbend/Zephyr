@@ -51,6 +51,7 @@ class JvmTerminalLauncherTest {
         assertFalse(command.last().contains("21.0.5-tem"))
         assertEquals("java", process.environment()["ZEPHYR_SDKMAN_CANDIDATE"])
         assertEquals("21.0.5-tem", process.environment()["ZEPHYR_SDKMAN_VERSION"])
+        assertDetachedStdio(process)
     }
 
     @Test
@@ -120,6 +121,7 @@ class JvmTerminalLauncherTest {
             assertFalse(script.contains("gradle"))
             assertFalse(script.contains("sdk default"))
             assertTrue(script.contains("sdk use"))
+            assertDetachedStdio(process)
         } finally {
             project.toFile().deleteRecursively()
         }
@@ -366,5 +368,12 @@ class JvmTerminalLauncherTest {
             assertFalse(result.launched, "Expected relative working directory '$relativeDirectory' to be rejected")
         }
         assertFalse(started)
+    }
+
+    /** Unread pipes would eventually block a chatty terminal emulator. */
+    private fun assertDetachedStdio(process: ProcessBuilder) {
+        assertEquals(ProcessBuilder.Redirect.from(File("/dev/null")), process.redirectInput())
+        assertEquals(ProcessBuilder.Redirect.DISCARD, process.redirectOutput())
+        assertEquals(ProcessBuilder.Redirect.DISCARD, process.redirectError())
     }
 }

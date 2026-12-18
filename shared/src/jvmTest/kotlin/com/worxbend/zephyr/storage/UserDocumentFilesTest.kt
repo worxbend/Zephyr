@@ -10,6 +10,7 @@ import java.io.ByteArrayInputStream
 import java.nio.channels.Channels
 import java.nio.charset.MalformedInputException
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -64,6 +65,46 @@ class UserDocumentFilesTest {
                 assertEquals("previous", Files.readString(document))
                 assertEquals(permissions, Files.getPosixFilePermissions(root))
                 Files.list(root).use { assertEquals(listOf(document), it.toList()) }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun overwriteKeepsTheReplacedDocumentsPermissions() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-selected-permissions-")
+            try {
+                val document = root.resolve(".sdkmanrc")
+                Files.writeString(document, "previous")
+                for (mode in listOf("rw-r--r--", "rw-rw-r--", "rw-r-----")) {
+                    val permissions = PosixFilePermissions.fromString(mode)
+                    Files.setPosixFilePermissions(document, permissions)
+
+                    assertTrue(UserDocumentFiles().write(document, "content $mode") { true })
+
+                    assertEquals("content $mode", Files.readString(document))
+                    assertEquals(permissions, Files.getPosixFilePermissions(document), "Overwrite changed $mode")
+                }
+                Files.list(root).use { assertEquals(listOf(document), it.toList()) }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun newExportGetsTheDefaultPermissionsOfAnOrdinaryFile() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-selected-new-permissions-")
+            try {
+                val reference = Files.createFile(root.resolve("reference"))
+                val document = root.resolve("snapshot")
+
+                assertTrue(UserDocumentFiles().write(document, "fresh") { error("A new file needs no overwrite confirmation") })
+
+                assertEquals("fresh", Files.readString(document))
+                assertEquals(Files.getPosixFilePermissions(reference), Files.getPosixFilePermissions(document))
+                Files.list(root).use { assertEquals(setOf(reference, document), it.toList().toSet()) }
             } finally {
                 root.toFile().deleteRecursively()
             }

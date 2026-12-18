@@ -18,6 +18,7 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.UUID
 import java.util.prefs.Preferences
 
 /** Single-process storage boundary; no cross-process compare-and-swap guarantee. */
@@ -167,12 +168,20 @@ internal inline fun writeFileAtomically(
     enforceOwnerOnly: Boolean = true,
     beforeMove: () -> Unit = {},
 ) {
-    val temporary = Files.createTempFile(resolvedDirectory, temporaryPrefix, ".tmp")
+    val temporary =
+        if (enforceOwnerOnly) {
+            Files.createTempFile(resolvedDirectory, temporaryPrefix, ".tmp")
+        } else {
+            // createTempFile is always 0600 on POSIX; user documents get the umask default instead.
+            createUmaskTemporaryFile(resolvedDirectory, temporaryPrefix)
+        }
     var moved = false
     var primaryFailure: Throwable? = null
     try {
         if (enforceOwnerOnly) {
             ownerOnly(temporary, directory = false)
+        } else {
+            copyExistingPermissions(from = resolvedDirectory.resolve(fileName), to = temporary)
         }
         FileChannel
             .open(
@@ -198,6 +207,38 @@ internal inline fun writeFileAtomically(
             deleteTemporaryFileSafely(temporary, primaryFailure, deleteTemporary)
         }
     }
+}
+
+/** Creates an empty sibling temporary file with default (umask-derived) permissions. */
+internal fun createUmaskTemporaryFile(
+    directory: Path,
+    prefix: String,
+): Path {
+    repeat(UMASK_TEMPORARY_FILE_ATTEMPTS - 1) {
+        try {
+            return Files.createFile(directory.resolve("$prefix${UUID.randomUUID()}.tmp"))
+        } catch (_: FileAlreadyExistsException) {
+            // A random-name collision is retried with a fresh name; the final attempt propagates.
+        }
+    }
+    return Files.createFile(directory.resolve("$prefix${UUID.randomUUID()}.tmp"))
+}
+
+/** Gives a replacement the permissions of the file it replaces; a new file keeps its default permissions. */
+internal fun copyExistingPermissions(
+    from: Path,
+    to: Path,
+) {
+    val permissions =
+        try {
+            Files.getPosixFilePermissions(from, NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return
+        } catch (_: UnsupportedOperationException) {
+            // Non-POSIX filesystems keep the platform default ACL.
+            return
+        }
+    Files.setPosixFilePermissions(to, permissions)
 }
 
 internal fun Preferences.restoreKeyAfterFailure(
@@ -298,3 +339,5 @@ private val OWNER_ONLY_DIRECTORY_PERMISSIONS: Set<PosixFilePermission> =
     )
 
 private const val MAX_DOCUMENT_BYTES = 8 * 1_024 * 1_024
+
+private const val UMASK_TEMPORARY_FILE_ATTEMPTS = 3

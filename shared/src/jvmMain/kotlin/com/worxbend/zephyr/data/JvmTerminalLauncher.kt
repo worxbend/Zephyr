@@ -68,7 +68,7 @@ internal class JvmTerminalLauncher(
             process.environment()["SDKMAN_DIR"] = normalizedSdkmanHome
             process.environment()["ZEPHYR_SDKMAN_CANDIDATE"] = candidate
             process.environment()["ZEPHYR_SDKMAN_VERSION"] = version
-            processStarter(process)
+            processStarter(process.detachedStdio())
             TerminalLaunchResult(true, "Opened an activated terminal.")
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -120,7 +120,7 @@ internal class JvmTerminalLauncher(
                 process.environment()["ZEPHYR_SDKMAN_CANDIDATE_$index"] = target.candidate
                 process.environment()["ZEPHYR_SDKMAN_VERSION_$index"] = target.version
             }
-            processStarter(process)
+            processStarter(process.detachedStdio())
             TerminalLaunchResult(true, "Opened a project-scoped toolchain terminal.")
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -158,6 +158,14 @@ internal fun workspaceTerminalCommand(
     listOf(terminal.absolutePath) +
         terminalCommandSeparator(terminal) +
         listOf(bash.absolutePath, "-lc", WORKSPACE_ACTIVATION_SCRIPT)
+
+/** Nothing reads a terminal emulator's pipes, so a chatty one would block once a pipe buffer filled. */
+private fun ProcessBuilder.detachedStdio(): ProcessBuilder =
+    redirectInput(ProcessBuilder.Redirect.from(File(NULL_DEVICE)))
+        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+        .redirectError(ProcessBuilder.Redirect.DISCARD)
+
+private const val NULL_DEVICE = "/dev/null"
 
 private fun terminalCommandSeparator(terminal: File): List<String> =
     when (terminal.name) {

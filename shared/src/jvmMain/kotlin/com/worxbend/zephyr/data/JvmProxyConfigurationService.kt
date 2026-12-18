@@ -66,6 +66,10 @@ internal class JvmProxyConfigurationService(
         if (!newPassword.isNullOrEmpty() && configuration.host.isBlank()) {
             return ProxySaveResult(false, "Proxy host is required to bind a password to its destination.")
         }
+        if (!newPassword.isNullOrEmpty() && configuration.username.isBlank()) {
+            // A password is only ever sent as `user:password@`; without a username it would be stored but never used.
+            return ProxySaveResult(false, "Enter a proxy username to store a password.")
+        }
         val normalized = configuration.copy(host = configuration.host.trim(), username = configuration.username.trim())
         val previous =
             try {
@@ -271,8 +275,11 @@ internal class JvmProxyConfigurationService(
                 val snapshot = readSnapshot()
                 val configuration = snapshot.configuration
                 if (!configuration.enabled || configuration.validationError() != null) return@withLock emptyMap()
+                // Credentials are only sent with a username, so a legacy blank-username binding is never read:
+                // an unreachable keyring must not fail commands for a password that would not be used.
+                val usedBinding = snapshot.binding?.takeIf { configuration.username.isNotBlank() }
                 val password =
-                    when (val binding = snapshot.binding) {
+                    when (val binding = usedBinding) {
                         null -> {
                             null
                         }

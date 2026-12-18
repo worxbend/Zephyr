@@ -25,6 +25,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -409,6 +410,96 @@ class ApacheCommonsSdkmanCommandRunnerTest {
                 FileSystem.SYSTEM.deleteRecursively(external, mustExist = false)
             }
         }
+
+    @Test
+    fun rejectsSymlinkedLibexecEntriesAndCompletionScriptBeforeLaunchingBash() =
+        runBlocking {
+            val markerScript =
+                """
+                printf 'executed' > "${'$'}SDKMAN_DIR/executed.marker"
+                sdk() {
+                    printf 'SDKMAN! 5.18.2\n'
+                }
+                """.trimIndent()
+            val home = sdkmanTestDirectory("zephyr-runner-native-symlinks-").toString().toPath()
+            val external = sdkmanTestDirectory("zephyr-runner-native-ext-").toString().toPath()
+            val marker = home / "executed.marker"
+            val completionDirectory = home / "contrib" / "completion" / "bash"
+            val completionScript = completionDirectory / "sdk"
+            try {
+                FileSystem.SYSTEM.createDirectories(home / "bin")
+                FileSystem.SYSTEM.write(home / "bin" / "sdkman-init.sh") { writeUtf8(markerScript) }
+                FileSystem.SYSTEM.write(external / "evil") { writeUtf8("echo pwned\n") }
+
+                // A home with regular native libexec binaries and a regular completion script is accepted.
+                FileSystem.SYSTEM.createDirectories(home / "libexec")
+                FileSystem.SYSTEM.write(home / "libexec" / "version") { writeUtf8("#!/bin/sh\n") }
+                FileSystem.SYSTEM.createDirectories(completionDirectory)
+                FileSystem.SYSTEM.write(completionScript) { writeUtf8("complete -F _sdk sdk\n") }
+                val validResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                assertTrue(validResult.success, validResult.stderr)
+                assertTrue(FileSystem.SYSTEM.exists(marker))
+                FileSystem.SYSTEM.delete(marker)
+
+                // Any symlinked libexec entry, not only *.sh, must fail closed before launching Bash.
+                FileSystem.SYSTEM.createSymlink(home / "libexec" / "default", external / "evil")
+                val libexecResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                assertFalse(libexecResult.success)
+                assertEquals(-1, libexecResult.exitCode)
+                assertEquals("Unsafe SDKMAN libexec script.", libexecResult.stderr)
+                assertFalse(FileSystem.SYSTEM.exists(marker))
+                FileSystem.SYSTEM.delete(home / "libexec" / "default")
+
+                // Symlinked completion script must fail closed before launching Bash.
+                FileSystem.SYSTEM.delete(completionScript)
+                FileSystem.SYSTEM.createSymlink(completionScript, external / "evil")
+                val completionResult = ApacheCommonsSdkmanCommandRunner(home).run(SdkmanCommand.Version, 2.seconds)
+                assertFalse(completionResult.success)
+                assertEquals(-1, completionResult.exitCode)
+                assertEquals("Unsafe SDKMAN completion script.", completionResult.stderr)
+                assertFalse(FileSystem.SYSTEM.exists(marker))
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(home, mustExist = false)
+                FileSystem.SYSTEM.deleteRecursively(external, mustExist = false)
+            }
+        }
+
+    @Test
+    fun rejectsSymlinkedOrMistypedLibexecAndCompletionDirectories() {
+        val home = sdkmanTestDirectory("zephyr-runner-native-dirs-")
+        val external = sdkmanTestDirectory("zephyr-runner-native-dirs-ext-")
+        try {
+            Files.createDirectory(home.resolve("bin"))
+            Files.writeString(home.resolve("bin/sdkman-init.sh"), "# init\n")
+            assertNull(validateSdkmanHomeForSourcing(home), "Absent libexec and contrib are fine")
+
+            Files.createSymbolicLink(home.resolve("libexec"), external)
+            assertEquals("Unsafe SDKMAN libexec directory.", validateSdkmanHomeForSourcing(home))
+            Files.delete(home.resolve("libexec"))
+
+            Files.createDirectory(home.resolve("libexec"))
+            Files.createDirectory(home.resolve("libexec/nested"))
+            assertEquals("Unsafe SDKMAN libexec script.", validateSdkmanHomeForSourcing(home))
+            Files.delete(home.resolve("libexec/nested"))
+
+            Files.createDirectory(home.resolve("contrib"))
+            Files.createSymbolicLink(home.resolve("contrib/completion"), external)
+            assertEquals("Unsafe SDKMAN contrib/completion directory.", validateSdkmanHomeForSourcing(home))
+            Files.delete(home.resolve("contrib/completion"))
+
+            Files.writeString(home.resolve("contrib/completion"), "not a directory\n")
+            assertEquals("Unsafe SDKMAN contrib/completion directory.", validateSdkmanHomeForSourcing(home))
+            Files.delete(home.resolve("contrib/completion"))
+
+            Files.createDirectories(home.resolve("contrib/completion/bash/sdk"))
+            assertEquals("Unsafe SDKMAN completion script.", validateSdkmanHomeForSourcing(home))
+            Files.delete(home.resolve("contrib/completion/bash/sdk"))
+            assertNull(validateSdkmanHomeForSourcing(home), "Empty completion directories are fine")
+        } finally {
+            home.toFile().deleteRecursively()
+            external.toFile().deleteRecursively()
+        }
+    }
 
     @Test
     fun runAndDiagnoseConnectivityResolveProxyEnvironmentOffCallerThread() =

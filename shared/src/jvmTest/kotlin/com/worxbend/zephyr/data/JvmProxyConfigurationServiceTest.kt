@@ -6,6 +6,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.util.Base64
 import java.util.prefs.AbstractPreferences
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -230,6 +233,49 @@ class JvmProxyConfigurationServiceTest {
             assertFalse(service.save(ProxyConfiguration(), "synthetic").success)
             assertTrue(preferences.values.isEmpty())
             assertTrue(secrets.values.isEmpty())
+        }
+
+    @Test
+    fun passwordCannotBeStoredWithoutUsername() =
+        runBlocking {
+            val preferences = InMemoryPreferences()
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(preferences, secrets)
+            for (username in listOf("", "   ")) {
+                val result = service.save(ProxyConfiguration(true, "proxy.example.com", 8080, username), "synthetic")
+                assertFalse(result.success)
+                assertFalse(result.settingsSaved)
+                assertEquals("Enter a proxy username to store a password.", result.message)
+            }
+            assertTrue(preferences.values.isEmpty())
+            assertTrue(secrets.values.isEmpty())
+            assertEquals(0, secrets.reads)
+
+            // Coordinates without a username still save when no password is supplied.
+            assertTrue(service.save(ProxyConfiguration(true, "proxy.example.com", 8080, ""), null).success)
+            assertTrue(secrets.values.isEmpty())
+        }
+
+    @Test
+    fun legacyBlankUsernameBindingIsNotReadWhenBuildingEnvironment() =
+        runBlocking {
+            val expected = "http://proxy.example.com:8080"
+            for (lookup in listOf(ProxySecretLookup.Unavailable, ProxySecretLookup.Failed, ProxySecretLookup.Missing)) {
+                val preferences = InMemoryPreferences()
+                preferences.put("proxy-snapshot-v1", encodedSnapshot("proxy.example.com", 8080, "", "6f1c2b9e-0d2a-4c55-9a51-8d1b3f0e7a42"))
+                val secrets = RecordingProxySecrets()
+                secrets.lookupOverride = lookup
+                val service = JvmProxyConfigurationService(preferences, secrets)
+
+                val environment = service.environmentAsync()
+
+                assertEquals(
+                    mapOf("HTTP_PROXY" to expected, "HTTPS_PROXY" to expected, "http_proxy" to expected, "https_proxy" to expected),
+                    environment,
+                )
+                assertEquals(environment, service.environment())
+                assertEquals(0, secrets.reads, "A password that is never sent must not be looked up ($lookup)")
+            }
         }
 
     @Test
@@ -593,6 +639,26 @@ class JvmProxyConfigurationServiceTest {
                 }
             assertEquals("clear persist cancelled", clearPersistFailure.message)
         }
+
+    /** Writes a version-1 snapshot directly, e.g. one saved before blank-username passwords were rejected. */
+    private fun encodedSnapshot(
+        host: String,
+        port: Int,
+        username: String,
+        revision: String,
+    ): String {
+        val output = ByteArrayOutputStream()
+        DataOutputStream(output).use {
+            it.writeInt(1)
+            it.writeBoolean(true)
+            it.writeUTF(host)
+            it.writeInt(port)
+            it.writeUTF(username)
+            it.writeUTF(revision)
+            it.writeInt(0)
+        }
+        return Base64.getEncoder().encodeToString(output.toByteArray())
+    }
 
     private fun flushControlledPreferences(onFlush: (Int) -> Unit): InMemoryPreferences {
         var lastSeenFlush = 0

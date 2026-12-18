@@ -46,23 +46,46 @@ import kotlin.test.assertTrue
 
 class JvmSdkmanRepositoryTest {
     @Test
-    fun measuresLogicalPayloadAndRejectsSymlinksInsteadOfFollowingOrSkippingThem() {
+    fun measuresLogicalPayloadWithoutFollowingNestedSymlinks() {
         val root = sdkmanTestDirectory("zephyr-storage-test-").toString().toPath()
+        val external = sdkmanTestDirectory("zephyr-storage-external-").toString().toPath()
         try {
             val fileSystem = FileSystem.SYSTEM
             fileSystem.createDirectories(root / "nested")
             fileSystem.write(root / "runtime.bin") { write(ByteArray(1_024)) }
             fileSystem.write(root / "nested" / "metadata.bin") { write(ByteArray(512)) }
+            fileSystem.write(external / "large.bin") { write(ByteArray(65_536)) }
 
             assertEquals(StorageMeasurement.Exact(1_536), measureStorageDirectory(fileSystem, root))
 
-            fileSystem.createSymlink(root / "nested" / "escape", root / "runtime.bin")
-            assertEquals(
-                StorageMeasurement.Unknown(StorageUnknownReason.SymbolicLink),
-                measureStorageDirectory(fileSystem, root),
-            )
+            // Temurin JDKs ship relative links under legal/; they add no payload bytes and are never followed.
+            fileSystem.createSymlink(root / "nested" / "relative-link", "../runtime.bin".toPath())
+            fileSystem.createSymlink(root / "nested" / "dangling", root / "missing.bin")
+            fileSystem.createSymlink(root / "external-directory", external)
+            assertEquals(StorageMeasurement.Exact(1_536), measureStorageDirectory(fileSystem, root))
         } finally {
             FileSystem.SYSTEM.deleteRecursively(root, mustExist = false)
+            FileSystem.SYSTEM.deleteRecursively(external, mustExist = false)
+        }
+    }
+
+    @Test
+    fun symlinkedStorageRootRemainsUnknown() {
+        val parent = sdkmanTestDirectory("zephyr-storage-root-link-").toString().toPath()
+        try {
+            val fileSystem = FileSystem.SYSTEM
+            val real = parent / "real"
+            fileSystem.createDirectories(real)
+            fileSystem.write(real / "runtime.bin") { write(ByteArray(1_024)) }
+            val linkedRoot = parent / "linked"
+            fileSystem.createSymlink(linkedRoot, real)
+
+            assertEquals(
+                StorageMeasurement.Unknown(StorageUnknownReason.SymbolicLink),
+                measureStorageDirectory(fileSystem, linkedRoot),
+            )
+        } finally {
+            FileSystem.SYSTEM.deleteRecursively(parent, mustExist = false)
         }
     }
 

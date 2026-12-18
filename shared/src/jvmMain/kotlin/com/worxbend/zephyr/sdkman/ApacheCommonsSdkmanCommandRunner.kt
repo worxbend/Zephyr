@@ -227,13 +227,17 @@ internal fun validateSdkmanHomeForSourcing(homePath: NioPath): String? {
     }
     validateOptionalScriptDirectory(homePath.resolve("src"), "src")?.let { return it }
     validateOptionalScriptDirectory(homePath.resolve("ext"), "ext")?.let { return it }
+    // Native SDKMAN commands run every libexec entry directly.
+    validateOptionalScriptDirectory(homePath.resolve("libexec"), "libexec", entryFilter = { true })?.let { return it }
     validateOptionalEtcConfig(homePath.resolve("etc"))?.let { return it }
+    validateOptionalCompletionScript(homePath.resolve("contrib"))?.let { return it }
     return null
 }
 
 internal fun validateOptionalScriptDirectory(
     directory: NioPath,
     label: String,
+    entryFilter: (String) -> Boolean = { it.endsWith(".sh") },
     directoryStreamOpener: (NioPath) -> DirectoryStream<NioPath> = Files::newDirectoryStream,
 ): String? {
     val attributes =
@@ -253,7 +257,7 @@ internal fun validateOptionalScriptDirectory(
         directoryStreamOpener(directory).use { entries ->
             for (entry in entries) {
                 val name = entry.fileName?.toString() ?: continue
-                if (!name.endsWith(".sh")) continue
+                if (!entryFilter(name)) continue
                 val entryAttributes =
                     readNoFollowAttributes(entry)
                         ?: return "Unreadable SDKMAN $label script."
@@ -272,35 +276,38 @@ internal fun validateOptionalScriptDirectory(
     }
 }
 
-private fun validateOptionalEtcConfig(etcDirectory: NioPath): String? {
-    val etcAttributes =
+private fun validateOptionalEtcConfig(etcDirectory: NioPath): String? =
+    validateOptionalEntry(etcDirectory, "etc directory", directory = true)
+        ?: validateOptionalEntry(etcDirectory.resolve("config"), "etc/config file", directory = false)
+
+/** sdkman-init.sh sources contrib/completion/bash/sdk when auto-completion is enabled. */
+private fun validateOptionalCompletionScript(contribDirectory: NioPath): String? {
+    val completionDirectory = contribDirectory.resolve("completion")
+    val bashCompletionDirectory = completionDirectory.resolve("bash")
+    return validateOptionalEntry(contribDirectory, "contrib directory", directory = true)
+        ?: validateOptionalEntry(completionDirectory, "contrib/completion directory", directory = true)
+        ?: validateOptionalEntry(bashCompletionDirectory, "contrib/completion/bash directory", directory = true)
+        ?: validateOptionalEntry(bashCompletionDirectory.resolve("sdk"), "completion script", directory = false)
+}
+
+/** An absent [path] is fine; a present one must be a non-symlink directory or regular file. */
+private fun validateOptionalEntry(
+    path: NioPath,
+    label: String,
+    directory: Boolean,
+): String? {
+    val attributes =
         try {
-            Files.readAttributes(etcDirectory, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         } catch (_: NoSuchFileException) {
             return null
         } catch (_: IOException) {
-            return "Unreadable SDKMAN etc directory."
+            return "Unreadable SDKMAN $label."
         } catch (_: SecurityException) {
-            return "Unreadable SDKMAN etc directory."
+            return "Unreadable SDKMAN $label."
         }
-    if (etcAttributes.isSymbolicLink || !etcAttributes.isDirectory) {
-        return "Unsafe SDKMAN etc directory."
-    }
-    val configPath = etcDirectory.resolve("config")
-    val configAttributes =
-        try {
-            Files.readAttributes(configPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        } catch (_: NoSuchFileException) {
-            return null
-        } catch (_: IOException) {
-            return "Unreadable SDKMAN etc/config file."
-        } catch (_: SecurityException) {
-            return "Unreadable SDKMAN etc/config file."
-        }
-    if (configAttributes.isSymbolicLink || !configAttributes.isRegularFile) {
-        return "Unsafe SDKMAN etc/config file."
-    }
-    return null
+    val expectedType = if (directory) attributes.isDirectory else attributes.isRegularFile
+    return if (attributes.isSymbolicLink || !expectedType) "Unsafe SDKMAN $label." else null
 }
 
 private fun readNoFollowAttributes(path: NioPath): BasicFileAttributes? =
