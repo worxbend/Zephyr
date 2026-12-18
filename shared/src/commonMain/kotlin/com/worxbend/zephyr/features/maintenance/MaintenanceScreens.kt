@@ -15,6 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -57,6 +58,10 @@ internal fun StorageCenterScreen(
     viewModel: ZephyrViewModel,
 ) {
     val inventory = state.storageInventory
+    val admittedCleanupVersions =
+        remember(state.localOnlyScanProgress, state.protectedVersions, state.candidates) {
+            trustedCleanupVersionsByCandidate(state, state.candidates)
+        }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val badgesMaxHeight = maxHeight * 0.25f
         Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
@@ -143,15 +148,9 @@ internal fun StorageCenterScreen(
                         ) { entry ->
                             StorageVersionRow(
                                 entry = entry,
-                                onReviewCleanup = {
-                                    viewModel.requestTransaction(
-                                        if (entry.cleanupDisposition == StorageCleanupDisposition.VerifiedLocalOnly) {
-                                            SdkmanTransaction.CleanLocalOnly(entry.candidate, listOf(entry.version))
-                                        } else {
-                                            SdkmanTransaction.Uninstall(entry.candidate, entry.version)
-                                        },
-                                    )
-                                },
+                                cleanupAction = storageCleanupAction(entry, admittedCleanupVersions),
+                                onReview = viewModel::requestTransaction,
+                                onScanLocalOnly = { viewModel.navigate(ZephyrRoute.LocalOnly) },
                             )
                         }
                     }
@@ -170,7 +169,9 @@ private fun storageTotalLabel(total: StorageTotal): String =
 @Composable
 private fun StorageVersionRow(
     entry: VersionStorage,
-    onReviewCleanup: () -> Unit,
+    cleanupAction: StorageCleanupAction,
+    onReview: (SdkmanTransaction) -> Unit,
+    onScanLocalOnly: () -> Unit,
 ) {
     ZephyrPanel(Modifier.fillMaxWidth()) {
         ZephyrRecordLayout(
@@ -209,10 +210,20 @@ private fun StorageVersionRow(
                 }
             },
         ) {
-            if (entry.cleanupDisposition.eligible) {
-                OutlinedButton(onClick = onReviewCleanup) {
-                    Text("Review cleanup")
+            when (cleanupAction) {
+                is StorageCleanupAction.Review -> {
+                    OutlinedButton(onClick = { onReview(cleanupAction.transaction) }) {
+                        Text("Review cleanup")
+                    }
                 }
+
+                StorageCleanupAction.RequiresAudit -> {
+                    TextButton(onClick = onScanLocalOnly) {
+                        Text("Scan local-only first")
+                    }
+                }
+
+                StorageCleanupAction.Unavailable -> {}
             }
         }
     }

@@ -11,6 +11,10 @@ import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.RemoteEvidenceState
 import com.worxbend.zephyr.domain.SdkmanStatus
+import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.StorageCleanupDisposition
+import com.worxbend.zephyr.domain.StorageMeasurement
+import com.worxbend.zephyr.domain.VersionStorage
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlin.test.Test
@@ -129,6 +133,76 @@ class CleanupPresentationTest {
         assertTrue(trustedCleanupVersions(state, invalidated).isEmpty())
         assertEquals(mapOf("gradle" to emptyList()), trustedCleanupVersionsByCandidate(state, listOf(invalidated)))
     }
+
+    @Test
+    fun storageLocalOnlyCleanupIsReviewableOnlyForVersionsTheTrustedAuditAdmitted() {
+        val gradle = candidate("gradle", listOf("7.6", "8.0"))
+        val scanProgress =
+            LocalOnlyScanProgress(
+                candidates =
+                    listOf(
+                        LocalOnlyCandidateScanProgress(
+                            candidate = "gradle",
+                            status = LocalOnlyCandidateScanStatus.Completed,
+                            finding = candidate("gradle", listOf("7.6")),
+                        ),
+                    ),
+                running = false,
+            )
+        val admitted = trustedCleanupVersionsByCandidate(readyState(listOf(gradle), scanProgress), listOf(gradle))
+        val audited = storage("gradle", "7.6", RemoteAvailability.LocalOnly)
+        val unaudited = storage("gradle", "8.0", RemoteAvailability.LocalOnly)
+        assertEquals(StorageCleanupDisposition.VerifiedLocalOnly, audited.cleanupDisposition)
+        assertEquals(StorageCleanupDisposition.VerifiedLocalOnly, unaudited.cleanupDisposition)
+
+        assertEquals(
+            StorageCleanupAction.Review(SdkmanTransaction.CleanLocalOnly("gradle", listOf("7.6"))),
+            storageCleanupAction(audited, admitted),
+        )
+        assertEquals(StorageCleanupAction.RequiresAudit, storageCleanupAction(unaudited, admitted))
+        assertEquals(StorageCleanupAction.RequiresAudit, storageCleanupAction(audited, emptyMap()))
+        assertEquals(StorageCleanupAction.RequiresAudit, storageCleanupAction(audited, mapOf("maven" to listOf("7.6"))))
+    }
+
+    @Test
+    fun storageCleanupUninstallsOptionalVersionsAndOffersNothingForBlockedOnes() {
+        val optional = storage("gradle", "8.0", RemoteAvailability.Available)
+        val default = storage("gradle", "7.6", RemoteAvailability.LocalOnly, isDefault = true)
+        val protected = storage("gradle", "7.5", RemoteAvailability.LocalOnly, isProtected = true)
+        assertEquals(StorageCleanupDisposition.OptionalNonDefault, optional.cleanupDisposition)
+        assertEquals(StorageCleanupDisposition.BlockedDefault, default.cleanupDisposition)
+        assertEquals(StorageCleanupDisposition.BlockedProtected, protected.cleanupDisposition)
+        // Even an admission for the same versions cannot unblock the current default or a protected version.
+        val admitted = mapOf("gradle" to listOf("7.5", "7.6", "8.0"))
+
+        assertEquals(
+            StorageCleanupAction.Review(SdkmanTransaction.Uninstall("gradle", "8.0")),
+            storageCleanupAction(optional, emptyMap()),
+        )
+        assertEquals(
+            StorageCleanupAction.Review(SdkmanTransaction.Uninstall("gradle", "8.0")),
+            storageCleanupAction(optional, admitted),
+        )
+        assertEquals(StorageCleanupAction.Unavailable, storageCleanupAction(default, admitted))
+        assertEquals(StorageCleanupAction.Unavailable, storageCleanupAction(protected, admitted))
+    }
+
+    private fun storage(
+        candidate: String,
+        version: String,
+        remoteAvailability: RemoteAvailability,
+        isDefault: Boolean = false,
+        isProtected: Boolean = false,
+    ): VersionStorage =
+        VersionStorage(
+            candidate = candidate,
+            candidateDisplayName = candidate.replaceFirstChar(Char::titlecase),
+            version = version,
+            measurement = StorageMeasurement.Exact(1_024),
+            isDefault = isDefault,
+            isProtected = isProtected,
+            remoteAvailability = remoteAvailability,
+        )
 
     private fun candidate(
         name: String,

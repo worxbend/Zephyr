@@ -1,6 +1,9 @@
 package com.worxbend.zephyr.features.maintenance
 
 import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.StorageCleanupDisposition
+import com.worxbend.zephyr.domain.VersionStorage
 import com.worxbend.zephyr.domain.cleanupEligibility
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 
@@ -40,3 +43,39 @@ private fun trustedCleanupVersions(
     val admitted = cleanupEligibility(finding, state.protectedVersions, evidenceTrusted = true).eligibleVersions.toSet()
     return cleanupEligibility(candidate, state.protectedVersions, evidenceTrusted = true).eligibleVersions.filter { it in admitted }
 }
+
+/** What a Storage Center row offers; local-only cleanup is reviewable only once the trusted audit admits the version. */
+internal sealed interface StorageCleanupAction {
+    data class Review(
+        val transaction: SdkmanTransaction,
+    ) : StorageCleanupAction
+
+    data object RequiresAudit : StorageCleanupAction
+
+    data object Unavailable : StorageCleanupAction
+}
+
+/** [admitted] is [trustedCleanupVersionsByCandidate]: the same gate the view model applies to local-only cleanup. */
+internal fun storageCleanupAction(
+    entry: VersionStorage,
+    admitted: Map<String, List<String>>,
+): StorageCleanupAction =
+    when (entry.cleanupDisposition) {
+        StorageCleanupDisposition.VerifiedLocalOnly -> {
+            if (entry.version in admitted[entry.candidate].orEmpty()) {
+                StorageCleanupAction.Review(SdkmanTransaction.CleanLocalOnly(entry.candidate, listOf(entry.version)))
+            } else {
+                StorageCleanupAction.RequiresAudit
+            }
+        }
+
+        StorageCleanupDisposition.OptionalNonDefault -> {
+            StorageCleanupAction.Review(SdkmanTransaction.Uninstall(entry.candidate, entry.version))
+        }
+
+        StorageCleanupDisposition.BlockedDefault,
+        StorageCleanupDisposition.BlockedProtected,
+        -> {
+            StorageCleanupAction.Unavailable
+        }
+    }

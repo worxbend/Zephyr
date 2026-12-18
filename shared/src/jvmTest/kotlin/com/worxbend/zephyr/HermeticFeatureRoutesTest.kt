@@ -39,6 +39,7 @@ import com.worxbend.zephyr.data.EnvironmentSnapshotExportResult
 import com.worxbend.zephyr.data.EnvironmentSnapshotService
 import com.worxbend.zephyr.data.OperationStore
 import com.worxbend.zephyr.data.ProxyConfiguration
+import com.worxbend.zephyr.data.SdkmanHomeSelectionResult
 import com.worxbend.zephyr.data.SdkmanRcDocument
 import com.worxbend.zephyr.data.SdkmanRepository
 import com.worxbend.zephyr.data.SnapshotCandidate
@@ -73,7 +74,10 @@ import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.SnapshotRestoreProgress
+import com.worxbend.zephyr.domain.StorageInventory
+import com.worxbend.zephyr.domain.StorageMeasurement
 import com.worxbend.zephyr.domain.UninstallTarget
+import com.worxbend.zephyr.domain.VersionStorage
 import com.worxbend.zephyr.domain.recoveryGuidance
 import com.worxbend.zephyr.domain.resumableCommands
 import com.worxbend.zephyr.features.catalog.BrowseScreen
@@ -84,6 +88,7 @@ import com.worxbend.zephyr.features.catalog.InstalledJdkScreen
 import com.worxbend.zephyr.features.catalog.InstalledSdksScreen
 import com.worxbend.zephyr.features.maintenance.BatchUninstallScreen
 import com.worxbend.zephyr.features.maintenance.LocalOnlyScreen
+import com.worxbend.zephyr.features.maintenance.StorageCenterScreen
 import com.worxbend.zephyr.features.settings.SettingsScreen
 import com.worxbend.zephyr.features.tasks.OperationHistoryScreen
 import com.worxbend.zephyr.features.toolchains.EnvironmentSnapshotScreen
@@ -733,6 +738,84 @@ class HermeticFeatureRoutesTest {
                 .performScrollTo()
                 .assertExists()
                 .assertTextColor(expectedErrorColor)
+        }
+
+    @Test
+    fun actualSettingsRouteKeepsLoadErrorAndRetryWhileChoosingSdkmanHome() =
+        runDesktopComposeUiTest(width = 1000, height = 900) {
+            val ports = MemoryRouteServices()
+            ports.proxyLoad = { error("Vault locked") }
+            val homeGate = CompletableDeferred<SdkmanHomeSelectionResult>()
+            ports.chooseHome = { homeGate.await() }
+            setContent { MemoryRouteHost(ports) { SettingsScreen(settings = AppSettings(), onSettingsChange = {}) } }
+            onNodeWithText("Vault locked").assertExists()
+
+            onNodeWithText("Choose SDKMAN home…").performScrollTo().performClick()
+            onNodeWithText("Choose SDKMAN home…").assertIsNotEnabled()
+            onNodeWithText("Loading service settings…").assertDoesNotExist()
+            onNodeWithText("Loading…").assertDoesNotExist()
+            onNodeWithText("Unavailable").assertExists()
+            onNodeWithText("Vault locked").assertExists()
+            onNodeWithText("Retry loading service settings").performScrollTo().assertIsNotEnabled()
+
+            homeGate.complete(SdkmanHomeSelectionResult(success = true, path = "gated-memory-home", message = "Selected in memory"))
+            waitUntil { onAllNodesWithText("gated-memory-home").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText("Vault locked").assertExists()
+            onNodeWithText("Retry loading service settings").performScrollTo().assertIsEnabled()
+        }
+
+    @Test
+    fun actualStorageCenterOffersLocalOnlyCleanupReviewOnlyAfterTrustedAudit() =
+        runDesktopComposeUiTest(width = 1100, height = 900) {
+            val ports = MemoryRouteServices()
+            val gradle = memoryLocalOnlyCandidate()
+            val inventory =
+                StorageInventory(
+                    versions =
+                        listOf("default", "removable").map { version ->
+                            VersionStorage(
+                                candidate = "gradle",
+                                candidateDisplayName = "Gradle",
+                                version = version,
+                                measurement = StorageMeasurement.Exact(1_024),
+                                isDefault = version == "default",
+                                isProtected = false,
+                                remoteAvailability = RemoteAvailability.LocalOnly,
+                            )
+                        },
+                    scannedAtEpochMillis = 1,
+                )
+            val unaudited = memoryReady(listOf(gradle)).copy(storageInventory = inventory)
+            var state by mutableStateOf(unaudited)
+            val viewModel = idleViewModel()
+            try {
+                setContent { MemoryRouteHost(ports) { StorageCenterScreen(state, viewModel) } }
+                onNodeWithText("Gradle removable").assertExists()
+                onNodeWithText("Scan local-only first").assertExists()
+                onNodeWithText("Review cleanup").assertDoesNotExist()
+
+                runOnIdle {
+                    state =
+                        unaudited.copy(
+                            localOnlyScanProgress =
+                                LocalOnlyScanProgress(
+                                    candidates =
+                                        listOf(
+                                            LocalOnlyCandidateScanProgress(
+                                                candidate = "gradle",
+                                                status = LocalOnlyCandidateScanStatus.Completed,
+                                                finding = gradle,
+                                            ),
+                                        ),
+                                    running = false,
+                                ),
+                        )
+                }
+                onNodeWithText("Review cleanup").assertExists()
+                onNodeWithText("Scan local-only first").assertDoesNotExist()
+            } finally {
+                viewModel.close()
+            }
         }
 
     @Test

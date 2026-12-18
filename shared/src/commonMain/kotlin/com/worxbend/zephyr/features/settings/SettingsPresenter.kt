@@ -34,6 +34,8 @@ data class SettingsState(
     val proxyMessageIsError: Boolean = false,
     val sdkmanHomeMessageIsError: Boolean = false,
     val portablePreferencesMessageIsError: Boolean = false,
+    /** Only the service-settings load; [busy] also covers home, proxy and preferences work. */
+    val loading: Boolean = false,
 )
 
 private enum class SettingsSection {
@@ -219,11 +221,11 @@ class SettingsPresenter(
                 if (current.busy || (requireLoaded && !current.loaded)) {
                     null
                 } else {
-                    current.clearSectionFeedback(section).copy(busy = true)
+                    current.clearSectionFeedback(section).copy(busy = true, loading = section == SettingsSection.Load)
                 }
             },
             onFailure = { current, message -> current.withSectionError(section, message) },
-            release = { it.copy(busy = false) },
+            release = { it.copy(busy = false, loading = false) },
             action = action,
         )
     }

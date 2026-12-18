@@ -97,6 +97,7 @@ internal fun SettingsScreen(
         }
         ServiceSettingsLoadStatus(
             loaded = workflow.loaded,
+            loading = workflow.loading,
             busy = workflow.busy,
             loadError = workflow.loadError,
             onRetryLoad = presenter::load,
@@ -106,6 +107,7 @@ internal fun SettingsScreen(
         PrivacySettingsSection(settings = settings, onSettingsChange = onSettingsChange)
         SdkmanInstallationSection(
             loaded = workflow.loaded,
+            loading = workflow.loading,
             customSdkmanHome = workflow.customSdkmanHome,
             busy = workflow.busy,
             message = workflow.sdkmanHomeMessage,
@@ -189,12 +191,13 @@ private fun SettingsSaveStatusBanner(
 @Composable
 private fun ServiceSettingsLoadStatus(
     loaded: Boolean,
+    loading: Boolean,
     busy: Boolean,
     loadError: String?,
     onRetryLoad: () -> Unit,
 ) {
     when {
-        !loaded && busy -> {
+        !loaded && loading -> {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -210,7 +213,7 @@ private fun ServiceSettingsLoadStatus(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
-                ZephyrToolbarButton("Retry loading service settings", onClick = onRetryLoad)
+                ZephyrToolbarButton("Retry loading service settings", onClick = onRetryLoad, enabled = !busy)
                 loadError?.let { InlineFeedbackText(message = it, isError = true) }
             }
         }
@@ -378,6 +381,7 @@ private fun PrivacySettingsSection(
 @Composable
 private fun SdkmanInstallationSection(
     loaded: Boolean,
+    loading: Boolean,
     customSdkmanHome: String?,
     busy: Boolean,
     message: String?,
@@ -389,7 +393,7 @@ private fun SdkmanInstallationSection(
         when {
             customSdkmanHome != null -> customSdkmanHome
             loaded -> "Automatic discovery"
-            busy -> "Loading…"
+            loading -> "Loading…"
             else -> "Unavailable"
         }
     SettingsGroup(

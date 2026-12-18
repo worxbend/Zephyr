@@ -12,6 +12,7 @@ import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.PortablePreferences
 import com.worxbend.zephyr.settings.ThemePreference
 import com.worxbend.zephyr.settings.portablePreferences
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -70,6 +71,38 @@ class SettingsPresenterTest {
             assertEquals(1, clearPasswordCalls)
             assertEquals("Password cleared in memory", presenter.state.value.proxyMessage)
             assertFalse(presenter.state.value.proxyMessageIsError)
+            presenter.close()
+        }
+
+    @Test
+    fun choosingHomeAfterFailedLoadIsBusyButNotLoadingAndKeepsLoadError() =
+        runTest {
+            val ports = MemoryRouteServices()
+            ports.proxyLoad = { error("Keyring unavailable") }
+            val homeGate = CompletableDeferred<SdkmanHomeSelectionResult>()
+            ports.chooseHome = { homeGate.await() }
+            val presenter = SettingsPresenter(ports.proxy, ports.sdkmanHome, ports.preferences, backgroundScope)
+            assertTrue(presenter.state.value.loading)
+            runCurrent()
+            assertFalse(presenter.state.value.loading)
+            assertFalse(presenter.state.value.busy)
+            assertEquals("Keyring unavailable", presenter.state.value.loadError)
+
+            presenter.chooseHome()
+            runCurrent()
+
+            assertTrue(presenter.state.value.busy)
+            assertFalse(presenter.state.value.loading)
+            assertFalse(presenter.state.value.loaded)
+            assertEquals("Keyring unavailable", presenter.state.value.loadError)
+
+            homeGate.complete(SdkmanHomeSelectionResult(success = true, path = "/gated-home", message = "Selected"))
+            runCurrent()
+
+            assertFalse(presenter.state.value.busy)
+            assertFalse(presenter.state.value.loading)
+            assertEquals("/gated-home", presenter.state.value.customSdkmanHome)
+            assertEquals("Keyring unavailable", presenter.state.value.loadError)
             presenter.close()
         }
 
@@ -259,6 +292,7 @@ class SettingsPresenterTest {
             runCurrent()
             assertEquals(0, proxyLoads)
             assertFalse(presenter.state.value.busy)
+            assertFalse(presenter.state.value.loading)
 
             presenter.load()
             presenter.chooseHome()

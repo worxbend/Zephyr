@@ -45,6 +45,7 @@ internal class MemoryRouteServices {
     var snapshot = EnvironmentSnapshot(capturedAtEpochMillis = 42, candidates = listOf(SnapshotCandidate("gradle", "9.0", listOf("9.0"))))
     var snapshotWrites = emptyList<EnvironmentSnapshot>()
     var proxyLoad: (suspend () -> ProxyConfiguration)? = null
+    var chooseHome: (suspend () -> SdkmanHomeSelectionResult)? = null
     var chooseProject: (suspend () -> SdkmanRcDocument?)? = null
     var readWorkspace: (suspend (ProjectWorkspaceReference) -> ProjectWorkspaceDocument)? = null
     var launchResult = TerminalLaunchResult(true, "Memory terminal")
@@ -75,7 +76,8 @@ internal class MemoryRouteServices {
         object : SdkmanHomeConfigurationService {
             override suspend fun configuredPath() = home
 
-            override suspend fun chooseAndSave() = SdkmanHomeSelectionResult(true, "chosen-memory-home", "Selected in memory")
+            override suspend fun chooseAndSave() =
+                chooseHome?.invoke() ?: SdkmanHomeSelectionResult(true, "chosen-memory-home", "Selected in memory")
 
             override suspend fun clear() = clearHomeResult
         }
