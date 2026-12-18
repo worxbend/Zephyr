@@ -7,9 +7,11 @@ import com.worxbend.zephyr.storage.AtomicDocumentStore
 import com.worxbend.zephyr.storage.resolveXdgDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
@@ -17,6 +19,10 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import java.util.Base64
 
+/**
+ * Same failure rule as [JvmOperationStore]: environmental I/O errors are retried on the next call, while
+ * content or structure failures poison this instance so an empty caller fallback cannot erase evidence.
+ */
 internal class JvmActivityStore(
     destination: Path = defaultActivityStorePath(),
     private val sensitivePaths: () -> List<String> = ::defaultSensitiveExportPaths,
@@ -33,23 +39,28 @@ internal class JvmActivityStore(
     override suspend fun load(): List<ActivityEvent> =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                checkReadable()
-                    .sortedByDescending(ActivityEvent::timestampEpochMillis)
-                    .take(retentionLimit)
+                runInterruptible {
+                    checkReadable()
+                        .sortedByDescending(ActivityEvent::timestampEpochMillis)
+                        .take(retentionLimit)
+                }
             }
         }
 
     override suspend fun save(events: List<ActivityEvent>) =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                // Revalidate even if load was not called or the file changed after successful hydration.
-                // A failed read poisons this instance so an empty caller fallback cannot overwrite evidence.
-                checkReadable()
-                val retained =
-                    events
-                        .sortedByDescending(ActivityEvent::timestampEpochMillis)
-                        .take(retentionLimit)
-                document.replace(renderActivityLedger(retained, sensitivePaths()))
+                // Interrupting the blocking work is safe: replacement is temp-file-then-atomic-move.
+                runInterruptible {
+                    // Revalidate even if load was not called or the file changed after successful hydration.
+                    // A content failure poisons this instance so an empty caller fallback cannot overwrite evidence.
+                    checkReadable()
+                    val retained =
+                        events
+                            .sortedByDescending(ActivityEvent::timestampEpochMillis)
+                            .take(retentionLimit)
+                    document.replace(renderActivityLedger(retained, sensitivePaths()))
+                }
             }
         }
 
@@ -60,18 +71,26 @@ internal class JvmActivityStore(
                 document.read()
             } catch (cancellation: CancellationException) {
                 throw cancellation
+            } catch (malformed: CharacterCodingException) {
+                throw poison(malformed)
+            } catch (environmental: IOException) {
+                // Includes ClosedByInterruptException: the original is untouched, so the next call re-reads it.
+                throw environmental
             } catch (failure: Exception) {
-                blocked = failure
-                throw failure
+                throw poison(failure)
             }
         return try {
             content?.let(::parseActivityLedger).orEmpty()
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (failure: Exception) {
-            blocked = failure
-            throw failure
+            throw poison(failure)
         }
+    }
+
+    private fun poison(failure: Exception): Exception {
+        blocked = failure
+        return failure
     }
 }
 

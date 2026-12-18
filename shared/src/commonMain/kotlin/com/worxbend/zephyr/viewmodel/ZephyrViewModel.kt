@@ -1983,6 +1983,10 @@ internal class ActivityLedgerController(
     private val pendingPersistJobs = MutableStateFlow<Set<Job>>(emptySet())
     private val snapshot = MutableStateFlow(Snapshot())
 
+    // An empty job set only means nothing is queued; these revisions say whether the latest snapshot reached disk.
+    private val requestedRevision = MutableStateFlow(0L)
+    private val persistedRevision = MutableStateFlow(0L)
+
     fun currentEvents(): List<ActivityEvent> = snapshot.value.events
 
     fun beginReload() {
@@ -2089,13 +2093,12 @@ internal class ActivityLedgerController(
 
     fun persistAsync() {
         if (!readable.value) return
+        requestedRevision.update { it + 1L }
         val job =
             persistScope.launch(start = CoroutineStart.LAZY) {
                 storeMutex.withLock {
                     if (!readable.value) return@withLock
-                    val eventsToSave = snapshot.value.events
-                    runCatchingCancellable { store.save(eventsToSave) }
-                        .onFailure { ZephyrLogger.warn("Unable to persist the activity ledger.", it) }
+                    saveLatestSnapshot()
                 }
             }
         pendingPersistJobs.update { it + job }
@@ -2103,16 +2106,41 @@ internal class ActivityLedgerController(
         job.start()
     }
 
+    /** True only when the latest requested snapshot was saved, or the ledger is unreadable and never written. */
     suspend fun drainPersistence(budgetMillis: Long): Boolean {
         if (budgetMillis <= 0L) {
-            return pendingPersistJobs.value.isEmpty() && !storeMutex.isLocked
+            return pendingPersistJobs.value.isEmpty() && !storeMutex.isLocked && isCaughtUp()
         }
         return withTimeoutOrNull(budgetMillis) {
             drainPendingJobs()
-            storeMutex.withLock {}
-            true
+            persistLatestIfBehind()
+            isCaughtUp()
         } ?: false
     }
+
+    /**
+     * Saves in the caller's coroutine, so a shutdown retry still persists the snapshot whose queued save was
+     * cancelled with [persistScope] or failed.
+     */
+    private suspend fun persistLatestIfBehind() {
+        storeMutex.withLock {
+            if (readable.value && persistedRevision.value < requestedRevision.value) {
+                saveLatestSnapshot()
+            }
+        }
+    }
+
+    /** Callers hold [storeMutex]. */
+    private suspend fun saveLatestSnapshot() {
+        // Read the revision before the events: every snapshot change precedes its revision bump.
+        val target = requestedRevision.value
+        val eventsToSave = snapshot.value.events
+        runCatchingCancellable { store.save(eventsToSave) }
+            .onSuccess { persistedRevision.update { current -> maxOf(current, target) } }
+            .onFailure { ZephyrLogger.warn("Unable to persist the activity ledger.", it) }
+    }
+
+    private fun isCaughtUp(): Boolean = !readable.value || persistedRevision.value >= requestedRevision.value
 
     private suspend fun drainPendingJobs() {
         while (true) {

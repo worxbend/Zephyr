@@ -3,10 +3,19 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.domain.ActivityAction
 import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assume.assumeTrue
+import java.io.IOException
 import java.nio.charset.MalformedInputException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -204,6 +213,74 @@ class JvmActivityStoreTest {
                 Files.delete(invalidUtf8Path)
                 assertSame(readFailure, assertFailsWith<MalformedInputException> { poisoned.save(emptyList()) })
                 assertFalse(Files.exists(invalidUtf8Path))
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun transientReadFailureIsRetriedOnTheNextSaveInsteadOfPoisoningTheStore() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-activity-transient-read-")
+            try {
+                val path = directory.resolve("activity.ledger")
+                val store = JvmActivityStore(path, sensitivePaths = { emptyList() })
+                val first = ActivityEvent(1, 100, ActivitySeverity.Info, "Installed Java")
+                val second = ActivityEvent(2, 200, ActivitySeverity.Warning, "Task execution was interrupted")
+                store.save(listOf(first))
+                val permissions = Files.getPosixFilePermissions(directory)
+                Files.setPosixFilePermissions(directory, emptySet())
+                try {
+                    assumeTrue("Directory permissions are not enforced for this user.", !Files.isReadable(path))
+                    assertFailsWith<IOException> { store.save(listOf(second, first)) }
+                } finally {
+                    Files.setPosixFilePermissions(directory, permissions)
+                }
+                assertEquals(listOf(first), JvmActivityStore(path, sensitivePaths = { emptyList() }).load())
+
+                store.save(listOf(second, first))
+
+                assertEquals(listOf(second, first), store.load())
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun cancellingABlockedSaveInterruptsItAndLeavesTheOriginalAndStoreUsable() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-activity-interruptible-save-")
+            try {
+                val path = directory.resolve("activity.ledger")
+                val blockNextSave = AtomicBoolean(false)
+                val entered = CompletableDeferred<Unit>()
+                val interrupted = AtomicBoolean(false)
+                val store =
+                    JvmActivityStore(path, sensitivePaths = {
+                        if (blockNextSave.getAndSet(false)) {
+                            entered.complete(Unit)
+                            try {
+                                CountDownLatch(1).await(10, TimeUnit.SECONDS)
+                            } catch (failure: InterruptedException) {
+                                interrupted.set(true)
+                                throw failure
+                            }
+                        }
+                        emptyList()
+                    })
+                val original = ActivityEvent(1, 100, ActivitySeverity.Info, "Installed Java")
+                val updated = ActivityEvent(2, 200, ActivitySeverity.Warning, "Task execution was interrupted")
+                store.save(listOf(original))
+                blockNextSave.set(true)
+                val save = launch { store.save(listOf(updated, original)) }
+                entered.await()
+
+                withTimeout(5_000) { save.cancelAndJoin() }
+
+                assertTrue(interrupted.get())
+                assertEquals(listOf(original), JvmActivityStore(path, sensitivePaths = { emptyList() }).load())
+                store.save(listOf(updated, original))
+                assertEquals(listOf(updated, original), store.load())
             } finally {
                 directory.toFile().deleteRecursively()
             }

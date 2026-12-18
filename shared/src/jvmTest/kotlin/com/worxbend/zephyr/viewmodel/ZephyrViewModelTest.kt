@@ -2712,6 +2712,95 @@ class ZephyrViewModelTest {
         }
 
     @Test
+    fun shutdownRetryPersistsNewestActivityWhoseSaveTheTimedOutAttemptCancelled() =
+        runTest {
+            val saveStarted = CompletableDeferred<Unit>()
+            val saveGate = CompletableDeferred<Unit>()
+            var savedEvents: List<ActivityEvent>? = null
+            val gatedActivityStore =
+                object : ActivityStore {
+                    override suspend fun load(): List<ActivityEvent> = listOf(ActivityEvent(1L, 100L, ActivitySeverity.Info, "Initial"))
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        saveStarted.complete(Unit)
+                        saveGate.await()
+                        savedEvents = events
+                    }
+                }
+            val vm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    activityStore = gatedActivityStore,
+                )
+            try {
+                runCurrent()
+                vm.dismissActivity(1L)
+                runCurrent()
+                saveStarted.await()
+                vm.install("gradle", "8.14")
+                runCurrent()
+                assertEquals("Installed", assertIs<ZephyrUiState.Ready>(vm.state.value).activityEvents.first().message)
+
+                val timedOut = async { vm.shutdownAndJoin(timeoutMillis = 50L) }
+                advanceUntilIdle()
+                assertFalse(timedOut.await())
+                assertEquals(null, savedEvents)
+
+                saveGate.complete(Unit)
+                assertTrue(vm.shutdownAndJoin())
+                val saved = requireNotNull(savedEvents)
+                assertEquals(listOf("Installed", "Initial"), saved.map { it.message })
+                assertTrue(saved.single { it.id == 1L }.acknowledged)
+            } finally {
+                saveGate.complete(Unit)
+                vm.close()
+            }
+        }
+
+    @Test
+    fun shutdownReportsFailedActivitySaveAndRetryPersistsTheLatestEvents() =
+        runTest {
+            var storeAvailable = false
+            var saveAttempts = 0
+            var savedEvents: List<ActivityEvent>? = null
+            val unavailableActivityStore =
+                object : ActivityStore {
+                    override suspend fun load(): List<ActivityEvent> = listOf(ActivityEvent(1L, 100L, ActivitySeverity.Info, "Initial"))
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        saveAttempts++
+                        if (!storeAvailable) error("activity disk full")
+                        savedEvents = events
+                    }
+                }
+            val vm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    activityStore = unavailableActivityStore,
+                )
+            try {
+                runCurrent()
+                vm.dismissActivity(1L)
+                runCurrent()
+                assertEquals(1, saveAttempts)
+
+                assertFalse(vm.shutdownAndJoin())
+                assertEquals(2, saveAttempts, "The drain retries the unsaved snapshot once in the caller's coroutine")
+                assertEquals(null, savedEvents)
+
+                storeAvailable = true
+                assertTrue(vm.shutdownAndJoin())
+                assertTrue(requireNotNull(savedEvents).single().acknowledged)
+                assertTrue(vm.shutdownAndJoin(), "A caught-up ledger stays drained without another save")
+                assertEquals(3, saveAttempts)
+            } finally {
+                vm.close()
+            }
+        }
+
+    @Test
     fun refreshAllWhileDetailReadIsSuspendedDoesNotDropReloadOrLeaveDetailLoadingStuck() =
         runTest {
             val detailStarted = CompletableDeferred<Unit>()
