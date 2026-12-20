@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -38,7 +39,7 @@ class ProjectWorkspacesPresenter(
     private val service: ProjectToolchainService,
     private val terminal: TerminalLauncher,
     parentScope: CoroutineScope,
-    private val launchDispatcher: CoroutineDispatcher? = null,
+    private val launchDispatcher: CoroutineDispatcher? = Dispatchers.Default,
 ) {
     private val scope = childPresenterScope(parentScope)
     private val mutableState = MutableStateFlow(ProjectWorkspacesState())
@@ -89,6 +90,7 @@ class ProjectWorkspacesPresenter(
                     ) {
                         throw cancelled
                     } catch (failure: Exception) {
+                        if (!scope.isActive || !isActive) return@launch
                         ZephyrLogger.warn("Unable to read project workspace ${reference.sdkmanRcPath}.", failure)
                         errors[reference.sdkmanRcPath] = failure.messageOr("The project .sdkmanrc could not be read safely.")
                     }

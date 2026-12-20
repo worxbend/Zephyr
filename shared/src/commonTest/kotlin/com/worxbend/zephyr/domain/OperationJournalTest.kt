@@ -518,4 +518,18 @@ class OperationJournalTest {
             )
         }
     }
+
+    @Test
+    fun journalExportResultEnforcesNonBlankPathAndNonNegativeCount() {
+        val emptyExport = JournalExportResult("/tmp/journal.csv", 0)
+        assertEquals("/tmp/journal.csv", emptyExport.path)
+        assertEquals(0, emptyExport.exportedEntries)
+
+        val populatedExport = JournalExportResult("/tmp/journal.csv", 5)
+        assertEquals(5, populatedExport.exportedEntries)
+
+        assertFailsWith<IllegalArgumentException> { JournalExportResult("", 0) }
+        assertFailsWith<IllegalArgumentException> { JournalExportResult("  \t\n ", 1) }
+        assertFailsWith<IllegalArgumentException> { JournalExportResult("/tmp/journal.csv", -1) }
+    }
 }

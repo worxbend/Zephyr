@@ -253,7 +253,15 @@ internal class OperationRecovery(
             }
         }
 
-    private fun clampedNow(startedAtEpochMillis: Long): Long = maxOf(clock(), startedAtEpochMillis)
+    private fun clampedNow(startedAtEpochMillis: Long): Long =
+        try {
+            maxOf(clock(), startedAtEpochMillis)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ZephyrLogger.warn("Unable to read clock during task reconciliation; falling back to task start time.", failure)
+            startedAtEpochMillis
+        }
 
     private enum class ReconciliationMode {
         Restart,

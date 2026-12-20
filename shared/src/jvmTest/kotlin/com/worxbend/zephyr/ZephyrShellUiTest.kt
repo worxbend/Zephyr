@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.actions.ZephyrActionIds
 import com.worxbend.zephyr.actions.ZephyrActionRequest
 import com.worxbend.zephyr.data.BrowserLauncher
+import com.worxbend.zephyr.domain.ActivityAction
 import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
 import com.worxbend.zephyr.domain.BatchItemStatus
@@ -88,14 +89,19 @@ import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.SnapshotRestoreProgress
 import com.worxbend.zephyr.settings.AppSettings
+import com.worxbend.zephyr.settings.AppSettingsRepository
+import com.worxbend.zephyr.settings.AppSettingsStore
 import com.worxbend.zephyr.settings.MAX_NAVIGATION_WIDTH_DP
 import com.worxbend.zephyr.settings.MIN_NAVIGATION_WIDTH_DP
+import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.TextScale
+import com.worxbend.zephyr.settings.ThemePreference
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import java.util.concurrent.CopyOnWriteArrayList
@@ -2440,6 +2446,347 @@ class ZephyrShellUiTest {
             } finally {
                 firstGate.complete(false)
                 secondGate.complete(true)
+            }
+        }
+
+    @Test
+    fun keyboardActivatedMessageOverlayActionInvokesActionDismissesAndNotifiesFocusCallback() =
+        runDesktopComposeUiTest(width = 1000, height = 600) {
+            val dismissedIds = mutableListOf<Long>()
+            val triggeredActions = mutableListOf<ActivityAction>()
+            var focusedDismissals = 0
+            var overlayModel by mutableStateOf<MessageOverlayModel?>(
+                MessageOverlayModel(
+                    eventId = 88L,
+                    severity = ActivitySeverity.Error,
+                    message = "Install failed",
+                    action = ActivityAction.OpenTaskCenter,
+                ),
+            )
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    MessageOverlay(
+                        model = overlayModel,
+                        onDismiss = { id ->
+                            dismissedIds += id
+                            overlayModel = null
+                        },
+                        onAction = { action -> triggeredActions += action },
+                        onDismissedWhileFocused = { focusedDismissals++ },
+                    )
+                }
+            }
+            waitForIdle()
+            val directAction = onNodeWithText("Open Task Center")
+            directAction.performSemanticsAction(SemanticsActions.RequestFocus)
+            waitForIdle()
+            directAction.assertIsFocused()
+            onRoot().performKeyInput { pressKey(Key.Enter) }
+            waitForIdle()
+            assertEquals(listOf(ActivityAction.OpenTaskCenter), triggeredActions)
+            assertEquals(listOf(88L), dismissedIds)
+            assertEquals(1, focusedDismissals)
+            onNodeWithText("Install failed").assertDoesNotExist()
+        }
+
+    @Test
+    fun keyboardActivatedMessageOverlayActionInZephyrScreenKeepsCtrlKWorking() =
+        runDesktopComposeUiTest(width = 1100, height = 800) {
+            val ports = MemoryRouteServices()
+            val repository =
+                repositoryCalls.repository { method, _ ->
+                    when (method) {
+                        "detect" -> {
+                            SdkmanStatus(true, "memory-home")
+                        }
+
+                        "cliVersion" -> {
+                            "5.19.0"
+                        }
+
+                        "installedCandidates" -> {
+                            emptyList<Any>()
+                        }
+
+                        "cachedCatalog" -> {
+                            null
+                        }
+
+                        "catalog" -> {
+                            emptyList<Any>()
+                        }
+
+                        "checkConnectivity" -> {
+                            ConnectivityStatus.from(
+                                ConnectivityDiagnostic(
+                                    route = ConnectivityRouteKind.Direct,
+                                    checkedAtEpochMillis = 1_000L,
+                                    latencyMillis = 12L,
+                                    outcome = ConnectivityOutcome.Online,
+                                ),
+                            )
+                        }
+
+                        "mergedCandidate" -> {
+                            null
+                        }
+
+                        "integrityChecks" -> {
+                            emptyList<Any>()
+                        }
+
+                        "protectedVersions" -> {
+                            emptySet<Any>()
+                        }
+
+                        "estimateDiskImpact" -> {
+                            DiskImpactEstimate(DiskImpactKind.None, null, null, EstimateConfidence.Exact, "No disk change")
+                        }
+
+                        "install" -> {
+                            error("Simulated install failure")
+                        }
+
+                        else -> {
+                            repositoryCalls.reject(method)
+                        }
+                    }
+                }
+            val viewModel = ZephyrViewModel(repository, UnconfinedTestDispatcher())
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                // Trigger a real failed transaction so ViewModel emits an ActivityEvent with ActivityAction.OpenTaskCenter.
+                runOnIdle {
+                    viewModel.requestTransaction(SdkmanTransaction.Install("gradle", "9.0"))
+                    viewModel.confirmTransaction()
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("Open Task Center").fetchSemanticsNodes().isNotEmpty()
+                }
+
+                val actionButton = onNodeWithText("Open Task Center")
+                actionButton.performSemanticsAction(SemanticsActions.RequestFocus)
+                waitForIdle()
+                actionButton.assertIsFocused()
+
+                onRoot().performKeyInput { pressKey(Key.Enter) }
+                waitForIdle()
+
+                assertEquals(ZephyrRoute.History, (viewModel.state.value as ZephyrUiState.Ready).route)
+                onNodeWithText("Open Task Center").assertDoesNotExist()
+                assertTrue((viewModel.state.value as ZephyrUiState.Ready).activityEvents.all { it.acknowledged })
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun workbenchSidebarSkipsRecompositionOnUnrelatedSettingsSaveStatusAndBusyLabelChanges() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val viewModel = idleViewModel()
+            val ports = MemoryRouteServices()
+            val saveStatusFlow = MutableStateFlow<SettingsSaveStatus>(SettingsSaveStatus.Saved(0))
+            var state by mutableStateOf(memoryReady().copy(route = ZephyrRoute.Settings))
+            var sidebarCompositions = 0
+            try {
+                setContent {
+                    CompositionLocalProvider(
+                        LocalAppServices provides ports.services,
+                        LocalSidebarRecompositionObserver provides { sidebarCompositions++ },
+                    ) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = state,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                                settingsSaveStatusFlow = saveStatusFlow,
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+                val baseline = sidebarCompositions
+                assertTrue(baseline >= 1)
+
+                // Emitting saveStatus transitions while on Settings must not recompose WorkbenchSidebar.
+                runOnIdle { saveStatusFlow.value = SettingsSaveStatus.Dirty(1, 0) }
+                waitForIdle()
+                runOnIdle { saveStatusFlow.value = SettingsSaveStatus.Saving(1, 0) }
+                waitForIdle()
+                runOnIdle { saveStatusFlow.value = SettingsSaveStatus.Saved(1) }
+                waitForIdle()
+                assertEquals(baseline, sidebarCompositions, "settingsSaveStatus transitions must not recompose WorkbenchSidebar")
+
+                // Changing busyLabel-only flags must not recompose WorkbenchSidebar.
+                runOnIdle { state = state.copy(isRefreshing = true) }
+                waitForIdle()
+                runOnIdle { state = state.copy(isRefreshing = false, journalExportInProgress = true) }
+                waitForIdle()
+                runOnIdle { state = state.copy(journalExportInProgress = false) }
+                waitForIdle()
+                assertEquals(baseline, sidebarCompositions, "busyLabel transitions must not recompose WorkbenchSidebar")
+
+                // Sanity check: changing a sidebar-relevant field DOES recompose WorkbenchSidebar.
+                runOnIdle { state = state.copy(route = ZephyrRoute.About) }
+                waitForIdle()
+                assertTrue(sidebarCompositions > baseline, "Route change must recompose WorkbenchSidebar")
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun rootAppTransitionsLoadingSdkmanMissingReadyAndTogglesTheme() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val ports = MemoryRouteServices()
+            var sdkmanPresent = false
+            val viewModelDispatcher = StandardTestDispatcher()
+            val settingsDispatcher = StandardTestDispatcher()
+            val repository =
+                repositoryCalls.repository { method, _ ->
+                    when (method) {
+                        "detect" -> {
+                            if (sdkmanPresent) {
+                                SdkmanStatus(isInstalled = true, home = "memory-home")
+                            } else {
+                                SdkmanStatus(isInstalled = false, home = null, reason = "Simulated missing SDKMAN dir")
+                            }
+                        }
+
+                        "cliVersion" -> {
+                            "5.19.0"
+                        }
+
+                        "installedCandidates" -> {
+                            emptyList<Any>()
+                        }
+
+                        "cachedCatalog" -> {
+                            null
+                        }
+
+                        "catalog" -> {
+                            emptyList<Any>()
+                        }
+
+                        "checkConnectivity" -> {
+                            ConnectivityStatus.from(
+                                ConnectivityDiagnostic(
+                                    route = ConnectivityRouteKind.Direct,
+                                    checkedAtEpochMillis = 1_000L,
+                                    latencyMillis = 12L,
+                                    outcome = ConnectivityOutcome.Online,
+                                ),
+                            )
+                        }
+
+                        "mergedCandidate" -> {
+                            null
+                        }
+
+                        "integrityChecks" -> {
+                            emptyList<Any>()
+                        }
+
+                        "protectedVersions" -> {
+                            emptySet<Any>()
+                        }
+
+                        else -> {
+                            repositoryCalls.reject(method)
+                        }
+                    }
+                }
+            var persistedSettings = AppSettings(themePreference = ThemePreference.Light)
+            val settingsStore =
+                AppSettingsStore(
+                    repository =
+                        object : AppSettingsRepository {
+                            override suspend fun load(): AppSettings = persistedSettings
+
+                            override suspend fun save(settings: AppSettings) {
+                                persistedSettings = settings
+                            }
+                        },
+                    dispatcher = settingsDispatcher,
+                )
+            val viewModel = ZephyrViewModel(repository, viewModelDispatcher)
+            try {
+                settingsDispatcher.scheduler.advanceUntilIdle()
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        App(
+                            viewModel = viewModel,
+                            settingsStore = settingsStore,
+                            systemDarkMode = false,
+                            systemReducedMotion = true,
+                        )
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Loading SDKMAN state").assertExists()
+
+                // First detect fails -> SdkmanMissing screen.
+                viewModelDispatcher.scheduler.advanceUntilIdle()
+                waitForIdle()
+                onNodeWithText("SDKMAN Directory Required").assertExists()
+                onNodeWithText("Simulated missing SDKMAN dir").assertExists()
+
+                // Fix detection and click Retry -> Ready screen.
+                sdkmanPresent = true
+                onNodeWithText("Retry").performClick()
+                viewModelDispatcher.scheduler.advanceUntilIdle()
+                waitForIdle()
+                onNodeWithText("Your SDKMAN toolchain at a glance.").assertExists()
+
+                // Toggle theme from Light -> Dark -> Light via toolbar overflow.
+                onNodeWithContentDescription("More actions").performClick()
+                waitForIdle()
+                onNodeWithText("Use dark theme").performClick()
+                settingsDispatcher.scheduler.advanceUntilIdle()
+                waitForIdle()
+                assertEquals(ThemePreference.Dark, settingsStore.state.value.themePreference)
+                assertEquals(ThemePreference.Dark, persistedSettings.themePreference)
+
+                onNodeWithContentDescription("More actions").performClick()
+                waitForIdle()
+                onNodeWithText("Use light theme").performClick()
+                settingsDispatcher.scheduler.advanceUntilIdle()
+                waitForIdle()
+                assertEquals(ThemePreference.Light, settingsStore.state.value.themePreference)
+                assertEquals(ThemePreference.Light, persistedSettings.themePreference)
+            } finally {
+                viewModel.close()
+                settingsStore.close()
+                settingsDispatcher.scheduler.advanceUntilIdle()
             }
         }
 

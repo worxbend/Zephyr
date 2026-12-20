@@ -73,12 +73,13 @@ internal class ActivityLedgerController(
     ): List<ActivityEvent>? {
         val normalized = message.trim().take(MAX_ACTIVITY_MESSAGE_LENGTH)
         if (normalized.isEmpty()) return null
+        val normalizedTimestamp = timestampEpochMillis.coerceAtLeast(0L)
         val updated =
             updateSnapshot { current ->
                 val event =
                     ActivityEvent(
                         id = current.nextActivityId,
-                        timestampEpochMillis = timestampEpochMillis,
+                        timestampEpochMillis = normalizedTimestamp,
                         severity = severity,
                         message = normalized,
                         action = action,
@@ -355,12 +356,7 @@ private fun mergeActivityEvents(
     buffered: List<ActivityEvent>,
     loaded: List<ActivityEvent>,
 ): List<ActivityEvent> {
-    if (buffered.isEmpty()) {
-        return loaded
-            .sortedByDescending(ActivityEvent::timestampEpochMillis)
-            .take(MAX_ACTIVITY_EVENTS)
-    }
-    val seen = mutableSetOf<Long>()
+    val seen = HashSet<Long>(buffered.size + loaded.size)
     val combined =
         buildList(buffered.size + loaded.size) {
             for (event in buffered) {

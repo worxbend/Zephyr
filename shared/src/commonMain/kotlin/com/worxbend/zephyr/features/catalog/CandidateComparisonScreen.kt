@@ -11,9 +11,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -23,7 +21,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -32,6 +29,7 @@ import com.worxbend.zephyr.EmptyState
 import com.worxbend.zephyr.LocalZephyrMetrics
 import com.worxbend.zephyr.PageTitle
 import com.worxbend.zephyr.VersionComparisonRow
+import com.worxbend.zephyr.ZephyrCheckboxRow
 import com.worxbend.zephyr.ZephyrLazyScrollPane
 import com.worxbend.zephyr.ZephyrPanel
 import com.worxbend.zephyr.ZephyrToolbarButton
@@ -118,18 +116,12 @@ internal fun CandidateComparisonScreen(
                 ) {
                     versions.forEach { version ->
                         val checked = version.version in selected
-                        Row(
-                            modifier =
-                                Modifier.toggleable(
-                                    value = checked,
-                                    role = Role.Checkbox,
-                                    onValueChange = { check ->
-                                        chosenVersions = if (check) selected + version.version else selected - version.version
-                                    },
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
+                        ZephyrCheckboxRow(
+                            checked = checked,
+                            onCheckedChange = { check ->
+                                chosenVersions = if (check) selected + version.version else selected - version.version
+                            },
                         ) {
-                            Checkbox(checked = checked, onCheckedChange = null)
                             Text(version.version)
                         }
                     }

@@ -1,5 +1,7 @@
 package com.worxbend.zephyr.sdkman
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -28,13 +30,15 @@ internal object SdkmanHookNormalizer {
      * Always returns a verified non-empty directory strictly contained within [extractedRoot]
      * whose entire symlink tree resolves within the returned root.
      */
-    fun normalize(
+    suspend fun normalize(
         candidate: String,
         version: String,
         platform: SdkmanPlatform,
         extractedRoot: Path,
     ): Path =
         try {
+            val context = currentCoroutineContext()
+            context.ensureActive()
             val canonicalRoot =
                 try {
                     extractedRoot.toRealPath()
@@ -52,17 +56,36 @@ internal object SdkmanHookNormalizer {
                 throw SdkmanArchiveException("Extracted archive for $candidate $version is empty.")
             }
 
-            val unwrapped =
-                if (candidate == "jmc") {
-                    unwrapJmcTopDirectory(canonicalRoot, topEntries, version, platform)
+            val directMacOsBundleHome =
+                if (candidate == "java" && platform.isMacOs) {
+                    val directContentsHome = canonicalRoot.resolve("Contents").resolve("Home")
+                    if (isSafeDirectoryInside(canonicalRoot, directContentsHome)) {
+                        verifyContainedNoSymlinkPath(canonicalRoot, directContentsHome)
+                    } else {
+                        null
+                    }
                 } else {
-                    unwrapSingleTopDirectory(canonicalRoot, topEntries)
+                    null
                 }
             val normalized =
                 when {
-                    candidate == "java" && platform.isMacOs -> normalizeMacOsJdkBundle(canonicalRoot, unwrapped)
-                    candidate == "jmc" -> normalizeJmcLayout(canonicalRoot, unwrapped, version, platform)
-                    else -> unwrapped
+                    directMacOsBundleHome != null -> {
+                        directMacOsBundleHome
+                    }
+
+                    candidate == "jmc" -> {
+                        val unwrapped = unwrapJmcTopDirectory(canonicalRoot, topEntries, version, platform)
+                        normalizeJmcLayout(canonicalRoot, unwrapped, version, platform)
+                    }
+
+                    candidate == "java" && platform.isMacOs -> {
+                        val unwrapped = unwrapSingleTopDirectory(canonicalRoot, topEntries)
+                        normalizeMacOsJdkBundle(canonicalRoot, unwrapped)
+                    }
+
+                    else -> {
+                        unwrapSingleTopDirectory(canonicalRoot, topEntries)
+                    }
                 }
 
             val verified = verifyContainedNoSymlinkPath(canonicalRoot, normalized)
@@ -72,7 +95,7 @@ internal object SdkmanHookNormalizer {
             if (listEntries(verified).isEmpty()) {
                 throw SdkmanArchiveException("Normalized candidate directory for $candidate $version is empty.")
             }
-            verifySymlinkTreeContained(verified)
+            verifySymlinkTreeContained(verified, checkActive = context::ensureActive)
             verified
         } catch (exception: SdkmanArchiveException) {
             throw exception

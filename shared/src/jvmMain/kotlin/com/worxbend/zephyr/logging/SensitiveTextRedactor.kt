@@ -186,14 +186,20 @@ private fun isEscapedQuote(
     text: String,
     quoteIndex: Int,
     contentStart: Int,
-): Boolean {
+): Boolean = countPrecedingBackslashes(text, quoteIndex, contentStart) % 2 == 1
+
+private fun countPrecedingBackslashes(
+    text: String,
+    index: Int,
+    minIndex: Int,
+): Int {
     var backslashes = 0
-    var cursor = quoteIndex - 1
-    while (cursor >= contentStart && text[cursor] == '\\') {
+    var cursor = index - 1
+    while (cursor >= minIndex && text[cursor] == '\\') {
         backslashes += 1
         cursor -= 1
     }
-    return backslashes % 2 == 1
+    return backslashes
 }
 
 private fun findSingleQuotedPathEnd(
@@ -505,6 +511,8 @@ private fun redactAuthorizationHeaders(text: String): String {
             when {
                 ch == '\r' || ch == '\n' -> {
                     enclosingStack.clear()
+                    noDoubleQuoteUntil = -1
+                    noSingleQuoteUntil = -1
                     index += 1
                 }
 
@@ -553,16 +561,24 @@ private fun redactAuthorizationHeaders(text: String): String {
             continue
         }
 
-        val isQuotedKey = text[matchStart] == '"' || text[matchStart] == '\''
+        val isQuotedKey =
+            text[matchStart] == '"' ||
+                text[matchStart] == '\'' ||
+                (text[matchStart] == '\\' && matchStart + 1 < valueStart && text[matchStart + 1] == '"')
         val separator = findAuthSeparator(text, matchStart, valueStart)
         val isUnquotedColon = !isQuotedKey && separator == ':'
+        val first = text[valueStart]
         val scanned =
-            when (val first = text[valueStart]) {
-                '"', '\'' -> {
+            when {
+                first == '"' || first == '\'' -> {
                     scanQuotedAuthValue(text, valueStart, lineEnd, first)
                 }
 
-                '[' -> {
+                first == '\\' && valueStart + 1 < lineEnd && text[valueStart + 1] == '"' -> {
+                    scanEscapedDoubleQuotedAuthValue(text, valueStart, lineEnd)
+                }
+
+                first == '[' -> {
                     scanBracketedAuthValue(text, valueStart, lineEnd)
                 }
 
@@ -622,6 +638,7 @@ private fun findClosedQuoteBefore(
         val ch = text[index]
         if (ch == '\r' || ch == '\n') return -1
         if (ch == '\\') {
+            if (index + 1 < limitExclusive && (text[index + 1] == '\r' || text[index + 1] == '\n')) return -1
             index += 2
         } else if (ch == quote) {
             return index
@@ -673,6 +690,36 @@ private fun scanQuotedAuthValue(
     return ScannedAuthValue(afterQuote, replacement)
 }
 
+private fun scanEscapedDoubleQuotedAuthValue(
+    text: String,
+    valueStart: Int,
+    lineEnd: Int,
+): ScannedAuthValue {
+    val contentStart = valueStart + 2
+    var index = contentStart
+    while (index < lineEnd) {
+        val quote = findCharUntil(text, '"', index, lineEnd)
+        if (quote < 0) {
+            return ScannedAuthValue(lineEnd, """\"<redacted-credentials>""")
+        }
+        val backslashes = countPrecedingBackslashes(text, quote, contentStart)
+        when {
+            backslashes % 2 == 0 -> {
+                return ScannedAuthValue(quote, """\"<redacted-credentials>""")
+            }
+
+            backslashes % 4 == 1 -> {
+                return ScannedAuthValue(quote + 1, """\"<redacted-credentials>\"""")
+            }
+
+            else -> {
+                index = quote + 1
+            }
+        }
+    }
+    return ScannedAuthValue(lineEnd, """\"<redacted-credentials>""")
+}
+
 private fun scanBracketedAuthValue(
     text: String,
     valueStart: Int,
@@ -680,8 +727,9 @@ private fun scanBracketedAuthValue(
 ): ScannedAuthValue {
     var index = valueStart + 1
     while (index < lineEnd) {
-        when (val ch = text[index]) {
-            '"', '\'' -> {
+        val ch = text[index]
+        when {
+            ch == '"' || ch == '\'' -> {
                 val afterQuote = skipQuotedAuthSegment(text, index, lineEnd, ch)
                 val closed =
                     afterQuote <= lineEnd &&
@@ -694,7 +742,15 @@ private fun scanBracketedAuthValue(
                 index = afterQuote
             }
 
-            ']' -> {
+            ch == '\\' && index + 1 < lineEnd && text[index + 1] == '"' -> {
+                val scanned = scanEscapedDoubleQuotedAuthValue(text, index, lineEnd)
+                if (!scanned.replacement.endsWith("""\"""")) {
+                    return ScannedAuthValue(scanned.endExclusive, "[<redacted-credentials>")
+                }
+                index = scanned.endExclusive
+            }
+
+            ch == ']' -> {
                 return ScannedAuthValue(index + 1, "[<redacted-credentials>]")
             }
 
@@ -748,6 +804,10 @@ private fun scanUnquotedAuthValue(
         when {
             ch == '"' -> {
                 index = skipQuotedAuthSegment(text, index, lineEnd, '"')
+            }
+
+            ch == '\\' && index + 1 < lineEnd && text[index + 1] == '"' -> {
+                index = scanEscapedDoubleQuotedAuthValue(text, index, lineEnd).endExclusive
             }
 
             ch == '\'' && (index == valueStart || !text[index - 1].isLetterOrDigit()) -> {
@@ -872,11 +932,11 @@ private val SINGLE_TOKEN_AUTH_SCHEMES =
     )
 private const val UNQUOTED_PATH_TAIL = """[^\r\n\t"<>;,|)\]}“”]*"""
 private val WINDOWS_ABSOLUTE_PATH = Regex("""(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]$UNQUOTED_PATH_TAIL""")
-private val UNC_ABSOLUTE_PATH = Regex("""(?<!\\)\\\\$UNQUOTED_PATH_TAIL""")
+private val UNC_ABSOLUTE_PATH = Regex("""(?<![A-Za-z0-9\\])\\\\[^\r\n\t\\ "<>;,|)\]}“”]$UNQUOTED_PATH_TAIL""")
 private val AUTH_HEADER_PREFIX =
     Regex(
         """(?i)(?<![A-Za-z0-9_-])(?:""" +
-            """(?:"(?:Proxy-)?Authorization"|'(?:Proxy-)?Authorization')[ \t]*[:=][ \t]*""" +
+            """(?:\\"(?:Proxy-)?Authorization\\"|"(?:Proxy-)?Authorization"|'(?:Proxy-)?Authorization')[ \t]*[:=][ \t]*""" +
             """|(?:Proxy-)?Authorization[ \t]*[:=][ \t]*""" +
             """)""",
     )

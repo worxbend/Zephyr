@@ -743,6 +743,216 @@ class MainRuntimeTest {
         }
 
     @Test
+    fun closeStateMachineShowsLoadSpecificCopyForSettingsLoadFailure() =
+        runBlocking {
+            val reasons =
+                ArrayDeque(
+                    listOf(
+                        SettingsFailureReason.Load,
+                        SettingsFailureReason.Save,
+                        SettingsFailureReason.Transform,
+                    ),
+                )
+            var exitCalls = 0
+            val machine =
+                DesktopCloseStateMachine(
+                    requestRuntimeClose = { failedCloseResult(reasons.removeFirst()) },
+                    closeBestEffort = { error("Best-effort close must not run on failed close") },
+                    exitApplication = { exitCalls++ },
+                    logFailure = { _, _ -> error("Unexpected error log") },
+                )
+
+            val loadAttempt = assertNotNull(machine.requestWindowClose())
+            assertIs<SettingsCloseResult.Failed>(machine.executeAttempt(loadAttempt))
+            assertEquals(
+                "Settings could not be loaded; existing settings were not overwritten.",
+                machine.state.failure,
+            )
+            assertEquals(0, exitCalls)
+
+            val saveAttempt = assertNotNull(machine.requestRetry())
+            assertIs<SettingsCloseResult.Failed>(machine.executeAttempt(saveAttempt))
+            assertEquals("Settings have not been durably saved.", machine.state.failure)
+            assertEquals(0, exitCalls)
+
+            val transformAttempt = assertNotNull(machine.requestRetry())
+            assertIs<SettingsCloseResult.Failed>(machine.executeAttempt(transformAttempt))
+            assertEquals("Settings have not been durably saved.", machine.state.failure)
+            assertEquals(0, exitCalls)
+        }
+
+    @Test
+    fun shutdownHookInnerBudgetLeavesBoundedOuterGraceAndRejectsNonPositive() =
+        runBlocking {
+            assertFailsWith<IllegalArgumentException> { shutdownHookInnerBudgetMillis(0L) }
+            assertFailsWith<IllegalArgumentException> { shutdownHookInnerBudgetMillis(-5L) }
+            assertEquals(1L, shutdownHookInnerBudgetMillis(1L))
+            assertEquals(4_750L, shutdownHookInnerBudgetMillis(5_000L))
+            for (outer in listOf(2L, 10L, 50L, 500L, 1_000L, 5_000L, 60_000L)) {
+                val inner = shutdownHookInnerBudgetMillis(outer)
+                assertTrue(inner > 0L, "Inner budget must be positive for outer=$outer, got $inner")
+                assertTrue(inner < outer, "Inner budget must finish before outer=$outer, got $inner")
+                assertTrue(outer - inner <= 250L, "Outer grace must remain bounded for outer=$outer, got ${outer - inner}")
+            }
+
+            // Verify runtime overload returns cleanly within the inner budget when save stalls,
+            // falling back to best-effort close without falsely reporting durable close.
+            val sdkman = MissingSdkmanRepository()
+            val saveStarted = CompletableDeferred<Unit>()
+            val releaseSave = CompletableDeferred<Unit>()
+            val settingsRepository =
+                object : AppSettingsRepository {
+                    override suspend fun load(): AppSettings = AppSettings(themePreference = ThemePreference.System)
+
+                    override suspend fun save(settings: AppSettings) {
+                        saveStarted.complete(Unit)
+                        releaseSave.await()
+                    }
+                }
+            val runtime = createRuntime(memoryAdapters(settingsRepository, sdkman))
+            try {
+                withTimeout(10.seconds) {
+                    sdkman.detected.await()
+                    runtime.settings.saveStatus.first { it is SettingsSaveStatus.Saved }
+                }
+                runtime.settings.update { it.copy(themePreference = ThemePreference.Dark) }
+                withTimeout(5.seconds) { saveStarted.await() }
+                runShutdownHook(runtime, timeoutMillis = 200L)
+                assertFalse(runtime.isClosed)
+            } finally {
+                releaseSave.complete(Unit)
+                if (!runtime.isClosed) runtime.closeBestEffort()
+            }
+        }
+
+    @Test
+    fun runDesktopMainClosesRuntimeWhenAddShutdownHookThrowsNonIllegalStateException() {
+        val runtime = createRuntime(memoryAdapters(MemorySettingsRepository(AppSettings()), MissingSdkmanRepository()))
+        val hookFailure = SecurityException("Shutdown hook registration denied")
+        var runApplicationCalls = 0
+        var removeHookCalls = 0
+        var bestEffortCalls = 0
+        val exitCodes = mutableListOf<Int>()
+        try {
+            val thrown =
+                assertFailsWith<SecurityException> {
+                    runDesktopMain(
+                        createRuntime = { runtime },
+                        addShutdownHook = { throw hookFailure },
+                        removeShutdownHook = {
+                            removeHookCalls++
+                            true
+                        },
+                        runApplication = { runApplicationCalls++ },
+                        closeBestEffort = {
+                            bestEffortCalls++
+                            it.closeBestEffort()
+                        },
+                        exitProcess = { exitCodes += it },
+                    )
+                }
+            assertSame(hookFailure, thrown)
+            assertEquals(0, runApplicationCalls)
+            assertEquals(0, removeHookCalls)
+            assertEquals(1, bestEffortCalls)
+            assertTrue(exitCodes.isEmpty())
+            assertTrue(thrown.suppressed.isEmpty())
+        } finally {
+            if (!runtime.isClosed) runtime.closeBestEffort()
+        }
+
+        // Cleanup failure during addShutdownHook failure attaches via addSuppressed instead of masking.
+        val runtimeWithCloseError =
+            createRuntime(memoryAdapters(MemorySettingsRepository(AppSettings()), MissingSdkmanRepository()))
+        val primaryFailure = SecurityException("Hook blocked")
+        val closeFailure = IllegalStateException("Cleanup failed after hook error")
+        try {
+            val thrown =
+                assertFailsWith<SecurityException> {
+                    runDesktopMain(
+                        createRuntime = { runtimeWithCloseError },
+                        addShutdownHook = { throw primaryFailure },
+                        removeShutdownHook = { true },
+                        runApplication = { error("Application must not run") },
+                        closeBestEffort = {
+                            it.closeBestEffort()
+                            throw closeFailure
+                        },
+                        exitProcess = { error("exitProcess must not run") },
+                    )
+                }
+            assertSame(primaryFailure, thrown)
+            assertEquals(listOf<Throwable>(closeFailure), thrown.suppressed.toList())
+        } finally {
+            if (!runtimeWithCloseError.isClosed) runtimeWithCloseError.closeBestEffort()
+        }
+    }
+
+    @Test
+    fun runDesktopMainHandlesThrowingCloseBestEffortOnNormalAndCrashingExits() =
+        runBlocking {
+            // Normal exit: throwing closeBestEffort must be logged without preventing exitProcess(0).
+            val normalSdkman = MissingSdkmanRepository()
+            val normalRuntime = createRuntime(memoryAdapters(MemorySettingsRepository(AppSettings()), normalSdkman))
+            var normalCloseCalls = 0
+            val normalExitCodes = mutableListOf<Int>()
+            try {
+                runDesktopMain(
+                    createRuntime = { normalRuntime },
+                    addShutdownHook = {},
+                    removeShutdownHook = { true },
+                    runApplication = {
+                        runBlocking { withTimeout(10.seconds) { normalSdkman.detected.await() } }
+                    },
+                    closeBestEffort = {
+                        normalCloseCalls++
+                        it.closeBestEffort()
+                        throw IllegalStateException("Best-effort close threw on normal exit")
+                    },
+                    exitProcess = { normalExitCodes += it },
+                )
+                assertEquals(1, normalCloseCalls)
+                assertEquals(listOf(0), normalExitCodes)
+            } finally {
+                if (!normalRuntime.isClosed) normalRuntime.closeBestEffort()
+            }
+
+            // Crashing exit: throwing closeBestEffort attaches via addSuppressed and never masks primary crash.
+            val crashingSdkman = MissingSdkmanRepository()
+            val crashingRuntime = createRuntime(memoryAdapters(MemorySettingsRepository(AppSettings()), crashingSdkman))
+            val primaryCrash = IllegalStateException("Primary UI crash")
+            val cleanupCrash = IllegalStateException("Cleanup failed after crash")
+            var crashingCloseCalls = 0
+            val crashingExitCodes = mutableListOf<Int>()
+            try {
+                val thrown =
+                    assertFailsWith<IllegalStateException> {
+                        runDesktopMain(
+                            createRuntime = { crashingRuntime },
+                            addShutdownHook = {},
+                            removeShutdownHook = { true },
+                            runApplication = {
+                                runBlocking { withTimeout(10.seconds) { crashingSdkman.detected.await() } }
+                                throw primaryCrash
+                            },
+                            closeBestEffort = {
+                                crashingCloseCalls++
+                                it.closeBestEffort()
+                                throw cleanupCrash
+                            },
+                            exitProcess = { crashingExitCodes += it },
+                        )
+                    }
+                assertSame(primaryCrash, thrown)
+                assertEquals(listOf<Throwable>(cleanupCrash), thrown.suppressed.toList())
+                assertEquals(1, crashingCloseCalls)
+                assertTrue(crashingExitCodes.isEmpty())
+            } finally {
+                if (!crashingRuntime.isClosed) crashingRuntime.closeBestEffort()
+            }
+        }
+
+    @Test
     fun loadWindowIconReturnsNullWhenAbsentOrCorruptAndDecodesValidPng() {
         assertNull(loadWindowIcon(resourcePath = "missing-icon.png") { null })
         assertNull(loadWindowIcon(resourcePath = "empty.png") { ByteArrayInputStream(ByteArray(0)) })
@@ -760,12 +970,12 @@ class MainRuntimeTest {
 
     private fun savedCloseResult(): SettingsCloseResult.Saved = SettingsCloseResult.Saved(revision = 1L)
 
-    private fun failedCloseResult(): SettingsCloseResult.Failed =
+    private fun failedCloseResult(reason: SettingsFailureReason = SettingsFailureReason.Save): SettingsCloseResult.Failed =
         SettingsCloseResult.Failed(
             SettingsSaveStatus.Failed(
                 revision = 1L,
                 savedRevision = 0L,
-                reason = SettingsFailureReason.Save,
+                reason = reason,
             ),
         )
 

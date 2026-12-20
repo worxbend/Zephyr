@@ -507,4 +507,59 @@ class JvmSdkmanHomeConfigurationServiceTest {
                 homeD.deleteRecursively()
             }
         }
+
+    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
+    @Test
+    fun chooseAndSaveRetainsExternallyPersistedPriorHomeForRedaction() =
+        runBlocking {
+            val initialHome = testScratchDirectory("zephyr-sdkman-ext-init-")
+            val externalHome = testScratchDirectory("zephyr-sdkman-ext-prev-")
+            val selectedHome = testScratchDirectory("zephyr-sdkman-ext-next-")
+            try {
+                listOf(initialHome, externalHome, selectedHome).forEach { dir ->
+                    dir.resolve("candidates").createDirectories()
+                }
+                val initialPath = initialHome.toAbsolutePath().normalize().toString()
+                val externalPath = externalHome.toAbsolutePath().normalize().toString()
+                val selectedPath = selectedHome.toAbsolutePath().normalize().toString()
+
+                val preferences = InMemoryPreferences()
+                preferences.values["custom-sdkman-home"] = initialPath
+                val service = JvmSdkmanHomeConfigurationService(preferences, chooseDirectory = { selectedHome })
+                configureSensitiveLogPaths(service)
+                try {
+                    // Prime log redactor before an external writer updates preferences.
+                    currentLogRedactor()
+
+                    // Externally persisted home replaces preference without calling configuredPath().
+                    preferences.values["custom-sdkman-home"] = externalPath
+
+                    val result = assertNotNull(service.chooseAndSave())
+                    assertTrue(result.success)
+                    assertEquals(selectedPath, result.path)
+
+                    val retained = service.sensitiveConfiguredHomes()
+                    listOf(initialPath, externalPath, selectedPath).forEach { expected ->
+                        assertTrue(expected in retained, "Missing $expected in $retained")
+                    }
+
+                    val exportPaths = defaultSensitiveExportPaths(service)
+                    listOf(initialPath, externalPath, selectedPath).forEach { expected ->
+                        assertTrue(expected in exportPaths, "Missing $expected in export paths $exportPaths")
+                    }
+
+                    val redacted = currentLogRedactor().redact("init=$initialPath/a ext=$externalPath/b next=$selectedPath/c")
+                    listOf(initialPath, externalPath, selectedPath).forEach { expected ->
+                        assertFalse(redacted.contains(expected), "Leaked $expected in: $redacted")
+                    }
+                    assertTrue(redacted.contains("<redacted-path>"), redacted)
+                } finally {
+                    registerLogSensitivePathsProvider(null)
+                }
+            } finally {
+                initialHome.deleteRecursively()
+                externalHome.deleteRecursively()
+                selectedHome.deleteRecursively()
+            }
+        }
 }

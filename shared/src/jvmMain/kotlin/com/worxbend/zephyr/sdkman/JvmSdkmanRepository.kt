@@ -67,7 +67,7 @@ class JvmSdkmanRepository internal constructor(
     },
     private val checksumVerifier: suspend (NioPath, Map<String, String>, Boolean) -> ChecksumVerificationResult =
         SdkmanChecksumVerifier::verify,
-    private val hookNormalizer: (String, String, SdkmanPlatform, NioPath) -> NioPath = SdkmanHookNormalizer::normalize,
+    private val hookNormalizer: suspend (String, String, SdkmanPlatform, NioPath) -> NioPath = SdkmanHookNormalizer::normalize,
 ) : SdkmanRepository {
     constructor(
         fileSystem: FileSystem,
@@ -102,53 +102,41 @@ class JvmSdkmanRepository internal constructor(
             val candidates = home / "candidates"
             val reason =
                 try {
-                    val homeMetadata = fileSystem.metadataOrNull(home)
-                    when {
-                        homeMetadata == null -> {
-                            "Missing SDKMAN home directory at $home."
-                        }
-
-                        !homeMetadata.isDirectory -> {
-                            "SDKMAN home at $home is not a directory."
-                        }
-
-                        else -> {
-                            val unsafeOptional =
-                                SDKMAN_OPTIONAL_CORE_DIRS.firstOrNull { child ->
-                                    val meta = fileSystem.metadataOrNull(home.resolveRelativeSegments(child))
-                                    meta != null && (meta.symlinkTarget != null || !meta.isDirectory)
-                                }
-                            if (unsafeOptional != null) {
-                                "Unsafe SDKMAN $unsafeOptional directory at ${home.resolveRelativeSegments(unsafeOptional)}."
-                            } else {
-                                val initMeta = fileSystem.metadataOrNull(home / "bin" / "sdkman-init.sh")
-                                if (initMeta != null && (initMeta.symlinkTarget != null || !initMeta.isRegularFile)) {
-                                    "Unsafe SDKMAN init script at ${home / "bin" / "sdkman-init.sh"}."
+                    inspectHomeDirectoryReason(home)
+                        ?: when (val root = inspector(home).safeRoot()) {
+                            FilesystemInspection.Safe -> {
+                                val unsafeOptional =
+                                    SDKMAN_OPTIONAL_CORE_DIRS.firstOrNull { child ->
+                                        val meta = fileSystem.metadataOrNull(home.resolveRelativeSegments(child))
+                                        meta != null && (meta.symlinkTarget != null || !meta.isDirectory)
+                                    }
+                                if (unsafeOptional != null) {
+                                    "Unsafe SDKMAN $unsafeOptional directory at ${home.resolveRelativeSegments(unsafeOptional)}."
                                 } else {
-                                    when (val root = inspector(home).safeRoot()) {
-                                        FilesystemInspection.Safe -> {
-                                            null
-                                        }
-
-                                        FilesystemInspection.Missing -> {
-                                            "Missing SDKMAN candidates directory at $candidates."
-                                        }
-
-                                        FilesystemInspection.UnsafeSymlink,
-                                        FilesystemInspection.NotDirectory,
-                                        -> {
-                                            "Unsafe SDKMAN candidates directory at $candidates."
-                                        }
-
-                                        is FilesystemInspection.IoError -> {
-                                            ZephyrLogger.warn("Unable to inspect SDKMAN candidates directory.", root.cause)
-                                            "Unable to read SDKMAN candidates directory at $candidates."
-                                        }
+                                    val initMeta = fileSystem.metadataOrNull(home / "bin" / "sdkman-init.sh")
+                                    if (initMeta != null && (initMeta.symlinkTarget != null || !initMeta.isRegularFile)) {
+                                        "Unsafe SDKMAN init script at ${home / "bin" / "sdkman-init.sh"}."
+                                    } else {
+                                        null
                                     }
                                 }
                             }
+
+                            FilesystemInspection.Missing -> {
+                                "Missing SDKMAN candidates directory at $candidates."
+                            }
+
+                            FilesystemInspection.UnsafeSymlink,
+                            FilesystemInspection.NotDirectory,
+                            -> {
+                                "Unsafe SDKMAN candidates directory at $candidates."
+                            }
+
+                            is FilesystemInspection.IoError -> {
+                                ZephyrLogger.warn("Unable to inspect SDKMAN candidates directory.", root.cause)
+                                "Unable to read SDKMAN candidates directory at $candidates."
+                            }
                         }
-                    }
                 } catch (exception: IOException) {
                     ZephyrLogger.warn("Unable to inspect SDKMAN installation.", exception)
                     "Unable to read SDKMAN installation at $home."
@@ -430,9 +418,11 @@ class JvmSdkmanRepository internal constructor(
             invalidateCatalogCache()
             try {
                 val env = ensureEnvironment()
-                val config = loadConfig(env.home)
+                val home = env.home
+                val homeNio = requireHomeNio(home)
+                withContext(ioDispatcher) { preflightRefreshHome(home) }?.let { return@withLock it }
+                val config = loadConfig(home)
                 val ids = apiClient.fetchCandidateIds(config, METADATA_REFRESH_TIMEOUT)
-                val homeNio = requireHomeNio(env.home)
                 val platform = resolvePlatform(homeNio, config)
                 withContext(ioDispatcher) {
                     if (!Files.exists(homeNio, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(homeNio)) {
@@ -729,7 +719,8 @@ class JvmSdkmanRepository internal constructor(
                     is StagedUninstallAttempt.Staged -> {
                         attempt.stagedDir?.let { stagedDir ->
                             withContext(ioDispatcher) {
-                                filesystemManager.deleteDirectoryNoFollow(stagedDir)
+                                val context = currentCoroutineContext()
+                                filesystemManager.deleteDirectoryNoFollow(stagedDir, checkActive = context::ensureActive)
                             }
                         }
                     }
@@ -933,7 +924,8 @@ class JvmSdkmanRepository internal constructor(
                                 is StagedUninstallAttempt.Staged -> {
                                     attempt.stagedDir?.let { stagedDir ->
                                         withContext(ioDispatcher) {
-                                            filesystemManager.deleteDirectoryNoFollow(stagedDir)
+                                            val context = currentCoroutineContext()
+                                            filesystemManager.deleteDirectoryNoFollow(stagedDir, checkActive = context::ensureActive)
                                         }
                                     }
                                     when (withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }) {
@@ -1147,6 +1139,124 @@ class JvmSdkmanRepository internal constructor(
         candidate: String,
         version: String,
     ): Path = sdkmanHome / "candidates" / candidate / version
+
+    private fun inspectHomeDirectoryReason(home: Path): String? {
+        val homeMetadata = fileSystem.metadataOrNull(home)
+        return when {
+            homeMetadata == null -> {
+                "Missing SDKMAN home directory at $home."
+            }
+
+            homeMetadata.symlinkTarget != null -> {
+                "Unsafe SDKMAN home directory at $home."
+            }
+
+            !homeMetadata.isDirectory -> {
+                "SDKMAN home at $home is not a directory."
+            }
+
+            else -> {
+                val canonicalHome =
+                    try {
+                        fileSystem.canonicalize(home)
+                    } catch (exception: IOException) {
+                        return if (exception.isMissingFileError()) {
+                            "Missing SDKMAN home directory at $home."
+                        } else {
+                            throw exception
+                        }
+                    }
+                if (canonicalHome != home) {
+                    "Unsafe SDKMAN home directory at $home."
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
+    private fun preflightRefreshHome(home: Path): CommandOutcome? {
+        when (val root = inspector(home).safeRoot()) {
+            FilesystemInspection.Safe,
+            FilesystemInspection.Missing,
+            -> {}
+
+            FilesystemInspection.UnsafeSymlink,
+            FilesystemInspection.NotDirectory,
+            -> {
+                return indeterminate("The SDKMAN home directory could not be verified safely.")
+            }
+
+            is FilesystemInspection.IoError -> {
+                ZephyrLogger.warn("Unable to inspect SDKMAN home directory before refreshing candidate metadata.", root.cause)
+                return indeterminate("The SDKMAN home directory could not be verified safely.")
+            }
+        }
+        val homeMeta =
+            try {
+                fileSystem.metadataOrNull(home)
+            } catch (exception: IOException) {
+                if (exception.isMissingFileError()) {
+                    null
+                } else {
+                    ZephyrLogger.warn("Unable to inspect SDKMAN home directory before refreshing candidate metadata.", exception)
+                    return indeterminate("The SDKMAN home directory could not be verified safely.")
+                }
+            } ?: return null
+        if (homeMeta.symlinkTarget != null || !homeMeta.isDirectory) {
+            return indeterminate("The SDKMAN home directory could not be verified safely.")
+        }
+        val varPath = home / "var"
+        val varMeta =
+            try {
+                fileSystem.metadataOrNull(varPath)
+            } catch (exception: IOException) {
+                if (exception.isMissingFileError()) {
+                    null
+                } else {
+                    ZephyrLogger.warn("Unable to inspect SDKMAN var directory before refreshing candidate metadata.", exception)
+                    return indeterminate("The SDKMAN var directory could not be verified safely.")
+                }
+            } ?: return null
+        if (varMeta.symlinkTarget != null || !varMeta.isDirectory) {
+            return indeterminate("The SDKMAN var directory could not be verified safely.")
+        }
+        val metadataMeta =
+            try {
+                fileSystem.metadataOrNull(varPath / "metadata")
+            } catch (exception: IOException) {
+                if (exception.isMissingFileError()) {
+                    null
+                } else {
+                    ZephyrLogger.warn(
+                        "Unable to inspect SDKMAN var/metadata directory before refreshing candidate metadata.",
+                        exception,
+                    )
+                    return indeterminate("The SDKMAN var/metadata directory could not be verified safely.")
+                }
+            }
+        if (metadataMeta != null && (metadataMeta.symlinkTarget != null || !metadataMeta.isDirectory)) {
+            return indeterminate("The SDKMAN var/metadata directory could not be verified safely.")
+        }
+        val candidatesCacheMeta =
+            try {
+                fileSystem.metadataOrNull(varPath / "candidates")
+            } catch (exception: IOException) {
+                if (exception.isMissingFileError()) {
+                    null
+                } else {
+                    ZephyrLogger.warn(
+                        "Unable to inspect SDKMAN var/candidates file before refreshing candidate metadata.",
+                        exception,
+                    )
+                    return indeterminate("The SDKMAN var/candidates file could not be verified safely.")
+                }
+            }
+        if (candidatesCacheMeta != null && (candidatesCacheMeta.symlinkTarget != null || !candidatesCacheMeta.isRegularFile)) {
+            return indeterminate("The SDKMAN var/candidates file could not be verified safely.")
+        }
+        return null
+    }
 
     private fun inspector(sdkmanHome: Path): SdkmanFilesystemInspector = SdkmanFilesystemInspector(fileSystem, sdkmanHome)
 

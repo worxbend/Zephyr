@@ -3,13 +3,10 @@ package com.worxbend.zephyr.features.toolchains
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -22,7 +19,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.Badge
@@ -33,6 +29,7 @@ import com.worxbend.zephyr.InlineFeedbackTone
 import com.worxbend.zephyr.LocalAppServices
 import com.worxbend.zephyr.LocalZephyrMetrics
 import com.worxbend.zephyr.PageTitle
+import com.worxbend.zephyr.ZephyrCheckboxRow
 import com.worxbend.zephyr.ZephyrLazyScrollPane
 import com.worxbend.zephyr.ZephyrPanel
 import com.worxbend.zephyr.ZephyrRecordLayout
@@ -129,19 +126,13 @@ internal fun ProjectToolchainExportScreen(
                         modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
                         content = {
                             val checked = item.candidate in selected
-                            Row(
-                                modifier =
-                                    Modifier.fillMaxWidth().toggleable(
-                                        value = checked,
-                                        role = Role.Checkbox,
-                                        onValueChange = { check ->
-                                            excluded = if (check) excluded - item.candidate else excluded + item.candidate
-                                        },
-                                    ),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            ZephyrCheckboxRow(
+                                checked = checked,
+                                onCheckedChange = { check ->
+                                    excluded = if (check) excluded - item.candidate else excluded + item.candidate
+                                },
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Checkbox(checked = checked, onCheckedChange = null)
                                 Column(Modifier.weight(1f)) {
                                     Text(item.displayName, fontWeight = FontWeight.SemiBold)
                                     Text(

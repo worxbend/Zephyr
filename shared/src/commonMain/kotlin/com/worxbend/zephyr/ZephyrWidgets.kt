@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,9 +27,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -481,6 +484,7 @@ internal fun <T> ZephyrSegmentedControl(
     label: (T) -> String,
     onSelected: (T) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val metrics = LocalZephyrMetrics.current
     val containerShape = RoundedCornerShape(metrics.cornerRadius)
@@ -488,6 +492,7 @@ internal fun <T> ZephyrSegmentedControl(
     FlowRow(
         modifier =
             modifier
+                .alpha(if (enabled) 1f else 0.5f)
                 .selectableGroup()
                 .background(MaterialTheme.colorScheme.surfaceVariant, containerShape)
                 .padding(4.dp),
@@ -508,9 +513,12 @@ internal fun <T> ZephyrSegmentedControl(
                             .heightIn(min = metrics.controlHeight - 4.dp)
                             .clip(optionShape)
                             .drawBehind { drawRect(fill.value) }
-                            .border(2.dp, if (focused) MaterialTheme.colorScheme.primary else Color.Transparent, optionShape)
-                            .onFocusChanged { focused = it.isFocused }
-                            .selectable(selected = active, role = Role.RadioButton) { onSelected(option) }
+                            .border(
+                                2.dp,
+                                if (focused && enabled) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                optionShape,
+                            ).onFocusChanged { focused = it.isFocused }
+                            .selectable(selected = active, enabled = enabled, role = Role.RadioButton) { onSelected(option) }
                             .padding(horizontal = 14.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -531,12 +539,50 @@ internal fun ZephyrToggle(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     label: String? = null,
+    enabled: Boolean = true,
 ) {
     Switch(
         checked = checked,
         onCheckedChange = onCheckedChange,
+        enabled = enabled,
         modifier = if (label == null) Modifier else Modifier.semantics { contentDescription = label },
     )
+}
+
+@Composable
+internal fun ZephyrCheckboxRow(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    val metrics = LocalZephyrMetrics.current
+    val shape = RoundedCornerShape(metrics.cornerRadius)
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        modifier =
+            modifier
+                .heightIn(min = metrics.controlHeight)
+                .clip(shape)
+                .border(
+                    width = 2.dp,
+                    color = if (focused && enabled) MaterialTheme.colorScheme.primary else Color.Transparent,
+                    shape = shape,
+                ).onFocusChanged { focused = it.isFocused }
+                .toggleable(
+                    value = checked,
+                    enabled = enabled,
+                    role = Role.Checkbox,
+                    onValueChange = onCheckedChange,
+                ).padding(contentPadding),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked, enabled = enabled, onCheckedChange = null)
+        content()
+    }
 }
 
 @Composable

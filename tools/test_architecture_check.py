@@ -772,18 +772,21 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
                 self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
 
         desktop_cases = (
-            ("direct_import", "import java.awt.Desktop\nval d = Desktop.getDesktop()\n", [1, 2]),
-            ("aliased_import", "import java.awt.Desktop as AwtDesktop\nval d = AwtDesktop.getDesktop()\n", [1, 2]),
-            ("member_import", "import java.awt.Desktop.getDesktop\nval d = getDesktop()\n", [1, 2]),
-            ("aliased_member_import", "import java.awt.Desktop.getDesktop as desk\nval d = desk()\n", [1, 2]),
-            ("qualified_reference", "val d = java.awt.Desktop.getDesktop()\n", [1]),
-            ("wildcard_awt_import", "import java.awt.*\nval d = Desktop.getDesktop()\n", [2]),
+            ("direct_import", "import java.awt.Desktop\nval d = Desktop.getDesktop()\n", [1, 2], [1, 2]),
+            ("aliased_import", "import java.awt.Desktop as AwtDesktop\nval d = AwtDesktop.getDesktop()\n", [1, 2], [1, 2]),
+            ("member_import", "import java.awt.Desktop.getDesktop\nval d = getDesktop()\n", [1, 2], [1, 2]),
+            ("aliased_member_import", "import java.awt.Desktop.getDesktop as desk\nval d = desk()\n", [1, 2], [1, 2]),
+            ("qualified_reference", "val d = java.awt.Desktop.getDesktop()\n", [1], [1]),
+            ("wildcard_awt_import", "import java.awt.*\nval d = Desktop.getDesktop()\n", [2], [1]),
         )
-        for label, source, expected_lines in desktop_cases:
+        for label, source, expected_sdkman_lines, expected_jvm_dep_lines in desktop_cases:
             with self.subTest(desktop_case=label):
                 violations = self.check_sdkman(source)
-                self.assertEqual(expected_lines, [item.line for item in violations])
-                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+                sdkman_lines = [item.line for item in violations if item.rule == "SDKMAN_CORE_NATIVE"]
+                jvm_dep_lines = [item.line for item in violations if item.rule == "JVM_DEPENDENCY"]
+                self.assertEqual(expected_sdkman_lines, sdkman_lines)
+                self.assertEqual(expected_jvm_dep_lines, jvm_dep_lines)
+                self.assertEqual({"SDKMAN_CORE_NATIVE", "JVM_DEPENDENCY"}, {item.rule for item in violations})
 
         # Passing counterpart: native HTTP/filesystem code without desktop/process helpers.
         self.assertEqual(
@@ -869,6 +872,252 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             )
 
             storage_file.write_text(f"package {PACKAGE}.storage\nval ok = 1\n", encoding="utf-8")
+            violations, _, _ = check_repository(root)
+            self.assertEqual([], violations)
+
+    def test_jvm_main_rejects_ui_and_outward_package_dependencies(self):
+        forbidden_targets = (
+            "androidx.compose.runtime.Composable",
+            "org.jetbrains.compose.resources.Res",
+            "zephyr.shared.generated.resources.Res",
+            "androidx.lifecycle.ViewModel",
+            "androidx.savedstate.SavedState",
+            "androidx.navigationevent.NavigationEvent",
+            f"{PACKAGE}.features.settings.SettingsScreen",
+            f"{PACKAGE}.viewmodel.ZephyrViewModel",
+            f"{PACKAGE}.runtime.AppPolicyCoordinator",
+            f"{PACKAGE}.application.OperationCoordinator",
+            f"{PACKAGE}.actions.ZephyrActionRequest",
+        )
+        jvm_targets = (
+            ("com/worxbend/zephyr/Platform.jvm.kt", PACKAGE),
+            ("com/worxbend/zephyr/data/JvmAdapter.kt", f"{PACKAGE}.data"),
+            ("com/worxbend/zephyr/sdkman/Client.kt", f"{PACKAGE}.sdkman"),
+            ("com/worxbend/zephyr/storage/Store.kt", f"{PACKAGE}.storage"),
+            ("com/worxbend/zephyr/logging/Redactor.kt", f"{PACKAGE}.logging"),
+            ("com/worxbend/zephyr/settings/Codec.kt", f"{PACKAGE}.settings"),
+        )
+        for rel_suffix, pkg in jvm_targets:
+            target_path = JVM_MAIN / rel_suffix
+            for dep in forbidden_targets:
+                parent_pkg = dep.rsplit(".", 1)[0]
+                with self.subTest(path=rel_suffix, dep=dep, form="direct_import"):
+                    violations = check_source(target_path, f"package {pkg}\nimport {dep}\n")
+                    self.assertEqual([(2, "JVM_DEPENDENCY")], [(v.line, v.rule) for v in violations])
+                with self.subTest(path=rel_suffix, dep=dep, form="wildcard_import"):
+                    violations = check_source(target_path, f"package {pkg}\nimport {parent_pkg}.*\nval product = a * b\n")
+                    self.assertEqual([(2, "JVM_DEPENDENCY")], [(v.line, v.rule) for v in violations])
+                with self.subTest(path=rel_suffix, dep=dep, form="aliased_import"):
+                    violations = check_source(target_path, f"package {pkg}\nimport {dep} as Leaked\nval x = Leaked\n")
+                    self.assertEqual([(2, "JVM_DEPENDENCY"), (3, "JVM_DEPENDENCY")], [(v.line, v.rule) for v in violations])
+                with self.subTest(path=rel_suffix, dep=dep, form="qualified_reference"):
+                    violations = check_source(target_path, f"package {pkg}\nval x = {dep}\n")
+                    self.assertEqual([(2, "JVM_DEPENDENCY")], [(v.line, v.rule) for v in violations])
+
+        # Failing-then-passing repository check across jvmMain (okio and inward common packages remain allowed).
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            common_dir = root / COMMON / "com/worxbend/zephyr/domain"
+            common_dir.mkdir(parents=True)
+            (common_dir / "Plan.kt").write_text(f"package {PACKAGE}.domain\nval ok = 1\n", encoding="utf-8")
+            self.write_sdkman_fixture(root)
+            jvm_data = root / JVM_MAIN / "com/worxbend/zephyr/data"
+            jvm_data.mkdir(parents=True)
+            adapter_file = jvm_data / "JvmAdapter.kt"
+            adapter_file.write_text(
+                f"package {PACKAGE}.data\n"
+                "import androidx.compose.runtime.Composable\n"
+                f"import {PACKAGE}.viewmodel.ZephyrViewModel\n"
+                "val ok = 1\n",
+                encoding="utf-8",
+            )
+
+            violations, _, _ = check_repository(root)
+            self.assertEqual(
+                [
+                    ("shared/src/jvmMain/kotlin/com/worxbend/zephyr/data/JvmAdapter.kt", 2, "JVM_DEPENDENCY"),
+                    ("shared/src/jvmMain/kotlin/com/worxbend/zephyr/data/JvmAdapter.kt", 3, "JVM_DEPENDENCY"),
+                ],
+                [(v.path, v.line, v.rule) for v in violations],
+            )
+
+            adapter_file.write_text(
+                f"package {PACKAGE}.data\n"
+                "import okio.FileSystem\n"
+                f"import {PACKAGE}.domain.Candidate\n"
+                f"import {PACKAGE}.data.SdkmanRepository\n"
+                f"import {PACKAGE}.settings.AppSettings\n"
+                f"import {PACKAGE}.logging.ZephyrLogger\n"
+                "val fs = FileSystem.SYSTEM\n",
+                encoding="utf-8",
+            )
+            violations, _, _ = check_repository(root)
+            self.assertEqual([], violations)
+
+    def test_jvm_sdkman_and_storage_reject_swing_and_awt_while_data_allows_them(self):
+        swing_awt_cases = (
+            ("swing_import", "import javax.swing.JFileChooser\nval c = JFileChooser()\n", [2, 3]),
+            ("swing_wildcard", "import javax.swing.*\nval product = a * b\n", [2]),
+            ("swing_alias", "import javax.swing.JOptionPane as Dialog\nval d = Dialog\n", [2, 3]),
+            ("swing_qualified", "val d = javax.swing.SwingUtilities.isEventDispatchThread()\n", [2]),
+            ("awt_import", "import java.awt.Toolkit\nval t = Toolkit.getDefaultToolkit()\n", [2, 3]),
+            ("awt_wildcard", "import java.awt.*\nval product = a * b\n", [2]),
+            ("awt_alias", "import java.awt.Toolkit as Tk\nval t = Tk.getDefaultToolkit()\n", [2, 3]),
+            ("awt_qualified", "val t = java.awt.Toolkit.getDefaultToolkit()\n", [2]),
+        )
+        for rel_suffix, pkg in (
+            ("com/worxbend/zephyr/sdkman/Client.kt", f"{PACKAGE}.sdkman"),
+            ("com/worxbend/zephyr/storage/Store.kt", f"{PACKAGE}.storage"),
+        ):
+            target_path = JVM_MAIN / rel_suffix
+            for label, body, expected_lines in swing_awt_cases:
+                with self.subTest(path=rel_suffix, case=label):
+                    violations = check_source(target_path, f"package {pkg}\n{body}")
+                    self.assertEqual(expected_lines, [v.line for v in violations if v.rule == "JVM_DEPENDENCY"])
+                    self.assertEqual({"JVM_DEPENDENCY"}, {v.rule for v in violations})
+
+        # Relocating a storage-package file into data/ must not bypass the Swing/AWT prohibition.
+        relocated = check_source(
+            JVM_MAIN / "com/worxbend/zephyr/data/Relocated.kt",
+            f"package {PACKAGE}.storage\nimport javax.swing.JFileChooser\n",
+        )
+        self.assertEqual([(1, LAYOUT), (2, "JVM_DEPENDENCY")], [(v.line, v.rule) for v in relocated])
+
+        # Passing counterpart: jvmMain/data desktop adapters may use Swing and AWT.
+        data_ok = check_source(
+            JVM_MAIN / "com/worxbend/zephyr/data/DocumentDialogs.kt",
+            f"package {PACKAGE}.data\n"
+            "import java.awt.Toolkit\n"
+            "import javax.swing.JFileChooser\n"
+            "val c = JFileChooser()\n"
+            "val t = Toolkit.getDefaultToolkit()\n",
+        )
+        self.assertEqual([], data_ok)
+
+        # Failing-then-passing repository check on storage/.
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            common_dir = root / COMMON / "com/worxbend/zephyr/domain"
+            common_dir.mkdir(parents=True)
+            (common_dir / "Plan.kt").write_text(f"package {PACKAGE}.domain\nval ok = 1\n", encoding="utf-8")
+            self.write_sdkman_fixture(root)
+            storage_dir = root / JVM_MAIN / "com/worxbend/zephyr/storage"
+            storage_dir.mkdir(parents=True)
+            store_file = storage_dir / "Store.kt"
+            store_file.write_text(
+                f"package {PACKAGE}.storage\nimport javax.swing.JFileChooser\nval c = JFileChooser()\n",
+                encoding="utf-8",
+            )
+            violations, _, _ = check_repository(root)
+            self.assertEqual(
+                [
+                    ("shared/src/jvmMain/kotlin/com/worxbend/zephyr/storage/Store.kt", 2, "JVM_DEPENDENCY"),
+                    ("shared/src/jvmMain/kotlin/com/worxbend/zephyr/storage/Store.kt", 3, "JVM_DEPENDENCY"),
+                ],
+                [(v.path, v.line, v.rule) for v in violations],
+            )
+            store_file.write_text(
+                f"package {PACKAGE}.storage\nimport java.nio.file.Files\nval ok = Files.exists(p)\n",
+                encoding="utf-8",
+            )
+            violations, _, _ = check_repository(root)
+            self.assertEqual([], violations)
+
+    def test_annotated_private_and_actual_jvm_helpers_are_not_discovered_as_factories(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            common_root = root / COMMON / "com/worxbend/zephyr"
+            common_root.mkdir(parents=True)
+            screen_file = common_root / "Screen.kt"
+            screen_file.write_text(
+                f"package {PACKAGE}\n"
+                "val okPrivate1 = createAnnotatedPrivateHelper()\n"
+                "val okPrivate2 = createMultiAnnotatedPrivateHelper()\n"
+                "val okPrivate3 = createAnnotatedGenericPrivateHelper()\n"
+                "val okActual = createAnnotatedActualHelper()\n"
+                "val badInternal = createAnnotatedInternalBridge()\n"
+                "val badPublic = createMarkerAnnotatedPublicBridge()\n",
+                encoding="utf-8",
+            )
+            jvm_data = root / JVM_MAIN / "com/worxbend/zephyr/data"
+            jvm_data.mkdir(parents=True)
+            (jvm_data / "AnnotatedHelpers.kt").write_text(
+                f"package {PACKAGE}.data\n"
+                'private @Suppress("unused") fun createAnnotatedPrivateHelper(): Any = Any()\n'
+                '@Suppress("unused") private @OptIn(ExperimentalApi::class) @Marker fun createMultiAnnotatedPrivateHelper(): Any = Any()\n'
+                "private @kotlin.jvm.JvmSynthetic fun <T : Any> createAnnotatedGenericPrivateHelper(): Any = Any()\n"
+                'actual @Suppress("unused") fun createAnnotatedActualHelper(): Any = Any()\n'
+                'internal @Suppress("unused") fun createAnnotatedInternalBridge(): Any = Any()\n'
+                "@Marker fun createMarkerAnnotatedPublicBridge(): Any = Any()\n",
+                encoding="utf-8",
+            )
+            self.write_sdkman_fixture(root)
+
+            violations, _, _ = check_repository(root)
+            self.assertEqual(
+                [(6, "COMMON_FACTORY"), (7, "COMMON_FACTORY")],
+                [(v.line, v.rule) for v in violations],
+            )
+
+            # Passing counterpart: calling only the annotated private/actual helpers produces zero violations.
+            screen_file.write_text(
+                f"package {PACKAGE}\n"
+                "val okPrivate1 = createAnnotatedPrivateHelper()\n"
+                "val okPrivate2 = createMultiAnnotatedPrivateHelper()\n"
+                "val okPrivate3 = createAnnotatedGenericPrivateHelper()\n"
+                "val okActual = createAnnotatedActualHelper()\n",
+                encoding="utf-8",
+            )
+            violations, _, _ = check_repository(root)
+            self.assertEqual([], violations)
+
+    def test_annotated_and_generic_expect_factory_declarations_are_recognized(self):
+        # Single-file contract exemption for annotated and generic expect declarations.
+        contract_source = (
+            f"package {PACKAGE}.data\n"
+            'expect @Suppress("unused") fun createSdkmanRepository(): SdkmanRepository\n'
+            'public expect @Marker @OptIn(ExperimentalApi::class) fun createClipboardService(): ClipboardService\n'
+            "expect fun <T : Any> createDiagnosticsExporter(): DiagnosticsExporter\n"
+            'public expect @Suppress("unused") fun <T : Comparable<T>, U> createOperationStore(): OperationStore\n'
+        )
+        self.assertEqual([], self.check(contract_source, "data/Contracts.kt", layout=True))
+
+        # Non-expect annotated generic declaration in contract file is still rejected.
+        non_expect_source = (
+            f"package {PACKAGE}.data\n"
+            '@Suppress("unused") fun <T : Any> createSdkmanRepository(): SdkmanRepository = real()\n'
+        )
+        self.assertIn("COMMON_FACTORY", self.rules(non_expect_source, "data/Contracts.kt", layout=True))
+
+        # Repository-wide auto-discovery recognizes annotated and generic expect factories (failing -> passing).
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            data_dir = root / COMMON / "com/worxbend/zephyr/data"
+            data_dir.mkdir(parents=True)
+            (data_dir / "FutureServices.kt").write_text(
+                f"package {PACKAGE}.data\n"
+                'expect @Suppress("unused") fun createAnnotatedFutureService(): Any\n'
+                "expect fun <T : Any> createGenericFutureService(): Any\n"
+                'public expect @Marker @OptIn(ExperimentalApi::class) fun <T : Comparable<T>, U> createAnnotatedGenericService(): Any\n',
+                encoding="utf-8",
+            )
+            screen_file = root / COMMON / "com/worxbend/zephyr/Screen.kt"
+            screen_file.write_text(
+                f"package {PACKAGE}\n"
+                "val a = createAnnotatedFutureService()\n"
+                "val b = createGenericFutureService<String>()\n"
+                "val c = createAnnotatedGenericService<Int, String>()\n",
+                encoding="utf-8",
+            )
+            self.write_sdkman_fixture(root)
+
+            violations, _, _ = check_repository(root)
+            self.assertEqual(
+                [(2, "COMMON_FACTORY"), (3, "COMMON_FACTORY"), (4, "COMMON_FACTORY")],
+                [(v.line, v.rule) for v in violations],
+            )
+
+            screen_file.write_text(f"package {PACKAGE}\nval ok = 1\n", encoding="utf-8")
             violations, _, _ = check_repository(root)
             self.assertEqual([], violations)
 

@@ -368,6 +368,43 @@ class LocalOnlyAuditContractTest {
             assertTrue(emptyResult.candidates.isEmpty())
         }
 
+    @Test
+    fun scanFailureAndProgressEnforceNonBlankIdentityUniquenessAndActiveRunningInvariant() {
+        val validFailure = LocalOnlyScanFailure("java", "network timeout")
+        assertEquals("java", validFailure.candidate)
+        assertEquals("network timeout", validFailure.message)
+
+        assertFailsWith<IllegalArgumentException> { LocalOnlyScanFailure("", "timeout") }
+        assertFailsWith<IllegalArgumentException> { LocalOnlyScanFailure("   ", "timeout") }
+        assertFailsWith<IllegalArgumentException> { LocalOnlyScanFailure("java", "") }
+        assertFailsWith<IllegalArgumentException> { LocalOnlyScanFailure("java", " \t\n ") }
+
+        val activeJava = LocalOnlyCandidateScanProgress("java", LocalOnlyCandidateScanStatus.Active)
+        val pendingJava = LocalOnlyCandidateScanProgress("java", LocalOnlyCandidateScanStatus.Pending)
+        val pendingGradle = LocalOnlyCandidateScanProgress("gradle", LocalOnlyCandidateScanStatus.Pending)
+        val failedGradle =
+            LocalOnlyCandidateScanProgress(
+                candidate = "gradle",
+                status = LocalOnlyCandidateScanStatus.Failed,
+                failure = LocalOnlyScanFailure("gradle", "boom"),
+            )
+
+        assertTrue(LocalOnlyScanProgress(emptyList(), running = false).candidates.isEmpty())
+        assertTrue(LocalOnlyScanProgress(emptyList(), running = true).running)
+        assertEquals(listOf("java"), LocalOnlyScanProgress(listOf(activeJava, pendingGradle), running = true).activeCandidates)
+        assertFalse(LocalOnlyScanProgress(listOf(pendingJava, failedGradle), running = false).running)
+
+        assertFailsWith<IllegalArgumentException> {
+            LocalOnlyScanProgress(listOf(pendingJava, activeJava), running = true)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            LocalOnlyScanProgress(listOf(pendingJava, pendingJava), running = false)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            LocalOnlyScanProgress(listOf(activeJava, pendingGradle), running = false)
+        }
+    }
+
     private fun candidate(name: String) =
         Candidate(
             name = name,

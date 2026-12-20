@@ -22,6 +22,8 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -38,6 +40,8 @@ import com.worxbend.zephyr.data.EnvironmentSnapshot
 import com.worxbend.zephyr.data.EnvironmentSnapshotExportResult
 import com.worxbend.zephyr.data.EnvironmentSnapshotService
 import com.worxbend.zephyr.data.OperationStore
+import com.worxbend.zephyr.data.ProjectToolchainService
+import com.worxbend.zephyr.data.ProjectWorkspaceDocument
 import com.worxbend.zephyr.data.ProxyConfiguration
 import com.worxbend.zephyr.data.SdkmanHomeSelectionResult
 import com.worxbend.zephyr.data.SdkmanRcDocument
@@ -62,6 +66,9 @@ import com.worxbend.zephyr.domain.DiskImpactEstimate
 import com.worxbend.zephyr.domain.DiskImpactKind
 import com.worxbend.zephyr.domain.EstimateConfidence
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.IntegrityCheck
+import com.worxbend.zephyr.domain.IntegrityCheckId
+import com.worxbend.zephyr.domain.IntegrityStatus
 import com.worxbend.zephyr.domain.LocalOnlyCandidateScanProgress
 import com.worxbend.zephyr.domain.LocalOnlyCandidateScanStatus
 import com.worxbend.zephyr.domain.LocalOnlyScanProgress
@@ -221,6 +228,9 @@ class HermeticFeatureRoutesTest {
             }
             onNodeWithText("Memory workspace").assertExists()
             onNodeWithText("Open scoped terminal").performClick()
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodesWithText("Memory workspace terminal").fetchSemanticsNodes().isNotEmpty()
+            }
             onNodeWithText("Memory workspace terminal").assertExists()
         }
 
@@ -854,6 +864,9 @@ class HermeticFeatureRoutesTest {
                 }
             }
             onNodeWithText("Open scoped terminal").performClick()
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodesWithText("No supported terminal emulator found.").fetchSemanticsNodes().isNotEmpty()
+            }
             onNodeWithText("No supported terminal emulator found.")
                 .assertExists()
                 .assertTextColor(expectedErrorColor)
@@ -2000,6 +2013,9 @@ class HermeticFeatureRoutesTest {
             onNodeWithText("Open scoped terminal").assertDoesNotExist()
 
             launchGate.complete(TerminalLaunchResult(false, "No workspace terminal available"))
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodesWithText("No workspace terminal available").fetchSemanticsNodes().isNotEmpty()
+            }
             onNodeWithText("Open scoped terminal").assertExists().assertIsEnabled()
             onNodeWithText("No workspace terminal available")
                 .assertExists()
@@ -2889,6 +2905,313 @@ class HermeticFeatureRoutesTest {
                 assertTrue(pending is SdkmanTransaction.ToolchainActivation)
                 assertTrue(pending.profileName.length <= MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
                 assertEquals(2, pending.commands.size)
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun actualSettingsRouteDisablesWritesAndUsesAccurateRetryLabelsDuringFailedLoadAndLoading() =
+        runDesktopComposeUiTest(width = 1000, height = 900) {
+            val ports = MemoryRouteServices()
+            var status: SettingsSaveStatus by mutableStateOf(SettingsSaveStatus.Failed(0, 0, SettingsFailureReason.Load))
+            var retries = 0
+            var settingsMutations = 0
+            setContent {
+                MemoryRouteHost(ports) {
+                    SettingsScreen(
+                        settings = AppSettings(navigationWidthDp = 280),
+                        onSettingsChange = { settingsMutations++ },
+                        settingsSaveStatus = status,
+                        onRetrySettingsSave = { retries++ },
+                    )
+                }
+            }
+
+            onNodeWithText("Retry loading settings").assertExists().performClick()
+            onNodeWithText("Retry settings save").assertDoesNotExist()
+            runOnIdle { assertEquals(1, retries) }
+
+            onNodeWithText("Dark").performScrollTo().assertIsNotEnabled()
+            onNodeWithText("Reset width").performScrollTo().assertIsNotEnabled()
+            onNodeWithText("Every 6 hours").performScrollTo().assertIsNotEnabled()
+            onNodeWithContentDescription("Show SDKMAN home path").performScrollTo().assertIsNotEnabled()
+            onNodeWithText("Import preferences…").performScrollTo().assertIsNotEnabled().performClick()
+            onNodeWithText("Imported portable preferences.").assertDoesNotExist()
+            runOnIdle { assertEquals(0, settingsMutations) }
+
+            runOnIdle { status = SettingsSaveStatus.Loading }
+            onNodeWithText("Loading saved settings…").performScrollTo().assertExists()
+            onNodeWithText("Dark").performScrollTo().assertIsNotEnabled()
+            onNodeWithText("Import preferences…").performScrollTo().assertIsNotEnabled()
+
+            runOnIdle { status = SettingsSaveStatus.Failed(1, 0, SettingsFailureReason.Transform) }
+            onNodeWithText("Retry").performScrollTo().assertExists().performClick()
+            onNodeWithText("Retry loading settings").assertDoesNotExist()
+            onNodeWithText("Retry settings save").assertDoesNotExist()
+            runOnIdle { assertEquals(2, retries) }
+            onNodeWithText("Import preferences…").performScrollTo().assertIsEnabled()
+
+            runOnIdle { status = SettingsSaveStatus.Failed(1, 0, SettingsFailureReason.Save) }
+            onNodeWithText("Retry settings save").performScrollTo().assertExists().performClick()
+            runOnIdle { assertEquals(3, retries) }
+            onNodeWithText("Dark").performScrollTo().assertIsEnabled()
+            onNodeWithText("Import preferences…").performScrollTo().assertIsEnabled()
+        }
+
+    @Test
+    fun overviewScreenClassifiesSdkmanIntegrityHonestlyAcrossEmptyWarningFailedAndPassedStates() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            var checks by mutableStateOf<List<IntegrityCheck>>(emptyList())
+            val passedCheck =
+                IntegrityCheck(
+                    id = IntegrityCheckId.RequiredScripts,
+                    title = "SDKMAN home",
+                    status = IntegrityStatus.Passed,
+                    detail = "Verified",
+                )
+            val warningCheck =
+                IntegrityCheck(
+                    id = IntegrityCheckId.DefaultLinks,
+                    title = "SDKMAN defaults",
+                    status = IntegrityStatus.Warning,
+                    detail = "Optional link missing",
+                )
+            val failedCheck =
+                IntegrityCheck(
+                    id = IntegrityCheckId.CandidatesDirectory,
+                    title = "Candidates directory",
+                    status = IntegrityStatus.Failed,
+                    detail = "Broken symlink",
+                )
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        OverviewScreen(
+                            state = memoryReady().copy(integrityChecks = checks),
+                            viewModel = viewModel,
+                            settings = AppSettings(),
+                            onSettingsChange = {},
+                        )
+                    }
+                }
+
+                onNode(hasText("SDKMAN integrity unavailable") and hasContentDescription("Unknown status"))
+                    .performScrollTo()
+                    .assertExists()
+
+                runOnIdle { checks = listOf(passedCheck, warningCheck) }
+                onNode(hasText("SDKMAN integrity") and hasContentDescription("Attention status"))
+                    .performScrollTo()
+                    .assertExists()
+
+                runOnIdle { checks = listOf(passedCheck, warningCheck, failedCheck) }
+                onNode(hasText("SDKMAN integrity") and hasContentDescription("Error status"))
+                    .performScrollTo()
+                    .assertExists()
+
+                runOnIdle { checks = listOf(passedCheck) }
+                onNode(hasText("SDKMAN integrity") and hasContentDescription("Healthy status"))
+                    .performScrollTo()
+                    .assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun updateCenterScreenUsesErrorStylingWhenReleaseNotesBrowserLaunchFails() =
+        runDesktopComposeUiTest(width = 1100, height = 800) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            var browserSucceeds = false
+            val launcher =
+                object : BrowserLauncher {
+                    override fun openHttps(url: String): Boolean = error("Expected openHttpsAsync")
+
+                    override suspend fun openHttpsAsync(url: String): Boolean = browserSucceeds
+                }
+            val gradleInstalled =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("8.14", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "8.14",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val catalog =
+                listOf(
+                    CandidateCatalogItem(
+                        name = "gradle",
+                        displayName = "Gradle",
+                        kind = CandidateKind.Sdk,
+                        description = "Build tool",
+                        stableVersion = "9.0",
+                        websiteUrl = null,
+                        isInstalled = true,
+                    ),
+                )
+            var expectedErrorColor = Color.Unspecified
+            var expectedNeutralColor = Color.Unspecified
+            try {
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services.copy(browserLauncher = launcher)) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            expectedErrorColor = MaterialTheme.colorScheme.error
+                            expectedNeutralColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            Surface(Modifier.fillMaxSize()) {
+                                UpdateCenterScreen(
+                                    state = memoryReady(listOf(gradleInstalled)).copy(catalog = catalog),
+                                    viewModel = viewModel,
+                                )
+                            }
+                        }
+                    }
+                }
+                onNodeWithText("Release notes").performClick()
+                val failureMessage = "A browser could not be opened for the validated release-notes URL."
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText(failureMessage).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText(failureMessage)
+                    .assertExists()
+                    .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+                    .assertTextColor(expectedErrorColor)
+
+                browserSucceeds = true
+                onNodeWithText("Release notes").performClick()
+                val successMessage = "Opened upstream release notes for Gradle."
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText(successMessage).fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText(successMessage)
+                    .assertExists()
+                    .assertTextColor(expectedNeutralColor)
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun contentRouteWiringSanitizesProjectWorkspaceBatchInstallTargets() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            val ref = ProjectWorkspaceReference("memory.sdkmanrc", "Mixed Workspace")
+            val mixedDoc =
+                ProjectWorkspaceDocument(
+                    reference = ref,
+                    projectDirectory = "memory-project",
+                    sdkmanRc =
+                        SdkmanRcDocument(
+                            fileName = "memory.sdkmanrc",
+                            targets =
+                                listOf(
+                                    InstallTarget("gradle", "9.0"),
+                                    InstallTarget("gradle", "9.0"),
+                                    InstallTarget("maven", "3.9.9"),
+                                    InstallTarget("bad/candidate", "1.0"),
+                                ),
+                            warnings = emptyList(),
+                        ),
+                )
+            val projects =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun readWorkspace(reference: ProjectWorkspaceReference): ProjectWorkspaceDocument = mixedDoc
+                }
+            val repository =
+                repositoryCalls.repository { method, _ ->
+                    when (method) {
+                        "detect" -> {
+                            SdkmanStatus(true, "memory-home")
+                        }
+
+                        "cliVersion" -> {
+                            "5.19.0"
+                        }
+
+                        "installedCandidates" -> {
+                            emptyList<Any>()
+                        }
+
+                        "cachedCatalog" -> {
+                            null
+                        }
+
+                        "catalog" -> {
+                            emptyList<Any>()
+                        }
+
+                        "checkConnectivity" -> {
+                            ConnectivityStatus.from(
+                                ConnectivityDiagnostic(
+                                    route = ConnectivityRouteKind.Direct,
+                                    checkedAtEpochMillis = 1_000L,
+                                    latencyMillis = 12L,
+                                    outcome = ConnectivityOutcome.Online,
+                                ),
+                            )
+                        }
+
+                        "mergedCandidate" -> {
+                            null
+                        }
+
+                        "integrityChecks" -> {
+                            emptyList<Any>()
+                        }
+
+                        "protectedVersions" -> {
+                            emptySet<Any>()
+                        }
+
+                        "estimateDiskImpact" -> {
+                            DiskImpactEstimate(DiskImpactKind.None, null, null, EstimateConfidence.Exact, "No disk change")
+                        }
+
+                        else -> {
+                            repositoryCalls.reject(method)
+                        }
+                    }
+                }
+            val viewModel = ZephyrViewModel(repository, UnconfinedTestDispatcher())
+            try {
+                viewModel.navigate(ZephyrRoute.ProjectWorkspaces)
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services.copy(projectToolchainService = projects)) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            Surface(Modifier.fillMaxSize()) {
+                                val uiState by viewModel.state.collectAsState()
+                                val ready = uiState as? ZephyrUiState.Ready ?: return@Surface
+                                Content(
+                                    state = ready,
+                                    viewModel = viewModel,
+                                    settings = AppSettings(projectWorkspaces = listOf(ref)),
+                                    onSettingsChange = {},
+                                    onClean = { _, _ -> },
+                                    onUninstall = { _, _ -> },
+                                )
+                            }
+                        }
+                    }
+                }
+                waitUntil(timeoutMillis = 5_000) {
+                    onAllNodesWithText("Review missing (2)").fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText("Review missing (2)").performClick()
+                waitUntil(timeoutMillis = 5_000) {
+                    (viewModel.state.value as ZephyrUiState.Ready).pendingTransaction != null
+                }
+                assertEquals(
+                    SdkmanTransaction.BatchInstall(
+                        listOf(InstallTarget("gradle", "9.0"), InstallTarget("maven", "3.9.9")),
+                    ),
+                    (viewModel.state.value as ZephyrUiState.Ready).pendingTransaction,
+                )
             } finally {
                 viewModel.close()
             }

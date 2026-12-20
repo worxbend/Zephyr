@@ -100,10 +100,13 @@ internal fun verifySymlinkTreeContained(
     canonicalRoot: Path,
     maxSymlinkTargetLength: Int = ExtractionLimits.DEFAULT_MAX_SYMLINK_TARGET_LENGTH,
     resolveSegment: (Path, String) -> Path = Path::resolve,
+    checkActive: () -> Unit = {},
 ) {
+    checkActive()
     val dirs = ArrayDeque<Path>()
     dirs.addLast(canonicalRoot)
     while (dirs.isNotEmpty()) {
+        checkActive()
         val dir = dirs.removeFirst()
         val children =
             try {
@@ -115,9 +118,16 @@ internal fun verifySymlinkTreeContained(
                 )
             }
         for (child in children) {
+            checkActive()
             when {
                 Files.isSymbolicLink(child) -> {
-                    verifySingleSymlinkContained(canonicalRoot, child, maxSymlinkTargetLength, resolveSegment)
+                    verifySingleSymlinkContained(
+                        canonicalRoot = canonicalRoot,
+                        symlinkPath = child,
+                        maxSymlinkTargetLength = maxSymlinkTargetLength,
+                        resolveSegment = resolveSegment,
+                        checkActive = checkActive,
+                    )
                 }
 
                 Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS) -> {
@@ -133,6 +143,7 @@ private fun verifySingleSymlinkContained(
     symlinkPath: Path,
     maxSymlinkTargetLength: Int,
     resolveSegment: (Path, String) -> Path = Path::resolve,
+    checkActive: () -> Unit = {},
 ) {
     var current = symlinkPath.parent ?: canonicalRoot
     if (!current.startsWith(canonicalRoot)) {
@@ -175,6 +186,7 @@ private fun verifySingleSymlinkContained(
     enqueueSymlinkTarget(symlinkPath)
 
     while (pending.isNotEmpty()) {
+        checkActive()
         val segment = pending.removeFirst()
         if (segment == "..") {
             if (current == canonicalRoot) {
@@ -245,7 +257,13 @@ internal class SdkmanArchiveExtractor(
                 SdkmanArchiveType.TarGz -> extractTarGz(archive, canonicalDest)
                 else -> throw SdkmanArchiveException("Unsupported archive format '${archiveType.headerValue}'.")
             }
-        verifySymlinkTreeContained(canonicalDest, limits.maxSymlinkTargetLength, resolveSegment)
+        val context = currentCoroutineContext()
+        verifySymlinkTreeContained(
+            canonicalRoot = canonicalDest,
+            maxSymlinkTargetLength = limits.maxSymlinkTargetLength,
+            resolveSegment = resolveSegment,
+            checkActive = context::ensureActive,
+        )
         return summary
     }
 
@@ -288,7 +306,11 @@ internal class SdkmanArchiveExtractor(
                         throw SdkmanArchiveException("Unsupported special Unix file type in ZIP entry: ${entry.name}")
                     }
                     val isSymlink = fileTypeBits == UNIX_SYMLINK_TYPE
-                    val isDirectory = !isSymlink && (entry.isDirectory || fileTypeBits == UNIX_DIR_TYPE)
+                    val hasTrailingSeparator = entry.name.replace('\\', '/').endsWith("/")
+                    if (!isSymlink && hasTrailingSeparator && entry.size != 0L) {
+                        throw SdkmanArchiveException("ZIP directory entry has non-zero payload size: ${entry.name}")
+                    }
+                    val isDirectory = !isSymlink && (fileTypeBits == UNIX_DIR_TYPE || (hasTrailingSeparator && entry.size == 0L))
 
                     if (target == canonicalDest) {
                         if (isDirectory) {
@@ -602,6 +624,7 @@ internal class SdkmanArchiveExtractor(
                                 if (Files.isSymbolicLink(target) || Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
                                     throw SdkmanArchiveException("TAR file entry collides with symlink or directory: $rawName")
                                 }
+                                Files.deleteIfExists(target)
                                 copyExactBytes(gzip, target, effectiveSize)
                                 applyPosixPermissions(target, mode, isDirectory = false, relativePath = rawName)
                             }
@@ -920,7 +943,7 @@ internal class SdkmanArchiveExtractor(
         }
     }
 
-    private fun readZipCentralDirectoryEntries(archive: Path): List<ZipCentralDirEntry> {
+    private suspend fun readZipCentralDirectoryEntries(archive: Path): List<ZipCentralDirEntry> {
         try {
             FileChannel.open(archive, StandardOpenOption.READ).use { channel ->
                 val fileSize = channel.size()
@@ -1006,6 +1029,7 @@ internal class SdkmanArchiveExtractor(
                 val lfhHeaderBuf = ByteBuffer.allocate(ZIP_LFH_FIXED_SIZE).order(ByteOrder.LITTLE_ENDIAN)
                 var pos = 0
                 while (pos < cdLimit) {
+                    currentCoroutineContext().ensureActive()
                     if (pos + ZIP_CEN_FIXED_SIZE > cdLimit) {
                         throw SdkmanArchiveException("Truncated ZIP Central Directory entry header.")
                     }

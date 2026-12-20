@@ -433,4 +433,95 @@ class SdkmanConfigAndPlatformTest {
             root.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun rejectsSymlinkedSdkmanHomeAndAncestorAndControlCharactersInConfigUpdates() {
+        val root = sdkmanTestDirectory("sdkman-home-symlink-controls-")
+        try {
+            val store = SdkmanConfigStore()
+
+            // 1. Direct symlinked sdkmanHome must be rejected on read (fallback) and write (IOException).
+            val realHome = root.resolve("real-home")
+            Files.createDirectories(realHome.resolve("var"))
+            Files.createDirectories(realHome.resolve("etc"))
+            Files.writeString(realHome.resolve("var/platform"), "windowsx64\n")
+            val originalRealConfig = "sdkman_beta_channel=true\n"
+            Files.writeString(realHome.resolve("etc/config"), originalRealConfig)
+
+            val directSymlinkHome = root.resolve("symlink-home")
+            Files.createSymbolicLink(directSymlinkHome, realHome)
+
+            assertEquals(
+                SdkmanPlatform.LinuxX64,
+                SdkmanPlatform.resolveForHome(directSymlinkHome, osName = "Linux", osArch = "amd64"),
+            )
+            assertEquals(SdkmanConfig.Default, store.load(directSymlinkHome))
+            assertFailsWith<IOException> {
+                store.updateKeys(directSymlinkHome, mapOf("sdkman_debug_mode" to "true"))
+            }
+            assertEquals(originalRealConfig, Files.readString(realHome.resolve("etc/config")))
+
+            // 2. Symlinked ancestor directory containing a real sdkmanHome must also be rejected.
+            val realParent = root.resolve("real-parent")
+            val nestedRealHome = realParent.resolve("nested-home")
+            Files.createDirectories(nestedRealHome.resolve("var"))
+            Files.createDirectories(nestedRealHome.resolve("etc"))
+            Files.writeString(nestedRealHome.resolve("var/platform"), "darwinarm64\n")
+            val originalNestedConfig = "sdkman_auto_env=true\n"
+            Files.writeString(nestedRealHome.resolve("etc/config"), originalNestedConfig)
+
+            val symlinkParent = root.resolve("symlink-parent")
+            Files.createSymbolicLink(symlinkParent, realParent)
+            val nestedViaSymlinkAncestor = symlinkParent.resolve("nested-home")
+
+            assertEquals(
+                SdkmanPlatform.LinuxX64,
+                SdkmanPlatform.resolveForHome(nestedViaSymlinkAncestor, osName = "Linux", osArch = "amd64"),
+            )
+            assertEquals(SdkmanConfig.Default, store.load(nestedViaSymlinkAncestor))
+            assertFailsWith<IOException> {
+                store.updateKeys(nestedViaSymlinkAncestor, mapOf("sdkman_debug_mode" to "true"))
+            }
+            assertEquals(originalNestedConfig, Files.readString(nestedRealHome.resolve("etc/config")))
+
+            // 3. Regular file as sdkmanHome falls back on read and throws IOException on updateKeys.
+            val fileAsHome = root.resolve("file-home")
+            Files.writeString(fileAsHome, "not-a-dir")
+            assertEquals(
+                SdkmanPlatform.LinuxX64,
+                SdkmanPlatform.resolveForHome(fileAsHome, osName = "Linux", osArch = "amd64"),
+            )
+            assertEquals(SdkmanConfig.Default, store.load(fileAsHome))
+            assertFailsWith<IOException> {
+                store.updateKeys(fileAsHome, mapOf("sdkman_debug_mode" to "true"))
+            }
+
+            // 4. ESC, DEL, C0, and C1 control characters are rejected in both config keys and values.
+            val controlChars =
+                listOf(
+                    '\u0000', // NUL
+                    '\u0007', // BEL
+                    '\t', // TAB
+                    '\u001B', // ESC
+                    '\u007F', // DEL
+                    '\u0085', // C1 NEL
+                    '\u009B', // C1 CSI
+                )
+            controlChars.forEach { control ->
+                assertFailsWith<IllegalArgumentException>(
+                    "Expected config key with control char U+${control.code.toString(16)} to be rejected",
+                ) {
+                    store.updateKeys(realHome, mapOf("sdkman_debug${control}mode" to "true"))
+                }
+                assertFailsWith<IllegalArgumentException>(
+                    "Expected config value with control char U+${control.code.toString(16)} to be rejected",
+                ) {
+                    store.updateKeys(realHome, mapOf("sdkman_debug_mode" to "true${control}tail"))
+                }
+            }
+            assertEquals(originalRealConfig, Files.readString(realHome.resolve("etc/config")))
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
 }

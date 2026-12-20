@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.sdkman
 
+import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.storage.AtomicDocumentStore
 import java.io.IOException
@@ -120,7 +121,18 @@ data class SdkmanConfig(
 
 internal class SdkmanConfigStore {
     fun load(sdkmanHome: Path): SdkmanConfig {
-        val etcDir = sdkmanHome.resolve("etc")
+        val normalizedHome = sdkmanHome.toAbsolutePath().normalize()
+        if (!Files.exists(normalizedHome, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(normalizedHome)) {
+            return SdkmanConfig.Default
+        }
+        val canonicalHome =
+            try {
+                requireCanonicalSdkmanHome(normalizedHome)
+            } catch (exception: IOException) {
+                ZephyrLogger.warn("Refusing to read SDKMAN config from unsafe SDKMAN home (${exception.message}).")
+                return SdkmanConfig.Default
+            }
+        val etcDir = canonicalHome.resolve("etc")
         val configFile = etcDir.resolve("config")
         if (Files.isSymbolicLink(etcDir)) {
             ZephyrLogger.warn("Refusing to read SDKMAN config from symlinked etc directory.")
@@ -151,7 +163,8 @@ internal class SdkmanConfigStore {
         updates: Map<String, String>,
     ) {
         val normalizedUpdates = validateUpdates(updates)
-        val etcDir = sdkmanHome.resolve("etc")
+        val canonicalHome = requireCanonicalSdkmanHome(sdkmanHome)
+        val etcDir = canonicalHome.resolve("etc")
         if (Files.isSymbolicLink(etcDir)) {
             throw IOException("Refusing to write SDKMAN config inside symlinked etc directory.")
         }
@@ -206,8 +219,8 @@ internal class SdkmanConfigStore {
     private fun validateUpdates(updates: Map<String, String>): Map<String, String> {
         val normalized = linkedMapOf<String, String>()
         updates.forEach { (rawKey, value) ->
-            require('\r' !in rawKey && '\n' !in rawKey && '\u0000' !in rawKey) {
-                "SDKMAN config key must not contain line breaks or NUL characters."
+            require(!rawKey.containsControlCharacters()) {
+                "SDKMAN config key must not contain control characters."
             }
             require('=' !in rawKey) {
                 "SDKMAN config key must not contain '='."
@@ -216,8 +229,8 @@ internal class SdkmanConfigStore {
             require(key.isNotEmpty() && !key.startsWith("#")) {
                 "SDKMAN config key must not be blank or start with '#'."
             }
-            require('\r' !in value && '\n' !in value && '\u0000' !in value) {
-                "SDKMAN config value must not contain line breaks or NUL characters."
+            require(!value.containsControlCharacters()) {
+                "SDKMAN config value must not contain control characters."
             }
             normalized[key] = value
         }
@@ -227,4 +240,19 @@ internal class SdkmanConfigStore {
     companion object {
         internal const val MAX_CONFIG_FILE_BYTES = 1L * 1024 * 1024
     }
+}
+
+internal fun requireCanonicalSdkmanHome(sdkmanHome: Path): Path {
+    val normalized = sdkmanHome.toAbsolutePath().normalize()
+    if (Files.isSymbolicLink(normalized)) {
+        throw IOException("SDKMAN home path must not be a symbolic link.")
+    }
+    if (!Files.isDirectory(normalized, LinkOption.NOFOLLOW_LINKS)) {
+        throw IOException("SDKMAN home path is not a directory.")
+    }
+    val canonical = normalized.toRealPath()
+    if (canonical != normalized) {
+        throw IOException("SDKMAN home path resolves through a symbolic link.")
+    }
+    return canonical
 }

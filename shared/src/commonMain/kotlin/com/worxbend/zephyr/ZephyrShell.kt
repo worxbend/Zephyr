@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -95,12 +96,16 @@ import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.MAX_NAVIGATION_WIDTH_DP
 import com.worxbend.zephyr.settings.MIN_NAVIGATION_WIDTH_DP
 import com.worxbend.zephyr.settings.MetadataRefreshSchedule
+import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.normalizedNavigationWidth
 import com.worxbend.zephyr.settings.recordRecentCandidate
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
+
+internal val LocalSidebarRecompositionObserver = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 internal fun zephyrActionHandler(viewModel: ZephyrViewModel): ZephyrActionHandler =
     ZephyrActionHandler { request ->
@@ -188,7 +193,8 @@ internal fun ZephyrScreen(
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
-    settingsSaveStatus: com.worxbend.zephyr.settings.SettingsSaveStatus? = null,
+    settingsSaveStatus: SettingsSaveStatus? = null,
+    settingsSaveStatusFlow: StateFlow<SettingsSaveStatus>? = null,
     onRetrySettingsSave: () -> Unit = {},
 ) {
     val metrics = LocalZephyrMetrics.current
@@ -203,6 +209,8 @@ internal fun ZephyrScreen(
     LaunchedEffect(resolvedNavigationWidth) {
         navigationWidth = resolvedNavigationWidth
     }
+    val sidebarWidthProvider: () -> Dp = remember { { navigationWidth.dp } }
+    val drawerWidthProvider: () -> Dp = remember { { 320.dp } }
     val displayDensity = LocalDensity.current.density
     val shellFocusRequester = remember { FocusRequester() }
     var shellHasFocus by remember { mutableStateOf(false) }
@@ -220,15 +228,105 @@ internal fun ZephyrScreen(
                 userExpandedTasks
             }
         }
-    val onToggleTask: (NavigationTask) -> Unit = { task ->
-        if (task in COLLAPSIBLE_NAVIGATION_TASKS) {
-            val currentlyExpanded = task in expandedTasks
-            userExpandedTasks = if (currentlyExpanded) userExpandedTasks - task else userExpandedTasks + task
-            if (task == activeCollapsibleTask) {
-                collapsedForActiveTask = currentlyExpanded
+    val onToggleTask: (NavigationTask) -> Unit =
+        remember(activeCollapsibleTask) {
+            { task ->
+                if (task in COLLAPSIBLE_NAVIGATION_TASKS) {
+                    val currentlyExpanded =
+                        if (task == activeCollapsibleTask) {
+                            !collapsedForActiveTask || task in userExpandedTasks
+                        } else {
+                            task in userExpandedTasks
+                        }
+                    userExpandedTasks = if (currentlyExpanded) userExpandedTasks - task else userExpandedTasks + task
+                    if (task == activeCollapsibleTask) {
+                        collapsedForActiveTask = currentlyExpanded
+                    }
+                }
             }
         }
-    }
+    val onNavigate: (ZephyrRoute) -> Unit = remember(viewModel) { viewModel::navigate }
+    val onDrawerNavigate: (ZephyrRoute) -> Unit =
+        remember(viewModel) {
+            { route ->
+                navigationOverlayOpen = false
+                viewModel.navigate(route)
+            }
+        }
+    val onClean: (String, List<String>) -> Unit =
+        remember(viewModel) {
+            { candidate, versions ->
+                viewModel.requestTransaction(SdkmanTransaction.CleanLocalOnly(candidate, versions))
+            }
+        }
+    val onUninstall: (String, String) -> Unit =
+        remember(viewModel) {
+            { candidate, version ->
+                viewModel.requestTransaction(SdkmanTransaction.Uninstall(candidate, version))
+            }
+        }
+    val onRetryFailedLocalOnlyReads: () -> Unit = remember(viewModel) { viewModel::retryFailedLocalOnlyReads }
+    val onConfirmTransaction: () -> Unit = remember(viewModel) { { viewModel.confirmTransaction() } }
+    val onDismissTransaction: () -> Unit = remember(viewModel) { viewModel::dismissTransaction }
+    val onHandleActivityAction: (ActivityAction) -> Unit = remember(viewModel) { viewModel::handleActivityAction }
+    val onDismissActivity: (Long) -> Unit = remember(viewModel) { viewModel::dismissActivity }
+    val onToggleActivityCenter: () -> Unit = remember(viewModel) { viewModel::toggleActivityCenter }
+    val onDismissMessage: (Long) -> Unit =
+        remember(viewModel) {
+            { eventId ->
+                if (eventId == LEGACY_MESSAGE_EVENT_ID) viewModel.clearMessages() else viewModel.dismissActivity(eventId)
+            }
+        }
+    val onToolbarToggleNavigation: () -> Unit = remember { { navigationOverlayOpen = !navigationOverlayOpen } }
+    val onToolbarToggleActivity: () -> Unit =
+        remember(viewModel) {
+            {
+                navigationOverlayOpen = false
+                viewModel.toggleActivityCenter()
+            }
+        }
+    val onToolbarToggleTheme: () -> Unit =
+        remember(onToggleTheme) {
+            {
+                navigationOverlayOpen = false
+                onToggleTheme()
+            }
+        }
+    val onToolbarRefresh: () -> Unit =
+        remember(viewModel) {
+            {
+                navigationOverlayOpen = false
+                viewModel.refreshInstalled()
+            }
+        }
+    val onToolbarRefreshConnectivity: () -> Unit =
+        remember(viewModel) {
+            {
+                navigationOverlayOpen = false
+                viewModel.refreshConnectivity()
+            }
+        }
+    val onToolbarRefreshMetadata: () -> Unit =
+        remember(viewModel) {
+            {
+                navigationOverlayOpen = false
+                viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
+            }
+        }
+    val onToolbarScan: () -> Unit =
+        remember(viewModel) {
+            {
+                navigationOverlayOpen = false
+                viewModel.scanLocalOnly()
+            }
+        }
+    val onToolbarCheckUpdates: () -> Unit =
+        remember(viewModel) {
+            {
+                navigationOverlayOpen = false
+                viewModel.requestTransaction(SdkmanTransaction.SelfUpdate)
+            }
+        }
     val busyLabel = state.busyLabel()
     val unreadActivityCount = remember(state.activityEvents) { state.activityEvents.count { !it.acknowledged } }
     val toolbarModel =
@@ -324,20 +422,28 @@ internal fun ZephyrScreen(
     val busyOverlayModel = BusyOverlayModel(busyLabel)
     val messageOverlayModel = state.toMessageOverlayModel()
     val actionHandler = remember(viewModel) { zephyrActionHandler(viewModel) }
-    val openSearch: (SearchOverlayMode) -> Unit = { mode ->
-        if (state.pendingTransaction == null && !state.activityCenterOpen) {
-            navigationOverlayOpen = false
-            activeSearchMode = mode
+    val searchAllowed = state.pendingTransaction == null && !state.activityCenterOpen
+    val openSearch: (SearchOverlayMode) -> Unit =
+        remember(searchAllowed) {
+            { mode ->
+                if (searchAllowed) {
+                    navigationOverlayOpen = false
+                    activeSearchMode = mode
+                }
+            }
         }
-    }
-    val activateSearchTarget: (GlobalSearchTarget) -> Unit = { target ->
-        activeSearchMode = null
-        navigationOverlayOpen = false
-        when (target) {
-            is GlobalSearchTarget.Navigate -> viewModel.navigate(target.route)
-            is GlobalSearchTarget.Execute -> actionHandler.handle(target.request)
+    val onToolbarOpenSearch: () -> Unit = remember(openSearch) { { openSearch(SearchOverlayMode.GlobalSearch) } }
+    val activateSearchTarget: (GlobalSearchTarget) -> Unit =
+        remember(viewModel, actionHandler) {
+            { target ->
+                activeSearchMode = null
+                navigationOverlayOpen = false
+                when (target) {
+                    is GlobalSearchTarget.Navigate -> viewModel.navigate(target.route)
+                    is GlobalSearchTarget.Execute -> actionHandler.handle(target.request)
+                }
+            }
         }
-    }
 
     LaunchedEffect(state.pendingTransaction != null) {
         if (state.pendingTransaction != null) {
@@ -348,6 +454,24 @@ internal fun ZephyrScreen(
     val higherPriorityDialogOpen = state.pendingTransaction != null || activeSearchMode != null
     val modalOverlayOpen = state.activityCenterOpen || higherPriorityDialogOpen
     val overlayOpen = modalOverlayOpen || navigationOverlayOpen
+    val onToolbarBack: () -> Unit =
+        remember(viewModel, overlayOpen, shellFocusRequester) {
+            {
+                navigationOverlayOpen = false
+                viewModel.goBack()
+                if (!overlayOpen) {
+                    shellFocusRequester.requestFocus()
+                }
+            }
+        }
+    val onMessageDismissedWhileFocused: () -> Unit =
+        remember(overlayOpen, shellFocusRequester) {
+            {
+                if (!overlayOpen) {
+                    shellFocusRequester.requestFocus()
+                }
+            }
+        }
     var hadOverlayOpen by remember { mutableStateOf(overlayOpen) }
     LaunchedEffect(Unit) {
         if (!overlayOpen) {
@@ -386,8 +510,8 @@ internal fun ZephyrScreen(
         TransactionPreviewDialog(
             transaction = transaction,
             diskImpact = state.pendingTransactionDiskImpact,
-            onConfirm = viewModel::confirmTransaction,
-            onDismiss = viewModel::dismissTransaction,
+            onConfirm = onConfirmTransaction,
+            onDismiss = onDismissTransaction,
         )
     }
 
@@ -489,43 +613,16 @@ internal fun ZephyrScreen(
                     layout = shellLayout,
                     compactHeader = compactHeader,
                     darkTheme = darkTheme,
-                    onBack = {
-                        navigationOverlayOpen = false
-                        viewModel.goBack()
-                        if (!overlayOpen) {
-                            shellFocusRequester.requestFocus()
-                        }
-                    },
-                    onToggleNavigation = { navigationOverlayOpen = !navigationOverlayOpen },
-                    onOpenSearch = { openSearch(SearchOverlayMode.GlobalSearch) },
-                    onToggleActivity = {
-                        navigationOverlayOpen = false
-                        viewModel.toggleActivityCenter()
-                    },
-                    onToggleTheme = {
-                        navigationOverlayOpen = false
-                        onToggleTheme()
-                    },
-                    onRefresh = {
-                        navigationOverlayOpen = false
-                        viewModel.refreshInstalled()
-                    },
-                    onRefreshConnectivity = {
-                        navigationOverlayOpen = false
-                        viewModel.refreshConnectivity()
-                    },
-                    onRefreshMetadata = {
-                        navigationOverlayOpen = false
-                        viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
-                    },
-                    onScan = {
-                        navigationOverlayOpen = false
-                        viewModel.scanLocalOnly()
-                    },
-                    onCheckUpdates = {
-                        navigationOverlayOpen = false
-                        viewModel.requestTransaction(SdkmanTransaction.SelfUpdate)
-                    },
+                    onBack = onToolbarBack,
+                    onToggleNavigation = onToolbarToggleNavigation,
+                    onOpenSearch = onToolbarOpenSearch,
+                    onToggleActivity = onToolbarToggleActivity,
+                    onToggleTheme = onToolbarToggleTheme,
+                    onRefresh = onToolbarRefresh,
+                    onRefreshConnectivity = onToolbarRefreshConnectivity,
+                    onRefreshMetadata = onToolbarRefreshMetadata,
+                    onScan = onToolbarScan,
+                    onCheckUpdates = onToolbarCheckUpdates,
                 )
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -533,10 +630,10 @@ internal fun ZephyrScreen(
                     if (shellLayout.hasPersistentNavigation) {
                         WorkbenchSidebar(
                             model = sidebarModel,
-                            widthProvider = { navigationWidth.dp },
+                            widthProvider = sidebarWidthProvider,
                             expandedTasks = expandedTasks,
                             onToggleTask = onToggleTask,
-                            onNavigate = viewModel::navigate,
+                            onNavigate = onNavigate,
                         )
                         NavigationResizeHandle(
                             onDrag = { pixels ->
@@ -554,13 +651,10 @@ internal fun ZephyrScreen(
                         viewModel = viewModel,
                         settings = settings,
                         onSettingsChange = onSettingsChange,
-                        onClean = { candidate, versions ->
-                            viewModel.requestTransaction(SdkmanTransaction.CleanLocalOnly(candidate, versions))
-                        },
-                        onUninstall = { candidate, version ->
-                            viewModel.requestTransaction(SdkmanTransaction.Uninstall(candidate, version))
-                        },
+                        onClean = onClean,
+                        onUninstall = onUninstall,
                         settingsSaveStatus = settingsSaveStatus,
+                        settingsSaveStatusFlow = settingsSaveStatusFlow,
                         onRetrySettingsSave = onRetrySettingsSave,
                     )
                 }
@@ -595,13 +689,10 @@ internal fun ZephyrScreen(
                     ) {
                         WorkbenchSidebar(
                             model = sidebarModel,
-                            widthProvider = { 320.dp },
+                            widthProvider = drawerWidthProvider,
                             expandedTasks = expandedTasks,
                             onToggleTask = onToggleTask,
-                            onNavigate = { route ->
-                                navigationOverlayOpen = false
-                                viewModel.navigate(route)
-                            },
+                            onNavigate = onDrawerNavigate,
                         )
                     }
                 }
@@ -612,7 +703,7 @@ internal fun ZephyrScreen(
                     compact = shellLayout != ShellLayout.Wide,
                     showSdkmanHome = settings.showSdkmanHome,
                     metadataRefreshSchedule = settings.metadataRefreshSchedule,
-                    onRetryFailedLocalOnlyReads = viewModel::retryFailedLocalOnlyReads,
+                    onRetryFailedLocalOnlyReads = onRetryFailedLocalOnlyReads,
                 )
             }
         }
@@ -620,12 +711,10 @@ internal fun ZephyrScreen(
         if (!state.activityCenterOpen) {
             MessageOverlay(
                 model = messageOverlayModel,
-                onDismiss = { eventId ->
-                    if (eventId == LEGACY_MESSAGE_EVENT_ID) viewModel.clearMessages() else viewModel.dismissActivity(eventId)
-                },
-                onAction = viewModel::handleActivityAction,
+                onDismiss = onDismissMessage,
+                onAction = onHandleActivityAction,
                 modifier = Modifier.isolateBackgroundFocus(overlayOpen),
-                onDismissedWhileFocused = { shellFocusRequester.requestFocus() },
+                onDismissedWhileFocused = onMessageDismissedWhileFocused,
             )
         }
     }
@@ -633,9 +722,9 @@ internal fun ZephyrScreen(
     if (state.activityCenterOpen) {
         ActivityCenterPanel(
             state = state,
-            onDismissEvent = viewModel::dismissActivity,
-            onAction = viewModel::handleActivityAction,
-            onClose = viewModel::toggleActivityCenter,
+            onDismissEvent = onDismissActivity,
+            onAction = onHandleActivityAction,
+            onClose = onToggleActivityCenter,
             obscuredByDialog = higherPriorityDialogOpen,
         )
     }
@@ -787,7 +876,12 @@ private fun PlannedCommandRow(
             ZephyrKeycap(step.toString())
             Text(command.action.label, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
             if (command.action != SdkmanCommandAction.SelfUpdate) {
-                CopyTextButton(command.copyableCommand(), "Copy command")
+                val copyable = command.copyableCommand()
+                CopyTextButton(
+                    text = copyable,
+                    label = "Copy command",
+                    contentDescription = "Copy step $step command: $copyable",
+                )
             }
         }
         FlowRow(
@@ -1223,6 +1317,7 @@ private fun WorkbenchSidebar(
     onToggleTask: (NavigationTask) -> Unit,
     onNavigate: (ZephyrRoute) -> Unit,
 ) {
+    LocalSidebarRecompositionObserver.current?.invoke()
     val metrics = LocalZephyrMetrics.current
     val activeTask = navigationTaskFor(model.route)
     ZephyrScrollPane(

@@ -48,12 +48,15 @@ class AppPolicyCoordinatorTest {
         candidates: List<Candidate> = emptyList(),
         catalog: List<CandidateCatalogItem> = emptyList(),
         isCatalogLoading: Boolean = false,
+        catalogIsCached: Boolean = false,
+        catalogRefreshGeneration: Long = 0L,
     ) = ZephyrUiState.Ready(
         sdkmanStatus = SdkmanStatus(true, "fixture"),
         route = ZephyrRoute.Overview,
         previousRoute = null,
         candidates = candidates,
         catalog = catalog,
+        catalogIsCached = catalogIsCached,
         selectedCandidate = null,
         isRefreshing = false,
         isCatalogLoading = isCatalogLoading,
@@ -62,6 +65,7 @@ class AppPolicyCoordinatorTest {
         lastOutcome = null,
         operationJournal = journal,
         localOnlyScanProgress = scan,
+        catalogRefreshGeneration = catalogRefreshGeneration,
     )
 
     private fun entry(id: Long) =
@@ -1162,6 +1166,271 @@ class AppPolicyCoordinatorTest {
                     ),
                     settings.state.value.localOnlyObservations,
                 )
+            } finally {
+                assertTrue(coordinator.closeAndJoin())
+                settings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun warmCachedStartupCatalogSkipsNotificationsWithoutPoisoningDeduplication() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val outdatedCandidate =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("8.10", true, true, true)),
+                    defaultVersion = "8.10",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val currentCandidate =
+                outdatedCandidate.copy(
+                    installedVersions = listOf(CandidateVersion("8.14", true, true, true)),
+                    defaultVersion = "8.14",
+                )
+            val catalog =
+                listOf(
+                    CandidateCatalogItem(
+                        name = "gradle",
+                        displayName = "Gradle",
+                        stableVersion = "8.14",
+                        description = null,
+                        websiteUrl = "https://gradle.org",
+                        kind = CandidateKind.Sdk,
+                        isInstalled = true,
+                    ),
+                )
+
+            // 1. UpdatesOnly: warm cached startup catalog does not notify and does not poison live update notification.
+            val updatesSettings =
+                AppSettingsStore(
+                    MemorySettings(AppSettings(updateNotificationPolicy = UpdateNotificationPolicy.UpdatesOnly)),
+                    dispatcher,
+                )
+            val updatesStates =
+                MutableStateFlow<ZephyrUiState>(
+                    ready(
+                        candidates = listOf(outdatedCandidate),
+                        catalog = catalog,
+                        catalogIsCached = true,
+                        catalogRefreshGeneration = 0L,
+                    ),
+                )
+            val updatesNotifications = mutableListOf<String>()
+            val updatesCoordinator =
+                AppPolicyCoordinator(
+                    states = updatesStates,
+                    settings = updatesSettings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ): Boolean {
+                                updatesNotifications += title
+                                return true
+                            }
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                )
+            try {
+                runCurrent()
+                assertTrue(updatesNotifications.isEmpty())
+
+                updatesStates.value =
+                    ready(
+                        candidates = listOf(outdatedCandidate),
+                        catalog = catalog,
+                        catalogIsCached = false,
+                        catalogRefreshGeneration = 1L,
+                    )
+                runCurrent()
+                assertEquals(listOf("1 toolchain update available"), updatesNotifications)
+
+                // Offline fallback emits cached catalog without resetting UpdatesOnly deduplication.
+                updatesStates.value =
+                    ready(
+                        candidates = listOf(outdatedCandidate),
+                        catalog = catalog,
+                        catalogIsCached = true,
+                        catalogRefreshGeneration = 1L,
+                    )
+                runCurrent()
+                updatesStates.value =
+                    ready(
+                        candidates = listOf(outdatedCandidate),
+                        catalog = catalog,
+                        catalogIsCached = false,
+                        catalogRefreshGeneration = 2L,
+                    )
+                runCurrent()
+                assertEquals(listOf("1 toolchain update available"), updatesNotifications)
+            } finally {
+                assertTrue(updatesCoordinator.closeAndJoin())
+                updatesSettings.close()
+                runCurrent()
+            }
+
+            // 2. AllChecks: warm cached startup catalog does not fire a false check notification.
+            val allChecksSettings =
+                AppSettingsStore(
+                    MemorySettings(AppSettings(updateNotificationPolicy = UpdateNotificationPolicy.AllChecks)),
+                    dispatcher,
+                )
+            val allChecksStates =
+                MutableStateFlow<ZephyrUiState>(
+                    ready(
+                        candidates = listOf(currentCandidate),
+                        catalog = catalog,
+                        catalogIsCached = true,
+                        catalogRefreshGeneration = 0L,
+                    ),
+                )
+            val allChecksNotifications = mutableListOf<String>()
+            val allChecksCoordinator =
+                AppPolicyCoordinator(
+                    states = allChecksStates,
+                    settings = allChecksSettings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ): Boolean {
+                                allChecksNotifications += title
+                                return true
+                            }
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                )
+            try {
+                runCurrent()
+                assertTrue(allChecksNotifications.isEmpty())
+
+                allChecksStates.value =
+                    ready(
+                        candidates = listOf(currentCandidate),
+                        catalog = catalog,
+                        catalogIsCached = false,
+                        catalogRefreshGeneration = 1L,
+                    )
+                runCurrent()
+                assertEquals(listOf("Zephyr update check"), allChecksNotifications)
+            } finally {
+                assertTrue(allChecksCoordinator.closeAndJoin())
+                allChecksSettings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun allChecksNotifiesRepeatedlyAcrossRefreshMetadataGenerationIncrementsWithoutLoadingPulse() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    MemorySettings(AppSettings(updateNotificationPolicy = UpdateNotificationPolicy.AllChecks)),
+                    dispatcher,
+                )
+            val candidate =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("8.14", true, true, true)),
+                    defaultVersion = "8.14",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val catalog =
+                listOf(
+                    CandidateCatalogItem(
+                        name = "gradle",
+                        displayName = "Gradle",
+                        stableVersion = "8.14",
+                        description = null,
+                        websiteUrl = "https://gradle.org",
+                        kind = CandidateKind.Sdk,
+                        isInstalled = true,
+                    ),
+                )
+            val states =
+                MutableStateFlow<ZephyrUiState>(
+                    ready(
+                        candidates = listOf(candidate),
+                        catalog = catalog,
+                        isCatalogLoading = false,
+                        catalogIsCached = false,
+                        catalogRefreshGeneration = 1L,
+                    ),
+                )
+            val notifications = mutableListOf<String>()
+            val coordinator =
+                AppPolicyCoordinator(
+                    states = states,
+                    settings = settings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ): Boolean {
+                                notifications += title
+                                return true
+                            }
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                )
+            try {
+                runCurrent()
+                assertEquals(listOf("Zephyr update check"), notifications)
+
+                // Unrelated state emission at the same catalogRefreshGeneration stays deduplicated.
+                states.value =
+                    ready(
+                        journal = listOf(entry(1)),
+                        candidates = listOf(candidate),
+                        catalog = catalog,
+                        isCatalogLoading = false,
+                        catalogIsCached = false,
+                        catalogRefreshGeneration = 1L,
+                    )
+                runCurrent()
+                assertEquals(listOf("Zephyr update check"), notifications)
+
+                // Scheduled or manual RefreshMetadata completions advance catalogRefreshGeneration without isCatalogLoading = true.
+                states.value =
+                    ready(
+                        journal = listOf(entry(1)),
+                        candidates = listOf(candidate),
+                        catalog = catalog,
+                        isCatalogLoading = false,
+                        catalogIsCached = false,
+                        catalogRefreshGeneration = 2L,
+                    )
+                runCurrent()
+                assertEquals(listOf("Zephyr update check", "Zephyr update check"), notifications)
+
+                states.value =
+                    ready(
+                        journal = listOf(entry(1)),
+                        candidates = listOf(candidate),
+                        catalog = catalog,
+                        isCatalogLoading = false,
+                        catalogIsCached = false,
+                        catalogRefreshGeneration = 3L,
+                    )
+                runCurrent()
+                assertEquals(listOf("Zephyr update check", "Zephyr update check", "Zephyr update check"), notifications)
             } finally {
                 assertTrue(coordinator.closeAndJoin())
                 settings.close()

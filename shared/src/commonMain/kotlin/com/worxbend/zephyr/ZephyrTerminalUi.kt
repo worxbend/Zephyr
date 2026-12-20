@@ -49,6 +49,7 @@ internal suspend fun TerminalLauncher.launchSafely(
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
+        currentCoroutineContext().ensureActive()
         ZephyrLogger.warn("Unable to launch activated terminal for $candidate $version.", failure)
         TerminalLaunchResult(
             launched = false,
@@ -141,15 +142,11 @@ internal class VersionTerminalLaunchController(
                 }
             },
             onFailure = { current, message ->
-                if (!scope.isActive) {
-                    current
-                } else {
-                    val result = TerminalLaunchResult(launched = false, message = message)
-                    current.copy(
-                        results = current.results + (key to result),
-                        lastResult = result,
-                    )
-                }
+                val result = TerminalLaunchResult(launched = false, message = message)
+                current.copy(
+                    results = current.results + (key to result),
+                    lastResult = result,
+                )
             },
             release = { current ->
                 current.copy(launchingKeys = current.launchingKeys - key)
@@ -158,14 +155,10 @@ internal class VersionTerminalLaunchController(
             val result = terminalLauncher.launchSafely(sdkmanHome, candidateName, version, launchDispatcher)
             currentCoroutineContext().ensureActive()
             mutableState.update { current ->
-                if (!scope.isActive) {
-                    current
-                } else {
-                    current.copy(
-                        results = current.results + (key to result),
-                        lastResult = result,
-                    )
-                }
+                current.copy(
+                    results = current.results + (key to result),
+                    lastResult = result,
+                )
             }
         }
     }

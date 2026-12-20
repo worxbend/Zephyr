@@ -14,6 +14,8 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -47,6 +49,7 @@ internal suspend fun readGsettings(
             .start()
     },
     signalLauncher: (ProcessBuilder) -> Process = ProcessBuilder::start,
+    procRoot: Path = PROC_ROOT,
 ): String? {
     require(timeoutMillis > 0) { "Timeout must be positive." }
     require(maxOutputBytes > 0) { "Maximum output size must be positive." }
@@ -104,12 +107,13 @@ internal suspend fun readGsettings(
                 if (readResult.isDone) {
                     val outcome = unwrapReadResult(readResult) ?: break
                     if (outcome.limitReached) {
-                        if (!started.isAlive) {
+                        val exited = !started.isAlive
+                        if (exited) {
                             recordDescendants(started, knownDescendants)
                             completedNormally = knownDescendants.values.none(ProcessHandle::isAlive)
                         }
                         output =
-                            if (!started.isAlive && started.exitValue() != 0) {
+                            if (exited && started.exitValue() != 0) {
                                 null
                             } else {
                                 outcome.text
@@ -144,7 +148,7 @@ internal suspend fun readGsettings(
                 readerThread?.interrupt()
             }
             process?.let { active ->
-                cleanupProcess(active, knownDescendants, isolated, completedNormally, signalLauncher)
+                cleanupProcess(active, knownDescendants, isolated, completedNormally, signalLauncher, procRoot)
             }
         }
     }
@@ -182,6 +186,7 @@ private fun cleanupProcess(
     isolated: Boolean,
     completedNormally: Boolean,
     signalLauncher: (ProcessBuilder) -> Process,
+    procRoot: Path,
 ) {
     if (completedNormally) {
         closeQuietly(process.outputStream)
@@ -190,7 +195,14 @@ private fun cleanupProcess(
         return
     }
     recordDescendants(process, knownDescendants)
-    if (isolated) {
+    val shouldSignalGroup =
+        isolated &&
+            (
+                process.isAlive ||
+                    knownDescendants.values.any(ProcessHandle::isAlive) ||
+                    hasLiveSessionMembers(process.pid(), procRoot)
+            )
+    if (shouldSignalGroup) {
         // Signal the process group before destroying the leader so the live leader pins PGID == process.pid().
         signalProcessGroupKill(process.pid(), signalLauncher)
     }
@@ -212,6 +224,47 @@ private fun cleanupProcess(
         isDaemon = true
         start()
     }
+}
+
+private fun hasLiveSessionMembers(
+    leaderPid: Long,
+    procRoot: Path,
+): Boolean {
+    if (leaderPid <= 1L) return false
+    if (!Files.isDirectory(procRoot)) return true
+    return try {
+        Files.list(procRoot).use { entries ->
+            entries.anyMatch { entry ->
+                val name = entry.fileName?.toString() ?: return@anyMatch false
+                if (name.isEmpty() || !name.all { it in '0'..'9' }) return@anyMatch false
+                val entryPid = name.toLongOrNull() ?: return@anyMatch false
+                if (entryPid == leaderPid || entryPid <= 1L) return@anyMatch false
+                isLiveMemberOfGroupOrSession(entry.resolve("stat"), leaderPid)
+            }
+        }
+    } catch (_: IOException) {
+        true
+    }
+}
+
+private fun isLiveMemberOfGroupOrSession(
+    statFile: Path,
+    leaderPid: Long,
+): Boolean {
+    val stat =
+        try {
+            Files.readString(statFile, StandardCharsets.ISO_8859_1)
+        } catch (_: IOException) {
+            return false
+        }
+    val closeParen = stat.lastIndexOf(')')
+    if (closeParen < 0 || closeParen + 2 >= stat.length) return false
+    val fields = stat.substring(closeParen + 2).split(' ')
+    if (fields.size < 4) return false
+    if (fields[0] == "Z") return false
+    val pgrp = fields[2].toLongOrNull()
+    val session = fields[3].toLongOrNull()
+    return pgrp == leaderPid || session == leaderPid
 }
 
 private fun signalProcessGroupKill(
@@ -274,3 +327,4 @@ private const val MAX_TIMEOUT_MILLIS = Long.MAX_VALUE / 2 / 1_000_000L
 private const val NULL_DEVICE = "/dev/null"
 private const val SETSID_PATH = "/usr/bin/setsid"
 private const val KILL_PATH = "/bin/kill"
+private val PROC_ROOT: Path = Path.of("/proc")

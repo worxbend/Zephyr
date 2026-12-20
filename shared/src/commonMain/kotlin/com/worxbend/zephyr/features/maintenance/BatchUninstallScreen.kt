@@ -4,16 +4,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,7 +22,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -36,6 +33,7 @@ import com.worxbend.zephyr.EmptyState
 import com.worxbend.zephyr.LocalZephyrMetrics
 import com.worxbend.zephyr.PageTitle
 import com.worxbend.zephyr.PanelHeading
+import com.worxbend.zephyr.ZephyrCheckboxRow
 import com.worxbend.zephyr.ZephyrDestructiveButton
 import com.worxbend.zephyr.ZephyrLazyScrollPane
 import com.worxbend.zephyr.ZephyrPanel
@@ -190,22 +188,15 @@ internal fun BatchUninstallScreen(
                         val enabled = item.blockedReason == null
                         val checked = id in effectiveSelected
                         ZephyrPanel(Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .toggleable(
-                                            value = checked,
-                                            enabled = enabled,
-                                            role = Role.Checkbox,
-                                            onValueChange = { check ->
-                                                selected = if (check) effectiveSelected + id else effectiveSelected - id
-                                            },
-                                        ).padding(metrics.panelPadding),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            ZephyrCheckboxRow(
+                                checked = checked,
+                                onCheckedChange = { check ->
+                                    selected = if (check) effectiveSelected + id else effectiveSelected - id
+                                },
+                                enabled = enabled,
+                                modifier = Modifier.fillMaxWidth(),
+                                contentPadding = PaddingValues(metrics.panelPadding),
                             ) {
-                                Checkbox(checked = checked, enabled = enabled, onCheckedChange = null)
                                 CandidateIcon(item.kind)
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(item.target.version, fontWeight = FontWeight.SemiBold)

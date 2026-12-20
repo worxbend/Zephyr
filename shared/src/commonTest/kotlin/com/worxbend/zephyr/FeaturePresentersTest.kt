@@ -619,4 +619,77 @@ class FeaturePresentersTest {
             assertEquals(callsBeforePostClose, calls.size)
             assertTrue(backgroundScope.isActive)
         }
+
+    @Test
+    fun cancelledPresenterWorkThrowingNonCancellationExceptionPublishesNoFailureState() =
+        runTest {
+            var terminalController: VersionTerminalLaunchController? = null
+            val failingTerminal =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ) = error("Expected launchAsync")
+
+                    override suspend fun launchAsync(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ): TerminalLaunchResult {
+                        terminalController?.close()
+                        throw IllegalStateException("Terminal closed mid-flight")
+                    }
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ) = TerminalLaunchResult(true, "Unused")
+                }
+            terminalController = VersionTerminalLaunchController(failingTerminal, backgroundScope, launchDispatcher = null)
+            terminalController.launch("/sdkman", "java", "21-tem")
+            runCurrent()
+            assertFalse(terminalController.isLaunching("java", "21-tem"))
+            assertNull(terminalController.resultFor("java", "21-tem"))
+            assertNull(terminalController.lastResult)
+
+            var notesController: ReleaseNotesLaunchController? = null
+            val failingBrowser =
+                object : BrowserLauncher {
+                    override fun openHttps(url: String): Boolean = error("Expected openHttpsAsync")
+
+                    override suspend fun openHttpsAsync(url: String): Boolean {
+                        notesController?.close()
+                        throw IllegalStateException("Browser process interrupted")
+                    }
+                }
+            val gradleUpdate =
+                CandidateUpdate(
+                    candidate = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    currentVersion = "8.14",
+                    targetVersion = "9.0",
+                    state = StableTargetState.Missing,
+                )
+            notesController = ReleaseNotesLaunchController(failingBrowser, backgroundScope, launchDispatcher = null)
+            notesController.open(gradleUpdate, "https://docs.gradle.org/9.0/release-notes.html")
+            runCurrent()
+            assertFalse(notesController.isOpening("gradle:9.0"))
+            assertNull(notesController.statusMessage)
+            assertFalse(notesController.state.value.statusIsError)
+
+            val ports = MemoryRouteServices()
+            var toolchainPresenter: ProjectToolchainPresenter? = null
+            ports.chooseProject = {
+                toolchainPresenter?.close()
+                throw IllegalStateException("Chooser aborted after close")
+            }
+            toolchainPresenter = ProjectToolchainPresenter(ports.projects, backgroundScope)
+            toolchainPresenter.chooseDocument()
+            runCurrent()
+            assertFalse(toolchainPresenter.state.value.busy)
+            assertNull(toolchainPresenter.state.value.error)
+        }
 }

@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -62,21 +63,19 @@ internal class LocalOnlyAuditCoordinator(
     fun cancelUpTo(generation: Long) {
         localOnlyAuditSlot.cancelUpTo(generation)
         auditLease.cancelUpTo(generation)
-        localOnlyBaseline.value = null
+        localOnlyBaseline.update { baseline ->
+            if (baseline != null && baseline.generation <= generation) null else baseline
+        }
     }
 
     private fun scanLocalOnly(mode: LocalOnlyAuditMode) {
         if (!workScope.isActive) return
         val requestedGeneration = (state.value as? ZephyrUiState.Ready)?.localOnlyAuditGeneration ?: return
-        var claimedToken: Long? = null
-        var claimedState = false
-        val clearBusy: () -> Unit = {
-            claimedToken?.let { token ->
-                if (claimedState) {
-                    clearScanBusy(requestedGeneration, token)
-                } else {
-                    auditLease.release(requestedGeneration, token)
-                }
+        val claimedToken = MutableStateFlow<Long?>(null)
+        val claimedState = MutableStateFlow(false)
+        val clearBusyFlag: () -> Unit = {
+            if (claimedState.value) {
+                clearScanBusyFlag(requestedGeneration)
             }
         }
         lateinit var job: Job
@@ -87,23 +86,28 @@ internal class LocalOnlyAuditCoordinator(
                 try {
                     try {
                         val scanToken = auditLease.claim(requestedGeneration, nextBusyToken()) ?: return@launch
-                        claimedToken = scanToken
-                        val ready = tryClaimAudit(mode, requestedGeneration, scanToken) ?: return@launch
-                        claimedState = true
-                        if (!localOnlyAuditSlot.installForGeneration(requestedGeneration, job)) {
-                            return@launch
+                        claimedToken.value = scanToken
+                        try {
+                            val ready = tryClaimAudit(mode, requestedGeneration, scanToken) ?: return@launch
+                            claimedState.value = true
+                            if (!localOnlyAuditSlot.installForGeneration(requestedGeneration, job)) {
+                                return@launch
+                            }
+                            executeAudit(mode, ready, requestedGeneration, scanToken)
+                        } finally {
+                            auditLease.release(requestedGeneration, scanToken)
                         }
-                        executeAudit(mode, ready, requestedGeneration, scanToken)
                     } finally {
                         operationMutex.unlock()
                     }
                 } finally {
-                    clearBusy()
+                    clearBusyFlag()
                 }
             }
         job.invokeOnCompletion { cause ->
             if (cause != null) {
-                clearBusy()
+                claimedToken.value?.let { token -> auditLease.release(requestedGeneration, token) }
+                clearBusyFlag()
             }
         }
         job.start()
@@ -163,7 +167,16 @@ internal class LocalOnlyAuditCoordinator(
         if (!isCurrentLocalOnlyAudit(generation) || !auditLease.isActive(generation, scanToken)) return
         runCatchingCancellable {
             val plan = buildLocalOnlyAuditPlan(mode, ready, generation) ?: return@runCatchingCancellable
-            localOnlyBaseline.value = LocalOnlyAuditBaseline(generation, plan.snapshot, plan.baseline)
+            if (
+                !isCurrentLocalOnlyAudit(generation) ||
+                !publishBaselineIfActive(
+                    generation = generation,
+                    scanToken = scanToken,
+                    baseline = LocalOnlyAuditBaseline(generation, plan.snapshot, plan.baseline),
+                )
+            ) {
+                return@runCatchingCancellable
+            }
             localOnlyAudit.scan(
                 installedSnapshot = plan.snapshot,
                 initialProgress = plan.initialProgress,
@@ -225,13 +238,26 @@ internal class LocalOnlyAuditCoordinator(
         }
     }
 
-    private fun clearScanBusy(
+    private fun publishBaselineIfActive(
         generation: Long,
         scanToken: Long,
-    ) {
-        if (!auditLease.release(generation, scanToken)) {
-            return
+        baseline: LocalOnlyAuditBaseline,
+    ): Boolean {
+        while (true) {
+            if (!auditLease.isActive(generation, scanToken)) return false
+            val current = localOnlyBaseline.value
+            if (current != null && current.generation > generation) return false
+            if (localOnlyBaseline.compareAndSet(current, baseline)) {
+                if (!auditLease.isActive(generation, scanToken)) {
+                    localOnlyBaseline.compareAndSet(baseline, null)
+                    return false
+                }
+                return true
+            }
         }
+    }
+
+    private fun clearScanBusyFlag(generation: Long) {
         state.updateReady { currentReady ->
             if (
                 currentReady.localOnlyAuditGeneration == generation &&

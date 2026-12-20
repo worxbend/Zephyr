@@ -2,10 +2,8 @@ package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.logging.withCapturedLogOutput
 import okio.Path.Companion.toPath
-import java.io.ByteArrayOutputStream
-import java.io.PrintStream
-import java.nio.charset.StandardCharsets
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -357,7 +355,6 @@ class JvmCandidateMetadataCacheStoreTest {
     fun saveLogsTemporaryCleanupFailureWhenSaveExceptionIsSwallowed() {
         val root = sdkmanTestDirectory("zephyr-cache-cleanup-log-")
         val originalErr = System.err
-        val captured = ByteArrayOutputStream()
         try {
             val path = root.resolve("catalog.cache")
             JvmCandidateMetadataCacheStore(path) { 42L }.save(emptyList())
@@ -368,15 +365,17 @@ class JvmCandidateMetadataCacheStoreTest {
                     deleteTemporary = { throw java.io.IOException("synthetic temp cleanup failure") },
                 ) { 99L }
 
-            System.setErr(PrintStream(captured, true, StandardCharsets.UTF_8))
-            store.save(emptyList())
+            val output =
+                withCapturedLogOutput { captured ->
+                    store.save(emptyList())
+                    captured()
+                }
 
-            val output = captured.toString(StandardCharsets.UTF_8)
+            assertTrue(System.err === originalErr, "Capturing Zephyr logs must not mutate process-global System.err")
             assertTrue("synthetic move failure" in output, "Expected primary move failure in warning log: $output")
             assertTrue("synthetic temp cleanup failure" in output, "Expected cleanup failure in warning log: $output")
             assertEquals(42L, JvmCandidateMetadataCacheStore(path).load()?.cachedAtEpochMillis)
         } finally {
-            System.setErr(originalErr)
             okio.FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
         }
     }

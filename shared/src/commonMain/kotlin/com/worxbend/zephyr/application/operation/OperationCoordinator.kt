@@ -236,7 +236,6 @@ class OperationCoordinator(
             )
             return null
         }
-        nextId = if (id == Long.MAX_VALUE) null else id + 1L
         return try {
             if (admitEntry(id, transaction, admission)) id else null
         } catch (cancelled: CancellationException) {
@@ -376,6 +375,7 @@ class OperationCoordinator(
             )
             return false
         }
+        nextId = if (id == Long.MAX_VALUE) null else id + 1L
         _state.update { it.copy(entries = candidateEntries, liveOperationIds = setOf(id)) }
         return true
     }
@@ -570,23 +570,30 @@ class OperationCoordinator(
                 clockFailure = failure
                 entry.startedAtEpochMillis
             }
+        val updatedSteps =
+            entry.steps.map { step ->
+                if (step.status == OperationStepStatus.Running) {
+                    step.copy(
+                        status = activeStepStatus,
+                        outcome = message,
+                        completedAtEpochMillis = completedAt,
+                    )
+                } else {
+                    step
+                }
+            }
+        val status =
+            if (updatedSteps.any { it.status == OperationStepStatus.Indeterminate }) {
+                OperationStatus.Indeterminate
+            } else {
+                OperationStatus.Interrupted
+            }
         replace(
             entry.copy(
-                status = OperationStatus.Interrupted,
+                status = status,
                 outcome = message,
                 completedAtEpochMillis = completedAt,
-                steps =
-                    entry.steps.map { step ->
-                        if (step.status == OperationStepStatus.Running) {
-                            step.copy(
-                                status = activeStepStatus,
-                                outcome = message,
-                                completedAtEpochMillis = completedAt,
-                            )
-                        } else {
-                            step
-                        }
-                    },
+                steps = updatedSteps,
             ),
         )
         clockFailure?.let { throw it }

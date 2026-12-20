@@ -33,6 +33,7 @@ import com.worxbend.zephyr.domain.SnapshotRestoreProgress
 import com.worxbend.zephyr.domain.StorageInventory
 import com.worxbend.zephyr.domain.SupportBundleExportResult
 import com.worxbend.zephyr.domain.cleanupEligibility
+import com.worxbend.zephyr.domain.hasIndeterminateSteps
 import com.worxbend.zephyr.domain.withInstalledCandidates
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
@@ -137,6 +138,7 @@ sealed interface ZephyrUiState {
         val transactionPreviewGeneration: Long = 0L,
         val viewModelBusyTokens: Set<Long> = emptySet(),
         val operationLedgerRetryAvailable: Boolean = false,
+        val catalogRefreshGeneration: Long = 0L,
     ) : ZephyrUiState
 }
 
@@ -372,7 +374,9 @@ internal fun ZephyrUiState.Ready.withOperationReceiptStatus(entry: OperationJour
                                 entry.status != OperationStatus.Succeeded -> {
                                     SdkmanSelfUpdateStatus.Failed(
                                         message = entry.outcome.orEmpty(),
-                                        indeterminate = entry.status == OperationStatus.Indeterminate,
+                                        indeterminate =
+                                            entry.status == OperationStatus.Indeterminate ||
+                                                entry.hasIndeterminateSteps(),
                                     )
                                 }
 

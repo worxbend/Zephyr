@@ -27,6 +27,7 @@ modules:
       - install -d /app/lib/zephyr /app/bin /app/share/applications /app/share/icons/hicolor/512x512/apps /app/share/metainfo
       - cp -a app/. /app/lib/zephyr/
       - install -m 0755 flatpak-launcher /app/bin/zephyr
+      - install -m 0755 /usr/bin/secret-tool /app/bin/secret-tool
       - install -m 0644 com.worxbend.zephyr.desktop /app/share/applications/com.worxbend.zephyr.desktop
       - install -m 0644 com.worxbend.zephyr.png /app/share/icons/hicolor/512x512/apps/com.worxbend.zephyr.png
       - install -m 0644 com.worxbend.zephyr.metainfo.xml /app/share/metainfo/com.worxbend.zephyr.metainfo.xml

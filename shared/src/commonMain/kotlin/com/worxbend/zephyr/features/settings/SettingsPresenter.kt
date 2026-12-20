@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 
 data class SettingsState(
     val proxy: ProxyConfiguration = ProxyConfiguration(),
@@ -126,6 +127,7 @@ class SettingsPresenter(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
+            if (!scope.isActive) return
             ZephyrLogger.warn("Unable to reload proxy configuration after update.", failure)
             val detail = failure.message?.takeIf(String::isNotBlank)
             val reloadWarning =

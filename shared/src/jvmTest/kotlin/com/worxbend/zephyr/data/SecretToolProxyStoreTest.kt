@@ -16,6 +16,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -482,6 +483,120 @@ class SecretToolProxyStoreTest {
                 assertEquals("valid-secret", found.secret)
             }
         }
+
+    @Test
+    fun detectsLiveSessionMemberWithMalformedUtf8CommInProcStat() =
+        runBlocking {
+            withExecutable("printf 'ok\\n'") { executable ->
+                val procRoot = operationTestDirectory("zephyr-secret-proc-latin1-")
+                try {
+                    val memberDir = Files.createDirectory(procRoot.resolve("4243"))
+                    val liveStatBytes =
+                        "4243 (trunc".toByteArray(StandardCharsets.ISO_8859_1) +
+                            byteArrayOf(0xC3.toByte(), 0x28) +
+                            ") S 1 4242 4242 0 -1 0\n".toByteArray(StandardCharsets.ISO_8859_1)
+                    Files.write(memberDir.resolve("stat"), liveStatBytes)
+
+                    val liveSignals = mutableListOf<List<String>>()
+                    val liveExecutor =
+                        SecretToolExecutor(
+                            timeoutMillis = 5_000,
+                            cleanupMillis = 200,
+                            launchProcess = { command -> PidOverrideProcess(ProcessBuilder(command).start(), 4242L) },
+                            signalLauncher = { builder ->
+                                synchronized(liveSignals) {
+                                    liveSignals += builder.command().toList()
+                                }
+                                CompletedProcess()
+                            },
+                            procRoot = procRoot,
+                        )
+                    val liveResult =
+                        assertIs<SecretToolResult.Completed>(liveExecutor.execute(executable.toFile(), listOf("lookup")))
+                    assertEquals(0, liveResult.exitCode)
+                    assertTrue(
+                        liveSignals.contains(listOf("/bin/kill", "-TERM", "--", "-4242")) &&
+                            liveSignals.contains(listOf("/bin/kill", "-KILL", "--", "-4242")),
+                        "Expected TERM/KILL signaling for live member with malformed UTF-8 comm, got $liveSignals",
+                    )
+
+                    val zombieStatBytes =
+                        "4243 (trunc".toByteArray(StandardCharsets.ISO_8859_1) +
+                            byteArrayOf(0xC3.toByte(), 0x28) +
+                            ") Z 1 4242 4242 0 -1 0\n".toByteArray(StandardCharsets.ISO_8859_1)
+                    Files.write(memberDir.resolve("stat"), zombieStatBytes)
+
+                    val zombieSignals = mutableListOf<List<String>>()
+                    val zombieExecutor =
+                        SecretToolExecutor(
+                            timeoutMillis = 5_000,
+                            cleanupMillis = 200,
+                            launchProcess = { command -> PidOverrideProcess(ProcessBuilder(command).start(), 4242L) },
+                            signalLauncher = { builder ->
+                                synchronized(zombieSignals) {
+                                    zombieSignals += builder.command().toList()
+                                }
+                                CompletedProcess()
+                            },
+                            procRoot = procRoot,
+                        )
+                    val zombieResult =
+                        assertIs<SecretToolResult.Completed>(zombieExecutor.execute(executable.toFile(), listOf("lookup")))
+                    assertEquals(0, zombieResult.exitCode)
+                    assertTrue(
+                        zombieSignals.isEmpty(),
+                        "Expected zombie member with malformed UTF-8 comm to skip group signaling, got $zombieSignals",
+                    )
+                } finally {
+                    procRoot.toFile().deleteRecursively()
+                }
+            }
+        }
+
+    @Test
+    fun defaultSecretToolExecutableSelectsFlatpakBinaryOnlyInsideFlatpak() {
+        val root = operationTestDirectory("zephyr-secret-flatpak-")
+        try {
+            val flatpakInfo = Files.writeString(root.resolve("flatpak-info"), "[Application]\nname=com.worxbend.Zephyr\n").toFile()
+            val flatpakDirInfo = Files.createDirectory(root.resolve("flatpak-info-dir")).toFile()
+            val missingInfo = root.resolve("missing-flatpak-info").toFile()
+            val executableBinary =
+                Files
+                    .writeString(root.resolve("secret-tool-exec"), "#!/bin/sh\nexit 0\n")
+                    .toFile()
+                    .apply { setExecutable(true) }
+            val nonExecutableBinary =
+                Files
+                    .writeString(root.resolve("secret-tool-nonexec"), "#!/bin/sh\nexit 0\n")
+                    .toFile()
+                    .apply { setExecutable(false) }
+            val missingBinary = root.resolve("missing-secret-tool").toFile()
+            val expectedSystem = File("/usr/bin/secret-tool")
+
+            assertEquals(
+                executableBinary,
+                defaultSecretToolExecutable(flatpakInfo = flatpakInfo, flatpakExecutable = executableBinary),
+            )
+            assertEquals(
+                expectedSystem,
+                defaultSecretToolExecutable(flatpakInfo = missingInfo, flatpakExecutable = executableBinary),
+            )
+            assertEquals(
+                expectedSystem,
+                defaultSecretToolExecutable(flatpakInfo = flatpakDirInfo, flatpakExecutable = executableBinary),
+            )
+            assertEquals(
+                expectedSystem,
+                defaultSecretToolExecutable(flatpakInfo = flatpakInfo, flatpakExecutable = nonExecutableBinary),
+            )
+            assertEquals(
+                expectedSystem,
+                defaultSecretToolExecutable(flatpakInfo = flatpakInfo, flatpakExecutable = missingBinary),
+            )
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
 
     private class BrokenStdinProcess(
         private val delegate: Process,

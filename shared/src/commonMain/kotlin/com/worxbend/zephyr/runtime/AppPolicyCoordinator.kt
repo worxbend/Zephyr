@@ -139,7 +139,15 @@ class AppPolicyCoordinator(
             combine(
                 states
                     .map { state ->
-                        (state as? ZephyrUiState.Ready)?.let { UpdateEvidence(it.candidates, it.catalog, it.isCatalogLoading) }
+                        (state as? ZephyrUiState.Ready)?.let {
+                            UpdateEvidence(
+                                candidates = it.candidates,
+                                catalog = it.catalog,
+                                loading = it.isCatalogLoading,
+                                catalogIsCached = it.catalogIsCached,
+                                catalogRefreshGeneration = it.catalogRefreshGeneration,
+                            )
+                        }
                     }.distinctUntilChanged(),
                 settings.state.map { it.updateNotificationPolicy }.distinctUntilChanged(),
             ) { evidence, policy -> evidence to policy }.collect { (evidence, policy) ->

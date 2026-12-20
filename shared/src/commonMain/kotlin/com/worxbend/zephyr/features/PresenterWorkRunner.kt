@@ -46,6 +46,7 @@ internal fun <S : Any> CoroutineScope.launchPresenterWork(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                if (!isActive) return@launch
                 ZephyrLogger.warn(failureLog, failure)
                 val message = failure.messageOr(fallbackMessage)
                 state.update { onFailure(it, message) }

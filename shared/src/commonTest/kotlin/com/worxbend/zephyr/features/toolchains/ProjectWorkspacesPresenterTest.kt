@@ -313,7 +313,7 @@ class ProjectWorkspacesPresenterTest {
                         return if (workingDirectory == "/tmp/a") firstGate.await() else secondGate.await()
                     }
                 }
-            val presenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope)
+            val presenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope, launchDispatcher = null)
 
             presenter.launch("/tmp/sdkman", firstDoc)
             assertEquals(setOf(firstRef.sdkmanRcPath), presenter.state.value.launchingKeys)
@@ -371,7 +371,7 @@ class ProjectWorkspacesPresenterTest {
             val ref = ProjectWorkspaceReference("/tmp/a/.sdkmanrc", "Project A")
             val doc = ProjectWorkspaceDocument(ref, "/tmp/a", ports.project)
 
-            val refreshPresenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope)
+            val refreshPresenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope, launchDispatcher = null)
             refreshPresenter.refresh(listOf(ref))
             assertTrue(refreshPresenter.state.value.loading)
             refreshPresenter.close()
@@ -381,7 +381,7 @@ class ProjectWorkspacesPresenterTest {
             refreshPresenter.refresh(listOf(ref))
             assertFalse(refreshPresenter.state.value.loading)
 
-            val pinPresenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope)
+            val pinPresenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope, launchDispatcher = null)
             pinPresenter.pin {}
             assertTrue(pinPresenter.state.value.pinning)
             pinPresenter.close()
@@ -390,7 +390,7 @@ class ProjectWorkspacesPresenterTest {
             pinPresenter.pin {}
             assertFalse(pinPresenter.state.value.pinning)
 
-            val launchPresenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope)
+            val launchPresenter = ProjectWorkspacesPresenter(ports.projects, terminal, backgroundScope, launchDispatcher = null)
             launchPresenter.launch("/tmp/sdkman", doc)
             assertEquals(setOf(ref.sdkmanRcPath), launchPresenter.state.value.launchingKeys)
             launchPresenter.close()
@@ -440,7 +440,7 @@ class ProjectWorkspacesPresenterTest {
                         targets: List<InstallTarget>,
                     ): TerminalLaunchResult = throw IllegalStateException("   ")
                 }
-            val presenter = ProjectWorkspacesPresenter(service, terminal, backgroundScope)
+            val presenter = ProjectWorkspacesPresenter(service, terminal, backgroundScope, launchDispatcher = null)
 
             presenter.refresh(listOf(ref))
             runCurrent()
@@ -623,5 +623,91 @@ class ProjectWorkspacesPresenterTest {
                     .isEmpty(),
             )
             presenter.close()
+        }
+
+    @Test
+    fun cancelledRefreshPinAndLaunchThrowingNonCancellationExceptionPublishNoFailureState() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val ref = ProjectWorkspaceReference("/tmp/a/.sdkmanrc", "Project A")
+            val doc = ProjectWorkspaceDocument(ref, "/tmp/a", ports.project)
+
+            var refreshPresenter: ProjectWorkspacesPresenter? = null
+            val refreshService =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun readWorkspace(reference: ProjectWorkspaceReference): ProjectWorkspaceDocument {
+                        refreshPresenter?.close()
+                        throw IllegalStateException("Workspace stream closed")
+                    }
+                }
+            refreshPresenter = ProjectWorkspacesPresenter(refreshService, ports.terminal, backgroundScope, launchDispatcher = null)
+            refreshPresenter.refresh(listOf(ref))
+            runCurrent()
+            assertFalse(refreshPresenter.state.value.loading)
+            assertTrue(
+                refreshPresenter.state.value.errors
+                    .isEmpty(),
+            )
+
+            var pinPresenter: ProjectWorkspacesPresenter? = null
+            val pinService =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun chooseWorkspace(): ProjectWorkspaceDocument {
+                        pinPresenter?.close()
+                        throw IllegalStateException("Dialog closed")
+                    }
+                }
+            pinPresenter = ProjectWorkspacesPresenter(pinService, ports.terminal, backgroundScope, launchDispatcher = null)
+            pinPresenter.pin {}
+            runCurrent()
+            assertFalse(pinPresenter.state.value.pinning)
+            assertTrue(
+                pinPresenter.state.value.launchMessages
+                    .isEmpty(),
+            )
+            assertTrue(
+                pinPresenter.state.value.failedLaunchKeys
+                    .isEmpty(),
+            )
+
+            var launchPresenter: ProjectWorkspacesPresenter? = null
+            val failingTerminal =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ) = error("Unused")
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ) = error("Expected launchWorkspaceAsync")
+
+                    override suspend fun launchWorkspaceAsync(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ): TerminalLaunchResult {
+                        launchPresenter?.close()
+                        throw IllegalStateException("Terminal closed")
+                    }
+                }
+            launchPresenter = ProjectWorkspacesPresenter(ports.projects, failingTerminal, backgroundScope, launchDispatcher = null)
+            launchPresenter.launch("/tmp/sdkman", doc)
+            runCurrent()
+            assertTrue(
+                launchPresenter.state.value.launchingKeys
+                    .isEmpty(),
+            )
+            assertTrue(
+                launchPresenter.state.value.launchMessages
+                    .isEmpty(),
+            )
+            assertTrue(
+                launchPresenter.state.value.failedLaunchKeys
+                    .isEmpty(),
+            )
         }
 }

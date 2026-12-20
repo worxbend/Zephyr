@@ -136,12 +136,7 @@ class AppRuntime(
                     true -> {
                         if (!tasksStopped) {
                             val remainingQuiesce = budget.remainingQuiesceMillis()
-                            tasksStopped =
-                                if (remainingQuiesce > 0L) {
-                                    viewModel.shutdownAndJoin(remainingQuiesce)
-                                } else {
-                                    !viewModel.hasPendingOperationPersistence()
-                                }
+                            tasksStopped = viewModel.shutdownAndJoin(remainingQuiesce)
                         }
                     }
 
@@ -242,9 +237,17 @@ private data class QuiesceOutcome(
     val succeeded: Boolean get() = policiesStopped && tasksStopped
 
     fun failureMessage(): String =
-        if (!policiesStopped) {
-            "Application policies have not finished shutting down."
-        } else {
-            "Task shutdown or receipt persistence was not acknowledged."
+        when {
+            !policiesStopped && !tasksStopped -> {
+                "Application policies have not finished shutting down, and task shutdown or receipt persistence was not acknowledged."
+            }
+
+            !policiesStopped -> {
+                "Application policies have not finished shutting down."
+            }
+
+            else -> {
+                "Task shutdown or receipt persistence was not acknowledged."
+            }
         }
 }

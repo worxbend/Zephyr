@@ -283,7 +283,12 @@ fun SdkmanTransaction.withCommands(commands: List<PlannedSdkmanCommand>): Sdkman
 data class JournalExportResult(
     val path: String,
     val exportedEntries: Int,
-)
+) {
+    init {
+        require(path.isNotBlank()) { "Journal export path must not be blank." }
+        require(exportedEntries >= 0) { "Exported journal entry count cannot be negative." }
+    }
+}
 
 fun List<OperationJournalEntry>.searchOperationJournal(query: String): List<OperationJournalEntry> {
     if (query.isBlank()) return this

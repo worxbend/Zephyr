@@ -80,6 +80,7 @@ internal class JvmSdkmanHomeConfigurationService(
                     preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
                     throw primaryFailure
                 }
+                previous?.takeIf(String::isNotBlank)?.let(::parseAbsolutePathOrNull)?.let(::recordObservedHome)
                 committedConfiguredHome.set(selected)
                 recordObservedHome(selected)
                 invalidateLogRedactor()

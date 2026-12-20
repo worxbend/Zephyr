@@ -88,4 +88,92 @@ class UpdateNotificationTrackerTest {
         assertNull(tracker.observe(evidence.copy(catalog = emptyList()), UpdateNotificationPolicy.UpdatesOnly))
         assertNull(tracker.observe(evidence, UpdateNotificationPolicy.UpdatesOnly))
     }
+
+    @Test
+    fun cachedCatalogNeverNotifiesOrMutatesDeduplicationState() {
+        val updatesTracker = UpdateNotificationTracker()
+        val warmCachedStartup =
+            UpdateEvidence(
+                candidates = listOf(outdatedCandidate),
+                catalog = catalog,
+                loading = false,
+                catalogIsCached = true,
+                catalogRefreshGeneration = 0L,
+            )
+
+        assertNull(updatesTracker.observe(warmCachedStartup, UpdateNotificationPolicy.UpdatesOnly))
+
+        val firstLive = warmCachedStartup.copy(catalogIsCached = false, catalogRefreshGeneration = 1L)
+        val notified = updatesTracker.observe(firstLive, UpdateNotificationPolicy.UpdatesOnly)
+        assertNotNull(notified)
+        assertEquals("1 toolchain update available", notified.title)
+
+        assertNull(updatesTracker.observe(firstLive.copy(catalogIsCached = true), UpdateNotificationPolicy.UpdatesOnly))
+        assertNull(updatesTracker.observe(firstLive.copy(catalogIsCached = true, loading = true), UpdateNotificationPolicy.UpdatesOnly))
+        assertNull(
+            updatesTracker.observe(
+                firstLive.copy(catalogIsCached = false, catalogRefreshGeneration = 2L),
+                UpdateNotificationPolicy.UpdatesOnly,
+            ),
+        )
+
+        val allChecksTracker = UpdateNotificationTracker()
+        val cachedCurrent =
+            UpdateEvidence(
+                candidates = listOf(currentCandidate),
+                catalog = catalog,
+                loading = false,
+                catalogIsCached = true,
+                catalogRefreshGeneration = 0L,
+            )
+        assertNull(allChecksTracker.observe(cachedCurrent, UpdateNotificationPolicy.AllChecks))
+
+        val liveCurrent = cachedCurrent.copy(catalogIsCached = false, catalogRefreshGeneration = 1L)
+        val firstAllChecks = allChecksTracker.observe(liveCurrent, UpdateNotificationPolicy.AllChecks)
+        assertNotNull(firstAllChecks)
+        assertEquals("Zephyr update check", firstAllChecks.title)
+
+        assertNull(allChecksTracker.observe(liveCurrent.copy(catalogIsCached = true), UpdateNotificationPolicy.AllChecks))
+        assertNull(allChecksTracker.observe(liveCurrent.copy(catalogIsCached = true, loading = true), UpdateNotificationPolicy.AllChecks))
+        assertNull(allChecksTracker.observe(liveCurrent, UpdateNotificationPolicy.AllChecks))
+    }
+
+    @Test
+    fun allChecksNotifiesAcrossRefreshMetadataGenerationIncrementsWithoutLoadingPulse() {
+        val tracker = UpdateNotificationTracker()
+        val generationOne =
+            UpdateEvidence(
+                candidates = listOf(currentCandidate),
+                catalog = catalog,
+                loading = false,
+                catalogIsCached = false,
+                catalogRefreshGeneration = 1L,
+            )
+
+        val first = tracker.observe(generationOne, UpdateNotificationPolicy.AllChecks)
+        assertNotNull(first)
+        assertEquals("Zephyr update check", first.title)
+        assertNull(tracker.observe(generationOne, UpdateNotificationPolicy.AllChecks))
+
+        val second = tracker.observe(generationOne.copy(catalogRefreshGeneration = 2L), UpdateNotificationPolicy.AllChecks)
+        assertNotNull(second)
+        assertEquals("Zephyr update check", second.title)
+
+        val third = tracker.observe(generationOne.copy(catalogRefreshGeneration = 3L), UpdateNotificationPolicy.AllChecks)
+        assertNotNull(third)
+        assertEquals("Zephyr update check", third.title)
+
+        val updatesOnlyTracker = UpdateNotificationTracker()
+        val outdatedGenOne =
+            UpdateEvidence(
+                candidates = listOf(outdatedCandidate),
+                catalog = catalog,
+                loading = false,
+                catalogIsCached = false,
+                catalogRefreshGeneration = 1L,
+            )
+        assertNotNull(updatesOnlyTracker.observe(outdatedGenOne, UpdateNotificationPolicy.UpdatesOnly))
+        assertNull(updatesOnlyTracker.observe(outdatedGenOne.copy(catalogRefreshGeneration = 2L), UpdateNotificationPolicy.UpdatesOnly))
+        assertNull(updatesOnlyTracker.observe(outdatedGenOne.copy(catalogRefreshGeneration = 3L), UpdateNotificationPolicy.UpdatesOnly))
+    }
 }

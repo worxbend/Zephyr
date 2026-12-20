@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.sdkman
 
+import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
@@ -101,11 +102,12 @@ internal class SdkmanFilesystemManager(
         if (Files.isSymbolicLink(varDir)) return null
         val versionFile = varDir.resolve("version")
         return try {
-            AtomicDocumentStore(versionFile)
+            AtomicDocumentStore(versionFile, maxBytes = MAX_VERSION_FILE_BYTES)
                 .read()
                 ?.lineSequence()
                 ?.firstOrNull { it.isNotBlank() }
                 ?.trim()
+                ?.takeUnless(String::containsControlCharacters)
                 ?.take(MAX_VERSION_STRING_LENGTH)
                 ?.takeIf(String::isNotBlank)
         } catch (_: Exception) {
@@ -156,11 +158,24 @@ internal class SdkmanFilesystemManager(
         sdkmanHome: Path,
         operationId: String = UUID.randomUUID().toString(),
     ): Path {
+        require(
+            operationId.isNotBlank() &&
+                operationId.length <= MAX_OPERATION_ID_LENGTH &&
+                OPERATION_ID_REGEX.matches(operationId) &&
+                operationId != "." &&
+                operationId != ".." &&
+                !operationId.contains(".."),
+        ) {
+            "Invalid SDKMAN staging operation identifier."
+        }
         val canonicalHome = requireCanonicalHome(sdkmanHome)
         val tmpDir = ensureSafeSubdirectory(canonicalHome, "tmp")
         val stageRoot = ensureSafeSubdirectory(tmpDir, "stage")
-        val opDir = stageRoot.resolve("$OP_STAGE_PREFIX$operationId")
-        Files.createDirectories(opDir)
+        val opDir = stageRoot.resolve("$OP_STAGE_PREFIX$operationId").normalize()
+        if (opDir.parent != stageRoot) {
+            throw IOException("SDKMAN operation staging directory escaped tmp/stage trust boundary.")
+        }
+        Files.createDirectory(opDir)
         return opDir
     }
 
@@ -451,7 +466,11 @@ internal class SdkmanFilesystemManager(
         return removed
     }
 
-    fun deleteDirectoryNoFollow(root: Path) {
+    fun deleteDirectoryNoFollow(
+        root: Path,
+        checkActive: () -> Unit = {},
+    ) {
+        checkActive()
         if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(root)) return
         if (Files.isSymbolicLink(root) || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
             Files.deleteIfExists(root)
@@ -460,6 +479,7 @@ internal class SdkmanFilesystemManager(
         val stack = ArrayDeque<Pair<Path, Boolean>>()
         stack.addLast(root to false)
         while (stack.isNotEmpty()) {
+            checkActive()
             val (dir, visited) = stack.removeLast()
             if (Files.isSymbolicLink(dir)) {
                 Files.deleteIfExists(dir)
@@ -478,6 +498,7 @@ internal class SdkmanFilesystemManager(
                     continue
                 }
             for (child in children) {
+                checkActive()
                 if (Files.isSymbolicLink(child) || !Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
                     Files.deleteIfExists(child)
                 } else {
@@ -594,6 +615,9 @@ internal class SdkmanFilesystemManager(
 
     internal companion object {
         const val MAX_VERSION_STRING_LENGTH = 64
+        const val MAX_VERSION_FILE_BYTES = 1024L
+        const val MAX_OPERATION_ID_LENGTH = 128
+        private val OPERATION_ID_REGEX = Regex("^[A-Za-z0-9._-]+$")
         const val OP_STAGE_PREFIX = "op-"
         const val UNINSTALL_STAGE_PREFIX = "uninstall-"
         const val CURRENT_TEMP_LINK_PREFIX = ".current."

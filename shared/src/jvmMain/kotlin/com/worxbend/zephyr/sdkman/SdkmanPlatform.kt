@@ -113,7 +113,18 @@ enum class SdkmanPlatform(
         }
 
         private fun readPlatformOverride(sdkmanHome: Path): SdkmanPlatform? {
-            val varDir = sdkmanHome.resolve("var")
+            val normalizedHome = sdkmanHome.toAbsolutePath().normalize()
+            if (!Files.exists(normalizedHome, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(normalizedHome)) {
+                return null
+            }
+            val canonicalHome =
+                try {
+                    requireCanonicalSdkmanHome(normalizedHome)
+                } catch (exception: IOException) {
+                    ZephyrLogger.warn("Ignoring unsafe SDKMAN platform override (${exception.message}).")
+                    return null
+                }
+            val varDir = canonicalHome.resolve("var")
             if (Files.isSymbolicLink(varDir)) {
                 ZephyrLogger.warn("Ignoring unsafe SDKMAN platform override inside symlinked var directory.")
                 return null

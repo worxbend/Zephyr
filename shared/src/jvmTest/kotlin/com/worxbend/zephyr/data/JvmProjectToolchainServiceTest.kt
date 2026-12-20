@@ -172,4 +172,82 @@ class JvmProjectToolchainServiceTest {
                 )
             }
         }
+
+    @Test
+    fun allowsPreExistingAncestorSymlinksWhileRejectingSymlinkedProjectDirectoryAndLeafFile() =
+        runBlocking {
+            val root = testScratchDirectory("zephyr-workspace-ancestor-link-")
+            try {
+                val realHome = Files.createDirectories(root.resolve("var-home/alice"))
+                val realProject = Files.createDirectory(realHome.resolve("backend"))
+                val realSdkmanRc = realProject.resolve(".sdkmanrc")
+                Files.writeString(realSdkmanRc, "java=21-tem\ngradle=9.0\n")
+                val linkedHome = root.resolve("home")
+                Files.createSymbolicLink(linkedHome, root.resolve("var-home"))
+
+                val viaAncestorPath = linkedHome.resolve("alice/backend/.sdkmanrc")
+                val dialogs =
+                    object : DocumentDialogs {
+                        override fun chooseOpen(
+                            title: String,
+                            extension: String,
+                        ): Path = viaAncestorPath
+
+                        override fun chooseSave(
+                            title: String,
+                            suggestedName: String,
+                            extension: String,
+                        ): Path? = null
+
+                        override fun confirmOverwrite(path: Path): Boolean = false
+                    }
+                val service = JvmProjectToolchainService(dialogs = dialogs)
+
+                val canonicalProject = realProject.toRealPath()
+                val canonicalSdkmanRc = canonicalProject.resolve(".sdkmanrc")
+                assertEquals(canonicalSdkmanRc, validateWorkspacePath(viaAncestorPath))
+
+                val readDoc = service.readWorkspace(ProjectWorkspaceReference(viaAncestorPath.toString(), "Backend"))
+                assertEquals(canonicalProject.toString(), readDoc.projectDirectory)
+                assertEquals(canonicalSdkmanRc.toString(), readDoc.reference.sdkmanRcPath)
+                assertEquals(
+                    listOf(InstallTarget("java", "21-tem"), InstallTarget("gradle", "9.0")),
+                    readDoc.targets,
+                )
+
+                val chosenDoc = requireNotNull(service.chooseWorkspace())
+                assertEquals(canonicalProject.toString(), chosenDoc.projectDirectory)
+                assertEquals(canonicalSdkmanRc.toString(), chosenDoc.reference.sdkmanRcPath)
+
+                val chosenRc = requireNotNull(service.chooseAndRead())
+                assertEquals(readDoc.targets, chosenRc.targets)
+
+                // Symlinked target project directory must be rejected even under a valid ancestor.
+                val linkedProject = realHome.resolve("linked-backend")
+                Files.createSymbolicLink(linkedProject, realProject)
+                val linkedProjectRc = linkedHome.resolve("alice/linked-backend/.sdkmanrc")
+                assertFailsWith<IllegalArgumentException> {
+                    validateWorkspacePath(linkedProjectRc)
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    service.readWorkspace(ProjectWorkspaceReference(linkedProjectRc.toString(), "LinkedDir"))
+                }
+
+                // Symlinked .sdkmanrc leaf file inside a real project directory must be rejected.
+                val anotherProject = Files.createDirectory(realHome.resolve("frontend"))
+                val targetFile = anotherProject.resolve("actual-rc")
+                Files.writeString(targetFile, "java=21-tem\n")
+                Files.createSymbolicLink(anotherProject.resolve(".sdkmanrc"), targetFile)
+                val linkedLeafRc = linkedHome.resolve("alice/frontend/.sdkmanrc")
+                assertFailsWith<IllegalArgumentException> {
+                    validateWorkspacePath(linkedLeafRc)
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    service.readWorkspace(ProjectWorkspaceReference(linkedLeafRc.toString(), "LinkedLeaf"))
+                }
+                Unit
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
 }

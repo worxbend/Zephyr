@@ -7,6 +7,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -14,6 +15,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Optional
 import java.util.concurrent.CompletableFuture
@@ -21,6 +23,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.stream.Stream
 import kotlin.test.Test
@@ -485,7 +488,225 @@ class PlatformJvmTest {
             }
         }
 
-    private class FakeGsettingsProcess(
+    @Test
+    fun readGsettingsSkipsGroupKillAfterCleanLeaderExitOnReadErrorAndCancellationWhileStillKillingOrphans() =
+        runBlocking {
+            withExecutable("exit 0") { executable ->
+                val procRoot = testScratchDirectory("zephyr-gsettings-proc-")
+                try {
+                    // Read error after clean leader exit with no live session members skips group kill.
+                    val failingInput =
+                        object : InputStream() {
+                            override fun read(): Int = throw IOException("synthetic stdout read failure")
+
+                            override fun read(
+                                b: ByteArray,
+                                off: Int,
+                                len: Int,
+                            ): Int = throw IOException("synthetic stdout read failure")
+                        }
+                    val readErrorSignals = mutableListOf<List<String>>()
+                    val readErrorResult =
+                        readGsettings(
+                            schema = "org.gnome.desktop.interface",
+                            key = "color-scheme",
+                            executable = executable.toFile(),
+                            timeoutMillis = 5_000L,
+                            launchProcess = { FakeGsettingsProcess(stdout = failingInput, initiallyAlive = false) },
+                            signalLauncher = { builder ->
+                                synchronized(readErrorSignals) { readErrorSignals += builder.command().toList() }
+                                CompletedProcess()
+                            },
+                            procRoot = procRoot,
+                        )
+                    assertNull(readErrorResult)
+                    assertTrue(
+                        readErrorSignals.isEmpty(),
+                        "Expected no group kill on read error after clean leader exit with no live members: $readErrorSignals",
+                    )
+
+                    // Cancellation after clean leader exit with no live session members skips group kill.
+                    val readEntered = CompletableDeferred<Unit>()
+                    val releaseRead = CountDownLatch(1)
+                    val blockingInput =
+                        object : InputStream() {
+                            override fun read(): Int {
+                                readEntered.complete(Unit)
+                                try {
+                                    releaseRead.await(10, TimeUnit.SECONDS)
+                                } catch (_: InterruptedException) {
+                                    throw IOException("interrupted")
+                                }
+                                return -1
+                            }
+
+                            override fun read(
+                                b: ByteArray,
+                                off: Int,
+                                len: Int,
+                            ): Int = read()
+                        }
+                    val cancelSignals = mutableListOf<List<String>>()
+                    val cancelJob =
+                        launch {
+                            readGsettings(
+                                schema = "org.gnome.desktop.interface",
+                                key = "color-scheme",
+                                executable = executable.toFile(),
+                                timeoutMillis = 5_000L,
+                                launchProcess = { FakeGsettingsProcess(stdout = blockingInput, initiallyAlive = false) },
+                                signalLauncher = { builder ->
+                                    synchronized(cancelSignals) { cancelSignals += builder.command().toList() }
+                                    CompletedProcess()
+                                },
+                                procRoot = procRoot,
+                            )
+                        }
+                    try {
+                        withTimeout(5.seconds) { readEntered.await() }
+                        cancelJob.cancelAndJoin()
+                    } finally {
+                        releaseRead.countDown()
+                        cancelJob.cancelAndJoin()
+                    }
+                    assertTrue(
+                        cancelSignals.isEmpty(),
+                        "Expected no group kill on cancellation after clean leader exit with no live members: $cancelSignals",
+                    )
+
+                    // Orphaned live session member (even with malformed UTF-8 comm) in /proc still triggers group kill.
+                    val orphanDir = Files.createDirectory(procRoot.resolve("42425"))
+                    val liveStat =
+                        "42425 (trunc".toByteArray(StandardCharsets.ISO_8859_1) +
+                            byteArrayOf(0xC3.toByte(), 0x28) +
+                            ") S 1 42424 42424 0 -1 0\n".toByteArray(StandardCharsets.ISO_8859_1)
+                    Files.write(orphanDir.resolve("stat"), liveStat)
+                    val orphanSignals = mutableListOf<List<String>>()
+                    assertNull(
+                        readGsettings(
+                            schema = "org.gnome.desktop.interface",
+                            key = "color-scheme",
+                            executable = executable.toFile(),
+                            timeoutMillis = 5_000L,
+                            launchProcess = { FakeGsettingsProcess(stdout = failingInput, initiallyAlive = false) },
+                            signalLauncher = { builder ->
+                                synchronized(orphanSignals) { orphanSignals += builder.command().toList() }
+                                CompletedProcess()
+                            },
+                            procRoot = procRoot,
+                        ),
+                    )
+                    assertEquals(listOf(listOf("/bin/kill", "-KILL", "--", "-42424")), orphanSignals)
+
+                    // Zombie member in /proc does not trigger group kill.
+                    val zombieStat =
+                        "42425 (trunc".toByteArray(StandardCharsets.ISO_8859_1) +
+                            byteArrayOf(0xC3.toByte(), 0x28) +
+                            ") Z 1 42424 42424 0 -1 0\n".toByteArray(StandardCharsets.ISO_8859_1)
+                    Files.write(orphanDir.resolve("stat"), zombieStat)
+                    val zombieSignals = mutableListOf<List<String>>()
+                    assertNull(
+                        readGsettings(
+                            schema = "org.gnome.desktop.interface",
+                            key = "color-scheme",
+                            executable = executable.toFile(),
+                            timeoutMillis = 5_000L,
+                            launchProcess = { FakeGsettingsProcess(stdout = failingInput, initiallyAlive = false) },
+                            signalLauncher = { builder ->
+                                synchronized(zombieSignals) { zombieSignals += builder.command().toList() }
+                                CompletedProcess()
+                            },
+                            procRoot = procRoot,
+                        ),
+                    )
+                    assertTrue(zombieSignals.isEmpty(), "Expected zombie member not to trigger group kill: $zombieSignals")
+
+                    // Unavailable /proc falls back to signaling group kill.
+                    val missingProcSignals = mutableListOf<List<String>>()
+                    assertNull(
+                        readGsettings(
+                            schema = "org.gnome.desktop.interface",
+                            key = "color-scheme",
+                            executable = executable.toFile(),
+                            timeoutMillis = 5_000L,
+                            launchProcess = { FakeGsettingsProcess(stdout = failingInput, initiallyAlive = false) },
+                            signalLauncher = { builder ->
+                                synchronized(missingProcSignals) { missingProcSignals += builder.command().toList() }
+                                CompletedProcess()
+                            },
+                            procRoot = procRoot.resolve("missing-proc"),
+                        ),
+                    )
+                    assertEquals(listOf(listOf("/bin/kill", "-KILL", "--", "-42424")), missingProcSignals)
+                } finally {
+                    procRoot.toFile().deleteRecursively()
+                }
+            }
+
+            // Real process: leader exits immediately while orphaned descendant stays alive; cancellation still kills orphan.
+            val orphanBody =
+                "sleep 30 &\n" +
+                    "child_pid=\$!\n" +
+                    "printf '%s' \"\$child_pid\" > \"\$0.child.pid.tmp\" && mv \"\$0.child.pid.tmp\" \"\$0.child.pid\"\n" +
+                    "exit 0\n"
+            withExecutable(orphanBody) { executable ->
+                val job =
+                    launch {
+                        readGsettings(
+                            "org.gnome.desktop.interface",
+                            "color-scheme",
+                            executable = executable.toFile(),
+                            timeoutMillis = 10_000L,
+                        )
+                    }
+                try {
+                    val childPid = awaitPidFile(Path.of("$executable.child.pid"), 5.seconds)
+                    job.cancelAndJoin()
+                    awaitProcessStopped(childPid, 5.seconds)
+                    assertFalse(isProcessAlive(childPid), "Orphaned descendant must still be killed on cancellation after leader exit")
+                } finally {
+                    job.cancelAndJoin()
+                }
+            }
+        }
+
+    @Test
+    fun readGsettingsSnapshotsExitStateOnceWhenOutputLimitIsReached() =
+        runBlocking {
+            withExecutable("exit 0") { executable ->
+                val isAliveCalls = AtomicInteger(0)
+                val racingProcess =
+                    object : FakeGsettingsProcess(
+                        stdout = ByteArrayInputStream("abcdefghijkl".toByteArray(StandardCharsets.UTF_8)),
+                        initiallyAlive = true,
+                        exitCode = 1,
+                    ) {
+                        override fun onExit(): CompletableFuture<Process> = CompletableFuture()
+
+                        override fun isAlive(): Boolean =
+                            if (isAliveCalls.incrementAndGet() == 1) {
+                                true
+                            } else {
+                                super.destroy()
+                                false
+                            }
+                    }
+
+                val output =
+                    readGsettings(
+                        schema = "org.gnome.desktop.interface",
+                        key = "color-scheme",
+                        executable = executable.toFile(),
+                        timeoutMillis = 5_000L,
+                        maxOutputBytes = 8,
+                        launchProcess = { racingProcess },
+                        signalLauncher = { CompletedProcess() },
+                    )
+                assertEquals("abcdefgh", output)
+            }
+        }
+
+    private open class FakeGsettingsProcess(
         private val stdout: InputStream,
         private val descendantHandles: List<ProcessHandle> = emptyList(),
         initiallyAlive: Boolean = false,

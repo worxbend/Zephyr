@@ -809,8 +809,7 @@ internal fun MessageOverlay(
     var hasFocus by remember { mutableStateOf(false) }
     val latestOnDismiss by rememberUpdatedState(onDismiss)
     val latestOnDismissedWhileFocused by rememberUpdatedState(onDismissedWhileFocused)
-    val dismiss: (Long) -> Unit = { eventId ->
-        val wasFocused = hasFocus
+    val dismiss: (Long, Boolean) -> Unit = { eventId, wasFocused ->
         latestOnDismiss(eventId)
         if (wasFocused) latestOnDismissedWhileFocused()
     }
@@ -818,7 +817,7 @@ internal fun MessageOverlay(
         // A focused toast stays until the user acts on it; the timer restarts once focus leaves.
         if (model.severity != ActivitySeverity.Error && !hasFocus) {
             delay(10_000)
-            dismiss(model.eventId)
+            dismiss(model.eventId, hasFocus)
         }
     }
     val tone =
@@ -836,7 +835,7 @@ internal fun MessageOverlay(
             .onFocusChanged { hasFocus = it.hasFocus }
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && event.key == Key.Escape && hasFocus) {
-                    dismiss(model.eventId)
+                    dismiss(model.eventId, hasFocus)
                     true
                 } else {
                     false
@@ -862,9 +861,15 @@ internal fun MessageOverlay(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 model.action?.let { action ->
-                    TextButton(onClick = { onAction(action) }) { Text(action.label) }
+                    TextButton(
+                        onClick = {
+                            val wasFocused = hasFocus
+                            onAction(action)
+                            dismiss(model.eventId, wasFocused)
+                        },
+                    ) { Text(action.label) }
                 }
-                TextButton(onClick = { dismiss(model.eventId) }) { Text("Dismiss") }
+                TextButton(onClick = { dismiss(model.eventId, hasFocus) }) { Text("Dismiss") }
             }
         }
     }

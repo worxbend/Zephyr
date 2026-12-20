@@ -22,4 +22,10 @@ data class ActivityEvent(
     val message: String,
     val action: ActivityAction? = null,
     val acknowledged: Boolean = false,
-)
+) {
+    init {
+        require(id >= 0L) { "Activity event id must be non-negative." }
+        require(timestampEpochMillis >= 0L) { "Activity event timestamp must be non-negative." }
+        require(message.isNotBlank()) { "Activity event message must not be blank." }
+    }
+}

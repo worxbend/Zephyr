@@ -183,21 +183,24 @@ class JvmActivityStoreTest {
                 store.save(listOf(initial))
                 val originalContent = Files.readString(destination)
 
-                val invalidBatches =
-                    listOf(
-                        listOf(ActivityEvent(-1, 100, ActivitySeverity.Info, "Negative id")),
-                        listOf(ActivityEvent(2, -1, ActivitySeverity.Info, "Negative timestamp")),
-                        listOf(
-                            ActivityEvent(2, 100, ActivitySeverity.Info, "First"),
-                            ActivityEvent(2, 200, ActivitySeverity.Warning, "Duplicate id"),
-                        ),
-                        listOf(ActivityEvent(2, 100, ActivitySeverity.Info, "   \t\n  ")),
-                    )
-                invalidBatches.forEach { batch ->
-                    assertFailsWith<IllegalArgumentException> { store.save(batch) }
-                    assertEquals(originalContent, Files.readString(destination))
-                    assertEquals(listOf(initial), store.load())
+                assertFailsWith<IllegalArgumentException> {
+                    ActivityEvent(-1, 100, ActivitySeverity.Info, "Negative id")
                 }
+                assertFailsWith<IllegalArgumentException> {
+                    ActivityEvent(2, -1, ActivitySeverity.Info, "Negative timestamp")
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    ActivityEvent(2, 100, ActivitySeverity.Info, "   \t\n  ")
+                }
+
+                val duplicateIdBatch =
+                    listOf(
+                        ActivityEvent(2, 100, ActivitySeverity.Info, "First"),
+                        ActivityEvent(2, 200, ActivitySeverity.Warning, "Duplicate id"),
+                    )
+                assertFailsWith<IllegalArgumentException> { store.save(duplicateIdBatch) }
+                assertEquals(originalContent, Files.readString(destination))
+                assertEquals(listOf(initial), store.load())
 
                 // Trimming must happen before taking MAX_PERSISTED_ACTIVITY_MESSAGE_LENGTH so leading spaces do not blank the message.
                 val padded =

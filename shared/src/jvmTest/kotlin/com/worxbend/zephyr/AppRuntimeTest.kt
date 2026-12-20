@@ -26,6 +26,7 @@ import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageInventory
+import com.worxbend.zephyr.logging.withCapturedLogOutput
 import com.worxbend.zephyr.runtime.AppPolicyCoordinator
 import com.worxbend.zephyr.runtime.AppRuntime
 import com.worxbend.zephyr.settings.AppSettings
@@ -50,8 +51,6 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.testTimeSource
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
-import java.io.PrintStream
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -1019,17 +1018,279 @@ class AppRuntimeTest {
             }
         }
 
-    private suspend inline fun captureStderr(block: suspend () -> Unit): String {
-        val original = System.err
-        val buffer = ByteArrayOutputStream()
-        System.setErr(PrintStream(buffer))
-        return try {
-            block()
-            buffer.toString(Charsets.UTF_8)
-        } finally {
-            System.setErr(original)
+    @Test
+    fun retryCloseFailsQuiesceWhenActivityLedgerStillStalledAtZeroRemainingBudget() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val manualClock = TestTimeSource()
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings = AppSettings()
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    dispatcher,
+                )
+            val installStarted = CompletableDeferred<Unit>()
+            var opSaveAttempt = 0
+            val operationStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        opSaveAttempt++
+                        when (opSaveAttempt) {
+                            3 -> error("interrupt receipt write failed")
+                            4 -> manualClock += 3_000.milliseconds
+                        }
+                    }
+                }
+            val activitySaveGate = CompletableDeferred<Unit>()
+            val activityStore =
+                object : ActivityStore {
+                    override suspend fun load(): List<ActivityEvent> = emptyList()
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        activitySaveGate.await()
+                    }
+                }
+            val repository =
+                object : StartupOnlySdkmanRepository(installed = true) {
+                    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
+                        DiskImpactEstimate(
+                            kind = DiskImpactKind.Unknown,
+                            confidence = EstimateConfidence.Unknown,
+                            explanation = "Test estimate",
+                        )
+
+                    override suspend fun install(
+                        candidate: String,
+                        version: String,
+                    ): CommandOutcome {
+                        installStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            val viewModel =
+                ZephyrViewModel(
+                    repository = repository,
+                    dispatcher = dispatcher,
+                    operationStore = operationStore,
+                    activityStore = activityStore,
+                )
+            val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
+            val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies, manualClock)
+            try {
+                runCurrent()
+                viewModel.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
+                runCurrent()
+                viewModel.confirmTransaction()
+                runCurrent()
+                installStarted.await()
+
+                val closeFailure =
+                    async {
+                        assertFailsWith<IllegalStateException> {
+                            runtime.requestClose(retry = true, settingsTimeoutMillis = 5_000L)
+                        }
+                    }
+                runCurrent()
+                advanceTimeBy(3_001L)
+                runCurrent()
+
+                val failure = closeFailure.await()
+                assertEquals(4, opSaveAttempt)
+                assertFalse(viewModel.hasPendingOperationPersistence())
+                assertTrue(failure.message.orEmpty().contains("Task shutdown or receipt persistence was not acknowledged"))
+                assertFalse(runtime.isClosed)
+            } finally {
+                activitySaveGate.complete(Unit)
+                runtime.closeBestEffort()
+                runCurrent()
+            }
         }
-    }
+
+    @Test
+    fun concurrentPolicyAndTaskQuiesceFailureReportsBothCauses() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings =
+                            AppSettings(operationNotificationPolicy = OperationNotificationPolicy.AllCompletions)
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    dispatcher,
+                )
+            val notifyStarted = CompletableDeferred<Unit>()
+            val notifyGate = CompletableDeferred<Unit>()
+            val stalledNotifications =
+                object : DesktopNotificationService {
+                    override fun show(
+                        title: String,
+                        message: String,
+                    ) = true
+
+                    override suspend fun showAsync(
+                        title: String,
+                        message: String,
+                    ): Boolean {
+                        withContext(NonCancellable) {
+                            notifyStarted.complete(Unit)
+                            notifyGate.await()
+                        }
+                        return true
+                    }
+                }
+            val activitySaveGate = CompletableDeferred<Unit>()
+            val stalledActivityStore =
+                object : ActivityStore {
+                    override suspend fun load(): List<ActivityEvent> = emptyList()
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        activitySaveGate.await()
+                    }
+                }
+            val repository =
+                object : StartupOnlySdkmanRepository(installed = true) {
+                    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
+                        DiskImpactEstimate(
+                            kind = DiskImpactKind.Unknown,
+                            confidence = EstimateConfidence.Unknown,
+                            explanation = "Test estimate",
+                        )
+
+                    override suspend fun install(
+                        candidate: String,
+                        version: String,
+                    ): CommandOutcome = CommandOutcome(true, "Installed $candidate $version")
+                }
+            val viewModel =
+                ZephyrViewModel(
+                    repository = repository,
+                    dispatcher = dispatcher,
+                    activityStore = stalledActivityStore,
+                )
+            val policies = AppPolicyCoordinator(viewModel.state, settings, stalledNotifications, {}, dispatcher)
+            val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies, testTimeSource)
+            try {
+                runCurrent()
+                viewModel.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
+                runCurrent()
+                viewModel.confirmTransaction()
+                runCurrent()
+                notifyStarted.await()
+
+                val closeFailure =
+                    async {
+                        assertFailsWith<IllegalStateException> {
+                            runtime.requestClose(settingsTimeoutMillis = 5_000L)
+                        }
+                    }
+                runCurrent()
+                advanceTimeBy(3_001L)
+                runCurrent()
+
+                val message = closeFailure.await().message.orEmpty()
+                assertTrue(message.contains("Application policies have not finished shutting down"), message)
+                assertTrue(message.contains("task shutdown or receipt persistence was not acknowledged"), message)
+                assertFalse(runtime.isClosed)
+            } finally {
+                notifyGate.complete(Unit)
+                activitySaveGate.complete(Unit)
+                runtime.closeBestEffort()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun retryCloseSkipsOperationRetryAndThrowsWhenQuiesceBudgetExhaustedWithPendingPersistence() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val manualClock = TestTimeSource()
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings = AppSettings()
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    dispatcher,
+                )
+            val installStarted = CompletableDeferred<Unit>()
+            var opSaveAttempt = 0
+            val operationStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        opSaveAttempt++
+                        if (opSaveAttempt == 3) {
+                            manualClock += 3_000.milliseconds
+                            error("interrupt receipt write failed at budget limit")
+                        }
+                    }
+                }
+            val repository =
+                object : StartupOnlySdkmanRepository(installed = true) {
+                    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
+                        DiskImpactEstimate(
+                            kind = DiskImpactKind.Unknown,
+                            confidence = EstimateConfidence.Unknown,
+                            explanation = "Test estimate",
+                        )
+
+                    override suspend fun install(
+                        candidate: String,
+                        version: String,
+                    ): CommandOutcome {
+                        installStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            val viewModel =
+                ZephyrViewModel(
+                    repository = repository,
+                    dispatcher = dispatcher,
+                    operationStore = operationStore,
+                )
+            val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
+            val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies, manualClock)
+            try {
+                runCurrent()
+                viewModel.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
+                runCurrent()
+                viewModel.confirmTransaction()
+                runCurrent()
+                installStarted.await()
+
+                var failure: IllegalStateException? = null
+                val output =
+                    captureStderr {
+                        failure =
+                            assertFailsWith<IllegalStateException> {
+                                runtime.requestClose(retry = true, settingsTimeoutMillis = 5_000L)
+                            }
+                    }
+                assertEquals(3, opSaveAttempt, "Exhausted quiesce budget must skip operation retry")
+                assertTrue(viewModel.hasPendingOperationPersistence())
+                assertTrue(output.contains("quiesce budget was exhausted"), output)
+                assertTrue(failure?.message.orEmpty().contains("Task shutdown or receipt persistence was not acknowledged"))
+                assertFalse(runtime.isClosed)
+            } finally {
+                runtime.closeBestEffort()
+                runCurrent()
+            }
+        }
+
+    private suspend inline fun captureStderr(block: suspend () -> Unit): String =
+        withCapturedLogOutput { readCaptured ->
+            block()
+            readCaptured()
+        }
 
     private fun installedRepository() = StartupOnlySdkmanRepository(installed = true)
 

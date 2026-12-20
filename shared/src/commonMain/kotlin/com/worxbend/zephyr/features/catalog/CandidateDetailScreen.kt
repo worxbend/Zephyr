@@ -19,6 +19,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +51,7 @@ import com.worxbend.zephyr.ZephyrProgressIndicator
 import com.worxbend.zephyr.ZephyrRecordLayout
 import com.worxbend.zephyr.ZephyrSectionHeading
 import com.worxbend.zephyr.ZephyrSegmentedControl
+import com.worxbend.zephyr.compareVersionIdentifiersNatural
 import com.worxbend.zephyr.data.TerminalLaunchResult
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateVersion
@@ -59,6 +61,7 @@ import com.worxbend.zephyr.domain.RemoteEvidenceState
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.containsTarget
 import com.worxbend.zephyr.domain.displayNameFor
+import com.worxbend.zephyr.domain.javaProviderCode
 import com.worxbend.zephyr.domain.toJavaVersion
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersions
 import com.worxbend.zephyr.filterByQuery
@@ -333,12 +336,17 @@ internal fun VersionRow(
     terminalResult: TerminalLaunchResult?,
     onOpenTerminal: () -> Unit,
 ) {
-    var updateMenuOpen by remember { mutableStateOf(false) }
+    var updateMenuOpen by remember(candidateName, version.version) { mutableStateOf(false) }
     val clipboard = LocalAppServices.current.clipboardService
     val policy =
-        remember(version, updateTargets, sdkmanHome, isProtected, cleanupEligible) {
-            versionActionPolicy(version, updateTargets, sdkmanHome, isProtected, cleanupEligible)
+        remember(candidateName, version, updateTargets, sdkmanHome, isProtected, cleanupEligible) {
+            versionActionPolicy(candidateName, version, updateTargets, sdkmanHome, isProtected, cleanupEligible)
         }
+    LaunchedEffect(policy.availableUpdates.isEmpty()) {
+        if (policy.availableUpdates.isEmpty()) {
+            updateMenuOpen = false
+        }
+    }
     val contextActions =
         remember(
             candidateName,
@@ -510,6 +518,7 @@ private data class VersionActionPolicy(
 )
 
 private fun versionActionPolicy(
+    candidateName: String,
     version: CandidateVersion,
     updateTargets: List<CandidateVersion>,
     sdkmanHome: String?,
@@ -523,10 +532,40 @@ private fun versionActionPolicy(
         terminalEnabled = !sdkmanHome.isNullOrBlank(),
         canToggleProtection = version.isInstalled,
         protectLabel = if (isProtected) "Unpin" else "Protect",
-        availableUpdates = if (version.isInstalled && version.isConfirmedLocalOnly) updateTargets else emptyList(),
+        availableUpdates =
+            if (version.isInstalled && version.isConfirmedLocalOnly) {
+                curatedQuickUpdateTargets(candidateName, version, updateTargets)
+            } else {
+                emptyList()
+            },
         canUninstall = version.isInstalled && !version.isDefault && !version.isConfirmedLocalOnly && !isProtected,
         canClean = cleanupEligible,
     )
+
+internal const val MAX_QUICK_UPDATE_TARGETS = 10
+
+internal fun curatedQuickUpdateTargets(
+    candidateName: String,
+    version: CandidateVersion,
+    updateTargets: List<CandidateVersion>,
+    limit: Int = MAX_QUICK_UPDATE_TARGETS,
+): List<CandidateVersion> {
+    if (updateTargets.isEmpty() || limit <= 0) return emptyList()
+    val preferredVendor = if (candidateName == "java") javaProviderCode(version.version) else null
+    return updateTargets
+        .sortedWith(
+            Comparator { left, right ->
+                if (preferredVendor != null) {
+                    val leftMatches = javaProviderCode(left.version).equals(preferredVendor, ignoreCase = true)
+                    val rightMatches = javaProviderCode(right.version).equals(preferredVendor, ignoreCase = true)
+                    if (leftMatches != rightMatches) {
+                        return@Comparator if (leftMatches) -1 else 1
+                    }
+                }
+                compareVersionIdentifiersNatural(right.version, left.version)
+            },
+        ).take(limit)
+}
 
 internal fun JavaVersion.toCandidateVersion(): CandidateVersion =
     CandidateVersion(

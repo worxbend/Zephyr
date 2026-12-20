@@ -3,10 +3,12 @@ package com.worxbend.zephyr.sdkman
 import com.worxbend.zephyr.domain.CommandOutcomeStatus
 import com.worxbend.zephyr.domain.IntegrityCheckId
 import com.worxbend.zephyr.domain.IntegrityStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import okio.FileSystem
 import okio.Path.Companion.toPath
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -775,6 +777,133 @@ class SdkmanFilesystemSafetyTest {
                 manager.stageUninstallVersion(home, "gradle", "9.1")
             }
             assertTrue(Files.isRegularFile(fileVersion, LinkOption.NOFOLLOW_LINKS))
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
+
+    @Test
+    fun createOperationStagingDirRejectsUnsafeOperationIdsAndPreExistingEntries() {
+        val root = sdkmanTestDirectory("sdkman-op-stage-r05-01-")
+        try {
+            val manager = SdkmanFilesystemManager()
+            val home = root.resolve("sdkman")
+            manager.bootstrapStandaloneHome(home, SdkmanPlatform.LinuxX64)
+            val stageRoot = home.resolve("tmp/stage")
+            Files.createDirectories(stageRoot)
+
+            val invalidIds =
+                listOf(
+                    "",
+                    "   ",
+                    ".",
+                    "..",
+                    "a..b",
+                    "../escape",
+                    "sub/dir",
+                    "sub\\dir",
+                    "op id",
+                    "a".repeat(SdkmanFilesystemManager.MAX_OPERATION_ID_LENGTH + 1),
+                    "op\u0000id",
+                )
+            for (badId in invalidIds) {
+                assertFailsWith<IllegalArgumentException>("Expected invalid operationId '$badId' to be rejected") {
+                    manager.createOperationStagingDir(home, badId)
+                }
+            }
+
+            // Pre-existing directory fails closed atomically with FileAlreadyExistsException
+            Files.createDirectory(stageRoot.resolve("op-existing-dir"))
+            assertFailsWith<FileAlreadyExistsException> {
+                manager.createOperationStagingDir(home, "existing-dir")
+            }
+
+            // Pre-existing regular file fails closed with FileAlreadyExistsException
+            Files.writeString(stageRoot.resolve("op-existing-file"), "occupied")
+            assertFailsWith<FileAlreadyExistsException> {
+                manager.createOperationStagingDir(home, "existing-file")
+            }
+
+            // Pre-existing symlink to external directory fails closed without touching target
+            val outside = root.resolve("outside-stage")
+            Files.createDirectories(outside)
+            Files.writeString(outside.resolve("keep.txt"), "safe")
+            Files.createSymbolicLink(stageRoot.resolve("op-symlink-dir"), outside)
+            assertFailsWith<FileAlreadyExistsException> {
+                manager.createOperationStagingDir(home, "symlink-dir")
+            }
+            assertEquals("safe", Files.readString(outside.resolve("keep.txt")))
+
+            // Pre-existing dangling symlink fails closed with FileAlreadyExistsException
+            Files.createSymbolicLink(stageRoot.resolve("op-dangling"), root.resolve("does-not-exist"))
+            assertFailsWith<FileAlreadyExistsException> {
+                manager.createOperationStagingDir(home, "dangling")
+            }
+            assertFalse(Files.exists(root.resolve("does-not-exist")))
+
+            // Valid single-segment operationId succeeds
+            val created = manager.createOperationStagingDir(home, "valid_op-1.2")
+            assertEquals(stageRoot.toRealPath(), created.parent)
+            assertTrue(Files.isDirectory(created, LinkOption.NOFOLLOW_LINKS))
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
+
+    @Test
+    fun readInstalledCliVersionRejectsOversizedAndControlCharacterVersionFiles() {
+        val root = sdkmanTestDirectory("sdkman-cli-version-r05-08-")
+        try {
+            val manager = SdkmanFilesystemManager()
+            val home = root.resolve("sdkman")
+            manager.bootstrapStandaloneHome(home, SdkmanPlatform.LinuxX64)
+            val versionFile = home.resolve("var/version")
+
+            // Valid CLI version
+            Files.writeString(versionFile, "5.18.2\n")
+            assertEquals("5.18.2", manager.readInstalledCliVersion(home))
+
+            // Oversized var/version (> 1024 bytes) rejected
+            Files.writeString(versionFile, "5.18.2\n" + "x".repeat(1025))
+            assertNull(manager.readInstalledCliVersion(home))
+
+            // Control characters (ANSI escape, NUL, TAB, DEL, or beyond 64 chars) rejected
+            val badValues =
+                listOf(
+                    "5.18.2\u001b[31m\n",
+                    "5.18.2\u0000\n",
+                    "5.18.2\t5\n",
+                    "5.18.2\u007f\n",
+                    "5.".padEnd(70, '1') + "\u001b\n",
+                )
+            for (bad in badValues) {
+                Files.writeString(versionFile, bad)
+                assertNull(manager.readInstalledCliVersion(home), "Expected control-char version to return null")
+            }
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
+
+    @Test
+    fun deleteDirectoryNoFollowHonorsCooperativeCancellationCallback() {
+        val root = sdkmanTestDirectory("sdkman-delete-cancel-r05-03-")
+        try {
+            val manager = SdkmanFilesystemManager()
+            val target = root.resolve("tree")
+            for (i in 1..5) {
+                val sub = target.resolve("dir-$i")
+                Files.createDirectories(sub)
+                Files.writeString(sub.resolve("file.txt"), "payload-$i")
+            }
+            var checks = 0
+            assertFailsWith<CancellationException> {
+                manager.deleteDirectoryNoFollow(target) {
+                    checks += 1
+                    if (checks >= 3) throw CancellationException("cancelled during deletion")
+                }
+            }
+            assertTrue(Files.exists(target, LinkOption.NOFOLLOW_LINKS), "Target should remain partially intact after early cancel")
         } finally {
             SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
         }

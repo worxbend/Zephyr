@@ -10,8 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -27,7 +25,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.worxbend.zephyr.Badge
@@ -38,6 +35,7 @@ import com.worxbend.zephyr.LocalAppServices
 import com.worxbend.zephyr.LocalZephyrMetrics
 import com.worxbend.zephyr.PageTitle
 import com.worxbend.zephyr.PanelHeading
+import com.worxbend.zephyr.ZephyrCheckboxRow
 import com.worxbend.zephyr.ZephyrKeycap
 import com.worxbend.zephyr.ZephyrPanel
 import com.worxbend.zephyr.ZephyrProgressIndicator
@@ -85,6 +83,12 @@ internal fun SettingsScreen(
     DisposableEffect(presenter) { onDispose(presenter::close) }
     LaunchedEffect(presenter) { presenter.load() }
     val workflow by presenter.state.collectAsState()
+    val settingsWritable =
+        when (settingsSaveStatus) {
+            SettingsSaveStatus.Loading -> false
+            is SettingsSaveStatus.Failed -> settingsSaveStatus.reason != SettingsFailureReason.Load
+            else -> true
+        }
     val proxyControlsEnabled = workflow.loaded && !workflow.busy
     ZephyrScrollPane(
         modifier =
@@ -105,9 +109,21 @@ internal fun SettingsScreen(
             loadError = workflow.loadError,
             onRetryLoad = presenter::load,
         )
-        AppearanceSettingsSection(settings = settings, onSettingsChange = onSettingsChange)
-        AutomationSettingsSection(settings = settings, onSettingsChange = onSettingsChange)
-        PrivacySettingsSection(settings = settings, onSettingsChange = onSettingsChange)
+        AppearanceSettingsSection(
+            settings = settings,
+            onSettingsChange = onSettingsChange,
+            enabled = settingsWritable,
+        )
+        AutomationSettingsSection(
+            settings = settings,
+            onSettingsChange = onSettingsChange,
+            enabled = settingsWritable,
+        )
+        PrivacySettingsSection(
+            settings = settings,
+            onSettingsChange = onSettingsChange,
+            enabled = settingsWritable,
+        )
         SdkmanInstallationSection(
             loaded = workflow.loaded,
             loading = workflow.loading,
@@ -132,6 +148,7 @@ internal fun SettingsScreen(
         PortablePreferencesSection(
             settings = settings,
             busy = workflow.busy,
+            importEnabled = settingsWritable,
             message = workflow.portablePreferencesMessage,
             messageIsError = workflow.portablePreferencesMessageIsError,
             onExportPreferences = presenter::exportPreferences,
@@ -186,7 +203,13 @@ private fun SettingsSaveStatusBanner(
     ) {
         InlineFeedbackText(message = description, isError = status is SettingsSaveStatus.Failed)
         if (status is SettingsSaveStatus.Failed) {
-            ZephyrToolbarButton("Retry settings save", onClick = onRetrySettingsSave)
+            val retryLabel =
+                when (status.reason) {
+                    SettingsFailureReason.Load -> "Retry loading settings"
+                    SettingsFailureReason.Save -> "Retry settings save"
+                    SettingsFailureReason.Transform -> "Retry"
+                }
+            ZephyrToolbarButton(retryLabel, onClick = onRetrySettingsSave)
         }
     }
 }
@@ -231,6 +254,7 @@ private fun ServiceSettingsLoadStatus(
 private fun AppearanceSettingsSection(
     settings: AppSettings,
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
+    enabled: Boolean,
 ) {
     SettingsGroup("Appearance", "Workbench colors and information density") {
         ZephyrSettingsRow(
@@ -242,6 +266,7 @@ private fun AppearanceSettingsSection(
                 selected = settings.themePreference,
                 label = ThemePreference::label,
                 onSelected = { selected -> onSettingsChange { it.copy(themePreference = selected) } },
+                enabled = enabled,
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -254,6 +279,7 @@ private fun AppearanceSettingsSection(
                 selected = settings.uiDensity,
                 label = UiDensity::label,
                 onSelected = { selected -> onSettingsChange { it.copy(uiDensity = selected) } },
+                enabled = enabled,
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -266,6 +292,7 @@ private fun AppearanceSettingsSection(
                 selected = settings.textScale,
                 label = TextScale::label,
                 onSelected = { selected -> onSettingsChange { it.copy(textScale = selected) } },
+                enabled = enabled,
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -278,6 +305,7 @@ private fun AppearanceSettingsSection(
                 selected = settings.motionPreference,
                 label = MotionPreference::label,
                 onSelected = { selected -> onSettingsChange { it.copy(motionPreference = selected) } },
+                enabled = enabled,
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -293,7 +321,7 @@ private fun AppearanceSettingsSection(
             ZephyrToolbarButton(
                 label = "Reset width",
                 onClick = { onSettingsChange { it.copy(navigationWidthDp = 0) } },
-                enabled = settings.navigationWidthDp != 0,
+                enabled = enabled && settings.navigationWidthDp != 0,
             )
         }
     }
@@ -303,6 +331,7 @@ private fun AppearanceSettingsSection(
 private fun AutomationSettingsSection(
     settings: AppSettings,
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
+    enabled: Boolean,
 ) {
     SettingsGroup("Automation", "Opt-in background metadata maintenance") {
         ZephyrSettingsRow(
@@ -316,6 +345,7 @@ private fun AutomationSettingsSection(
                 onSelected = { selected ->
                     onSettingsChange { it.copy(metadataRefreshSchedule = selected) }
                 },
+                enabled = enabled,
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -330,6 +360,7 @@ private fun AutomationSettingsSection(
                 onSelected = { selected ->
                     onSettingsChange { it.copy(updateNotificationPolicy = selected) }
                 },
+                enabled = enabled,
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -344,6 +375,7 @@ private fun AutomationSettingsSection(
                 onSelected = { selected ->
                     onSettingsChange { it.copy(operationNotificationPolicy = selected) }
                 },
+                enabled = enabled,
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -358,6 +390,7 @@ private fun AutomationSettingsSection(
                 onSelected = { selected ->
                     onSettingsChange { it.copy(cleanupGracePeriod = selected) }
                 },
+                enabled = enabled,
             )
         }
     }
@@ -367,6 +400,7 @@ private fun AutomationSettingsSection(
 private fun PrivacySettingsSection(
     settings: AppSettings,
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
+    enabled: Boolean,
 ) {
     SettingsGroup("Privacy", "Control machine-specific information in the application chrome") {
         ZephyrSettingsRow(
@@ -377,6 +411,7 @@ private fun PrivacySettingsSection(
                 checked = settings.showSdkmanHome,
                 onCheckedChange = { visible -> onSettingsChange { it.copy(showSdkmanHome = visible) } },
                 label = "Show SDKMAN home path",
+                enabled = enabled,
             )
         }
     }
@@ -444,18 +479,12 @@ private fun EnterpriseProxySection(
         "Enterprise proxy",
         "Coordinates stay in preferences; passwords use Linux Secret Service and never enter Zephyr settings.",
     ) {
-        Row(
-            modifier =
-                Modifier.fillMaxWidth().toggleable(
-                    value = proxyConfiguration.enabled,
-                    enabled = controlsEnabled,
-                    role = Role.Checkbox,
-                    onValueChange = { enabled -> onEditProxy { proxy -> proxy.copy(enabled = enabled) } },
-                ),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        ZephyrCheckboxRow(
+            checked = proxyConfiguration.enabled,
+            onCheckedChange = { enabled -> onEditProxy { proxy -> proxy.copy(enabled = enabled) } },
+            enabled = controlsEnabled,
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Checkbox(checked = proxyConfiguration.enabled, enabled = controlsEnabled, onCheckedChange = null)
             Text("Use proxy for Zephyr's SDKMAN API v2 requests and downloads", modifier = Modifier.weight(1f))
         }
         if (proxyConfiguration.hasStoredPassword) {
@@ -536,6 +565,7 @@ private fun EnterpriseProxySection(
 private fun PortablePreferencesSection(
     settings: AppSettings,
     busy: Boolean,
+    importEnabled: Boolean,
     message: String?,
     messageIsError: Boolean,
     onExportPreferences: (AppSettings) -> Unit,
@@ -553,7 +583,7 @@ private fun PortablePreferencesSection(
             )
             ZephyrToolbarButton(
                 label = "Import preferences…",
-                enabled = !busy,
+                enabled = !busy && importEnabled,
                 onClick = onImportPreferences,
             )
         }

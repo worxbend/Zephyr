@@ -1,5 +1,6 @@
 import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
 import org.gradle.testing.jacoco.tasks.JacocoReport
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     jacoco
@@ -9,7 +10,11 @@ plugins {
 }
 
 kotlin {
-    jvm()
+    jvm {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_21)
+        }
+    }
 
     compilerOptions {
         allWarningsAsErrors.set(true)
@@ -65,6 +70,10 @@ val jvmCoverageReport by tasks.registering(JacocoReport::class) {
         html.required.set(true)
         csv.required.set(true)
     }
+}
+
+tasks.named<Test>("jvmTest") {
+    jvmArgs("-Djdk.http.auth.tunneling.disabledSchemes=")
 }
 
 tasks.named("check") { dependsOn(jvmCoverageReport) }

@@ -404,6 +404,108 @@ class SnapInputsTest(unittest.TestCase):
                 lib.symlink_to("libX11.so.6.4.0")
             run_with_mutation(internal_symlink_bundled_library)
 
+    def test_prepare_rejects_escaping_symlinks_loops_and_jpackage_mismatches(self):
+        import snap_support
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            outside = tmp / "outside-secret"
+            outside.write_text("secret")
+            root = tmp / "repo"
+            image = self._populate_prebuilt_project(root, "1.2.4", "amd64")
+
+            # Escaping symlink in application image must fail before staging.
+            app_escape = image / "lib/app/escape-link"
+            app_escape.symlink_to(outside)
+            stage = tmp / "stage-app-escape"
+            with self.assertRaisesRegex(ValueError, "symlink escapes root"):
+                snap_support.prepare(root, stage, "amd64")
+            self.assertFalse(stage.exists())
+            app_escape.unlink()
+
+            # Symlink loop in application image must raise ValueError (not RuntimeError).
+            app_loop = image / "lib/app/loop-link"
+            app_loop.symlink_to("loop-link")
+            stage = tmp / "stage-app-loop"
+            with self.assertRaisesRegex(ValueError, "symlink cannot be resolved"):
+                snap_support.prepare(root, stage, "amd64")
+            self.assertFalse(stage.exists())
+            app_loop.unlink()
+
+            # Escaping symlink in packaging/linux must fail before staging.
+            pkg_escape = root / "packaging/linux/escape-asset"
+            pkg_escape.symlink_to(outside)
+            stage = tmp / "stage-pkg-escape"
+            with self.assertRaisesRegex(ValueError, "symlink escapes root"):
+                snap_support.prepare(root, stage, "amd64")
+            self.assertFalse(stage.exists())
+            pkg_escape.unlink()
+
+            # Symlink loop in packaging/linux must raise ValueError before staging.
+            pkg_loop = root / "packaging/linux/loop-asset"
+            pkg_loop.symlink_to("loop-asset")
+            stage = tmp / "stage-pkg-loop"
+            with self.assertRaisesRegex(ValueError, "symlink cannot be resolved"):
+                snap_support.prepare(root, stage, "amd64")
+            self.assertFalse(stage.exists())
+            pkg_loop.unlink()
+
+            # .jpackage.xml platform and version mismatches and missing file must fail.
+            jpackage_xml = image / "lib/app/.jpackage.xml"
+            jpackage_xml.write_text(
+                '<jpackage-state platform="mac"><app-version>1.2.4</app-version></jpackage-state>'
+            )
+            with self.assertRaisesRegex(ValueError, "version/platform does not match"):
+                snap_support.prepare(root, tmp / "stage-bad-platform", "amd64")
+
+            jpackage_xml.write_text(
+                '<jpackage-state platform="linux"><app-version>1.2.3</app-version></jpackage-state>'
+            )
+            with self.assertRaisesRegex(ValueError, "version/platform does not match"):
+                snap_support.prepare(root, tmp / "stage-bad-version", "amd64")
+
+            jpackage_xml.unlink()
+            with self.assertRaisesRegex(ValueError, "Prebuilt application state is missing"):
+                snap_support.prepare(root, tmp / "stage-missing-jpackage", "amd64")
+
+    def test_validate_ignores_empty_tmpdir_and_never_unpacks_into_cwd(self):
+        import os
+        from unittest.mock import patch
+        import snap_support
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            artifact = tmp / "Zephyr-1.2.4-linux-amd64.snap"
+            artifact.write_bytes(b"fixture")
+            xdg_cache = tmp / "xdg-cache"
+            fake_home = tmp / "fake-home"
+            fake_home.mkdir()
+
+            observed_dirs = []
+
+            def fake_unsquashfs(cmd, check=True):
+                unpacked = Path(cmd[cmd.index("-d") + 1])
+                observed_dirs.append(unpacked)
+                self._populate_unpacked_snap(unpacked, "1.2.4", "amd64")
+
+            # Empty TMPDIR="" falls back to XDG_CACHE_HOME/zephyr rather than CWD.
+            with patch.dict(os.environ, {"TMPDIR": "", "XDG_CACHE_HOME": str(xdg_cache)}), \
+                    patch.object(snap_support.subprocess, "run", side_effect=fake_unsquashfs):
+                snap_support.validate(artifact, "1.2.4", "amd64")
+            self.assertEqual(len(observed_dirs), 1)
+            self.assertTrue(observed_dirs[0].resolve().is_relative_to((xdg_cache / "zephyr").resolve()))
+            self.assertFalse(observed_dirs[0].resolve().is_relative_to(Path.cwd().resolve()))
+
+            # Empty TMPDIR="" and empty XDG_CACHE_HOME="" falls back to HOME/.cache/zephyr.
+            observed_dirs.clear()
+            with patch.dict(os.environ, {"TMPDIR": "", "XDG_CACHE_HOME": ""}), \
+                    patch.object(Path, "home", return_value=fake_home), \
+                    patch.object(snap_support.subprocess, "run", side_effect=fake_unsquashfs):
+                snap_support.validate(artifact, "1.2.4", "amd64")
+            self.assertEqual(len(observed_dirs), 1)
+            self.assertTrue(observed_dirs[0].resolve().is_relative_to((fake_home / ".cache/zephyr").resolve()))
+            self.assertFalse(observed_dirs[0].resolve().is_relative_to(Path.cwd().resolve()))
+
     def test_main_catches_yaml_error_and_runtime_error_cleanly(self):
         import contextlib
         import io

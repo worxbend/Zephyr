@@ -73,6 +73,21 @@ def check_appstream(path: Path, version: str) -> None:
         raise ValueError("Packaged AppStream release version mismatch")
 
 
+def check_no_escaping_symlinks(directory: Path, label: str) -> None:
+    try:
+        resolved_root = directory.resolve(strict=True)
+    except (RuntimeError, OSError) as error:
+        raise ValueError(f"Unable to resolve {label} directory {directory}: {error}") from error
+    for path in directory.rglob("*"):
+        if path.is_symlink():
+            try:
+                resolved = path.resolve(strict=True)
+            except (RuntimeError, OSError) as error:
+                raise ValueError(f"{label} symlink cannot be resolved: {path}") from error
+            if not resolved.is_relative_to(resolved_root):
+                raise ValueError(f"{label} symlink escapes root: {path}")
+
+
 def prepare(root: Path, destination: Path, arch: str) -> str:
     version = release_version(root)
     image = root / APP_PATH
@@ -86,18 +101,23 @@ def prepare(root: Path, destination: Path, arch: str) -> str:
     check_skiko(image, arch)
     check_runtime_modules(image / "lib/runtime/release")
     check_app_config(image, version)
-    check_appstream(root / "packaging/linux" / f"{APP_ID}.metainfo.xml", version)
-    state = ET.parse(image / "lib/app/.jpackage.xml").getroot()
+    packaging_linux = root / "packaging/linux"
+    if packaging_linux.is_symlink():
+        raise ValueError(f"Packaging metadata directory must not be a symlink: {packaging_linux}")
+    check_no_escaping_symlinks(packaging_linux, "Packaging metadata")
+    check_appstream(packaging_linux / f"{APP_ID}.metainfo.xml", version)
+    jpackage_xml = image / "lib/app/.jpackage.xml"
+    if not jpackage_xml.is_file():
+        raise ValueError(f"Prebuilt application state is missing: {jpackage_xml}")
+    state = ET.parse(jpackage_xml).getroot()
     if state.attrib.get("platform") != "linux" or state.findtext("app-version") != version:
         raise ValueError("Prebuilt application version/platform does not match gradle.properties/Linux")
-    for path in image.rglob("*"):
-        if path.is_symlink() and not path.resolve().is_relative_to(image.resolve()):
-            raise ValueError(f"Application symlink escapes image: {path}")
+    check_no_escaping_symlinks(image, "Application")
     shutil.copytree(image, destination / APP_PATH, symlinks=True)
     for relative in (Path("snap/snapcraft.yaml"), Path("gradle.properties")):
         (destination / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / relative, destination / relative)
-    shutil.copytree(root / "packaging/linux", destination / "packaging/linux")
+    shutil.copytree(packaging_linux, destination / "packaging/linux")
     return version
 
 
@@ -124,7 +144,10 @@ def check_metadata(metadata: dict, version: str, arch: str) -> None:
 def validate(artifact: Path, version: str, arch: str) -> None:
     if not SEMVER_PATTERN.fullmatch(version):
         raise ValueError(f"Expected a numeric version without leading zeros, got {version!r}")
-    scratch = Path(os.environ.get("TMPDIR", Path.home() / ".cache/zephyr"))
+    scratch = Path(
+        os.environ.get("TMPDIR")
+        or str(Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "zephyr")
+    )
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="zephyr-snap-check.", dir=scratch) as directory:
         root = Path(directory) / "unpacked"

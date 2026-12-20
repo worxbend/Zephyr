@@ -162,4 +162,60 @@ class DomainContractTest {
             assertFailsWith<IllegalArgumentException> { CommandOutcome(!succeeded, "fixture", status) }
         }
     }
+
+    @Test
+    fun activityEventEnforcesNonNegativeIdentityTimestampAndNonBlankMessage() {
+        val boundary =
+            ActivityEvent(
+                id = 0L,
+                timestampEpochMillis = 0L,
+                severity = ActivitySeverity.Info,
+                message = "Initialized",
+            )
+        assertEquals(0L, boundary.id)
+        assertEquals(0L, boundary.timestampEpochMillis)
+
+        assertFailsWith<IllegalArgumentException> {
+            ActivityEvent(id = -1L, timestampEpochMillis = 0L, severity = ActivitySeverity.Info, message = "Negative id")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ActivityEvent(id = 0L, timestampEpochMillis = -1L, severity = ActivitySeverity.Info, message = "Negative timestamp")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ActivityEvent(id = 0L, timestampEpochMillis = 0L, severity = ActivitySeverity.Info, message = "")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ActivityEvent(id = 0L, timestampEpochMillis = 0L, severity = ActivitySeverity.Info, message = "  \t\n ")
+        }
+    }
+
+    @Test
+    fun diagnosticsSnapshotAndSupportBundleExportResultEnforceBounds() {
+        val status = SdkmanStatus(isInstalled = true, home = "/sdkman")
+        val connectivity = ConnectivityStatus(state = ConnectivityState.Unknown)
+        val boundary =
+            DiagnosticsSnapshot(
+                generatedAtEpochMillis = 0L,
+                sdkmanStatus = status,
+                connectivityStatus = connectivity,
+                integrityChecks = emptyList(),
+                installedCandidates = 0,
+                installedVersions = 0,
+                localOnlyVersions = 0,
+                protectedVersions = 0,
+                journal = emptyList(),
+            )
+        assertEquals(0L, boundary.generatedAtEpochMillis)
+        assertEquals(0, boundary.installedCandidates)
+
+        assertFailsWith<IllegalArgumentException> { boundary.copy(generatedAtEpochMillis = -1L) }
+        assertFailsWith<IllegalArgumentException> { boundary.copy(installedCandidates = -1) }
+        assertFailsWith<IllegalArgumentException> { boundary.copy(installedVersions = -1) }
+        assertFailsWith<IllegalArgumentException> { boundary.copy(localOnlyVersions = -1) }
+        assertFailsWith<IllegalArgumentException> { boundary.copy(protectedVersions = -1) }
+
+        assertEquals("/tmp/support.txt", SupportBundleExportResult("/tmp/support.txt").path)
+        assertFailsWith<IllegalArgumentException> { SupportBundleExportResult("") }
+        assertFailsWith<IllegalArgumentException> { SupportBundleExportResult("  \t\n ") }
+    }
 }

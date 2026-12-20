@@ -173,25 +173,39 @@ under single-operation ownership without following symbolic links.
    `candidates/`, `current` symlinks, `var/candidates`, `var/metadata/`, and
    `etc/config` in full compliance with CLI expectations, leaving `bin/`, `src/`,
    `libexec/`, `contrib/`, and `ext/` completely untouched.
-2. **Standalone Zephyr mode:** Zephyr does **not** require `bin/sdkman-init.sh`
-   or Bash `sdkman-cli` to be installed.
-   - `detect()` (and `validateNativeSdkmanHome()`) validates `$SDKMAN_DIR` as
-     **ready** whenever `$SDKMAN_DIR` and `$SDKMAN_DIR/candidates` are valid
-     non-symlink directories (with or without `bin/sdkman-init.sh`) **and** all
-     optional core directories that exist (`etc`, `var`, `tmp`, `bin`, `src`,
-     `var/metadata`, `tmp/stage`) are real non-symlink directories **and**
-     `bin/sdkman-init.sh` (if present) is a regular non-symlink file.
-   - Zephyr can bootstrap a missing `$SDKMAN_DIR` safely when requested
-     (`bootstrapStandaloneHome`, creating `candidates/`, `etc/`, `ext/`, `tmp/`,
-     `var/`, `var/metadata/`, and default `etc/config` and `var/platform`), or
-     ensure runtime directories in an existing home (`ensureRuntimeLayout`)
-     while leaving `ext/`, `bin/`, `src/`, `libexec/`, and `contrib/` untouched.
-   - If `$SDKMAN_DIR`, `candidates/`, or any present optional core directory
-     (`etc`, `var`, `tmp`, `bin`, `src`, `var/metadata`, `tmp/stage`) is a
-     symlink or non-directory, if `bin/sdkman-init.sh` is a symlink or
-     non-regular file, or if inspection fails with an I/O error, `detect()`
-     fails closed (`isInstalled = false`) and reports an explicit
-     unsafe/unreadable reason.
+2. **Standalone Zephyr mode & Home Trust Boundary:** Zephyr does **not**
+   require `bin/sdkman-init.sh` or Bash `sdkman-cli` to be installed.
+   - **`JvmSdkmanRepository` (`locateHome()` / `detect()`):** Canonicalizes the
+     configured/ambient `$SDKMAN_DIR` home path once (`fileSystem.canonicalize`),
+     allowing a trusted home-level or ancestor symlink alias (for example a
+     symlinked user-home ancestor or `~/.sdkman` symlink pointing to a real
+     directory) to resolve to its canonical directory. `detect()` fails closed
+     (`isInstalled = false` with an explicit missing/unsafe/unreadable reason)
+     on dangling or non-directory home symlinks (or any home path whose
+     `canonicalize(home) != home`), on any symlink or non-directory **below**
+     canonical `$SDKMAN_DIR` (`candidates/` or any present optional core
+     directory `etc`, `var`, `tmp`, `bin`, `src`, `var/metadata`, `tmp/stage`),
+     on a symlinked or non-regular `bin/sdkman-init.sh` (when present), or on
+     inspection I/O errors.
+   - **`validateNativeSdkmanHome()` and `SdkmanFilesystemManager`:** Enforce
+     direct non-symlink directory checks on the supplied `$SDKMAN_DIR` path
+     itself in addition to rejecting symlinks below `$SDKMAN_DIR`:
+     - `validateNativeSdkmanHome()` (used when selecting/saving a custom
+       SDKMAN home in Settings) requires an absolute, existing, real
+       non-symlink directory containing a non-symlink `candidates/` directory,
+       real non-symlink directories for every present optional core directory
+       (`etc`, `var`, `tmp`, `bin`, `src`, `var/metadata`, `tmp/stage`), and a
+       regular non-symlink `bin/sdkman-init.sh` if present.
+     - `SdkmanFilesystemManager.bootstrapStandaloneHome()` rejects a symlinked
+       or non-directory `$SDKMAN_DIR` before creating `candidates/`, `etc/`,
+       `ext/`, `tmp/`, `var/`, `var/metadata/`, and default `etc/config` and
+       `var/platform`.
+     - `SdkmanFilesystemManager.requireCanonicalHome()` (used by
+       `ensureRuntimeLayout()` and mutating filesystem operations after
+       `JvmSdkmanRepository` canonicalization) requires a real non-symlink
+       directory whose `toRealPath()` matches its normalized path, while
+       `ensureRuntimeLayout()` creates missing runtime directories/defaults and
+       leaves `ext/`, `bin/`, `src/`, `libexec/`, and `contrib/` untouched.
 
 ### 4.3 Atomic Install, Checksum, Extraction & Promotion Pipeline
 
@@ -310,8 +324,14 @@ under single-operation ownership without following symbolic links.
   `sdkman_debug_mode=false`, `sdkman_healthcheck_enable=true`,
   `sdkman_insecure_ssl=false`, `sdkman_native_enable=true`,
   `sdkman_selfupdate_feature=true`.
-- **`.sdkmanrc`:** Match `sdkman-env.sh`: strip `#` comments, strip whitespace,
-  skip blank lines, parse `candidate=version` (`^[a-z0-9-]+=.+$`).
+- **`.sdkmanrc`:** Skip blank lines and full-line `#` comments (after trimming
+  surrounding whitespace), split `candidate=version` on the first `=` and trim
+  surrounding whitespace around each side, and validate both fields against the
+  §2.3 identifier grammar (`isValidSdkmanCandidateName` and
+  `isValidSdkmanVersion`). Malformed lines (missing `=`), inline `#` comments,
+  leading `-` identifiers, `current` (case-insensitive), unsafe/invalid tokens,
+  and duplicate candidate keys are excluded and reported with line-specific
+  warnings.
 
 ### 4.6 Native Terminal Activation (`JvmTerminalLauncher`)
 

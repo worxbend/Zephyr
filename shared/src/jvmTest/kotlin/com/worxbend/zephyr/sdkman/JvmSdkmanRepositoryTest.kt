@@ -1806,4 +1806,435 @@ class JvmSdkmanRepositoryTest {
                 root.toFile().deleteRecursively()
             }
         }
+
+    @Test
+    fun detectPerformsZeroChildProbesOnUnsafeOrNonCanonicalHome(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-detect-zero-probe-r05-05-")
+            try {
+                fun assertZeroChildProbes(
+                    home: Path,
+                    baseFs: FileSystem = FileSystem.SYSTEM,
+                    canonicalizeOverride: ((Path) -> Path)? = null,
+                    metadataOverride: ((Path) -> FileMetadata?)? = null,
+                ) = runBlocking {
+                    val probedChildren = mutableListOf<Path>()
+                    val homePrefix = "$home/"
+                    val recordingFs =
+                        object : ForwardingFileSystem(baseFs) {
+                            override fun metadataOrNull(path: Path): FileMetadata? {
+                                if (path.toString().startsWith(homePrefix)) {
+                                    probedChildren += path
+                                }
+                                return if (metadataOverride != null) metadataOverride(path) else super.metadataOrNull(path)
+                            }
+
+                            override fun canonicalize(path: Path): Path =
+                                if (canonicalizeOverride != null) canonicalizeOverride(path) else super.canonicalize(path)
+                        }
+                    val repo =
+                        JvmSdkmanRepository(
+                            fileSystem = recordingFs,
+                            sdkmanHomeResolver = { home },
+                            apiClient = FailingSdkmanApiClient("detect must not call API"),
+                        )
+                    val status = repo.detect()
+                    assertFalse(status.isInstalled, "Expected detect() to fail closed for $home")
+                    assertTrue(
+                        probedChildren.isEmpty(),
+                        "Expected zero child probes for unsafe home $home, but probed: $probedChildren",
+                    )
+                }
+
+                // 1. Missing home
+                assertZeroChildProbes(root.resolve("missing-home").toString().toPath())
+
+                // 2. Regular-file home
+                val fileHome = root.resolve("file-home")
+                Files.writeString(fileHome, "not-a-dir")
+                assertZeroChildProbes(fileHome.toString().toPath())
+
+                // 3. Dangling-symlink home
+                val danglingHome = root.resolve("dangling-home")
+                Files.createSymbolicLink(danglingHome, root.resolve("nowhere"))
+                assertZeroChildProbes(danglingHome.toString().toPath())
+
+                // 4. Non-canonical home (e.g. symlinked/relocated after locateHome) triggers zero child probes
+                val realHome = root.resolve("real-home")
+                val otherHome = root.resolve("other-home")
+                Files.createDirectories(realHome.resolve("candidates"))
+                Files.createDirectories(otherHome.resolve("candidates"))
+                var canonicalizeCalls = 0
+                assertZeroChildProbes(
+                    home = realHome.toString().toPath(),
+                    canonicalizeOverride = { path ->
+                        canonicalizeCalls += 1
+                        // 1st call is locateHome() -> returns realHome; 2nd call is detect() canonicality check -> returns otherHome
+                        if (canonicalizeCalls == 1) {
+                            FileSystem.SYSTEM.canonicalize(path)
+                        } else {
+                            otherHome.toRealPath().toString().toPath()
+                        }
+                    },
+                )
+
+                // 5. Symlinked home observed by metadataOrNull triggers zero child probes
+                assertZeroChildProbes(
+                    home = realHome.toString().toPath(),
+                    metadataOverride = { path ->
+                        if (path == realHome.toRealPath().toString().toPath()) {
+                            FileMetadata(
+                                isRegularFile = false,
+                                isDirectory = true,
+                                symlinkTarget = otherHome.toString().toPath(),
+                            )
+                        } else {
+                            FileSystem.SYSTEM.metadataOrNull(path)
+                        }
+                    },
+                )
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun refreshCandidateMetadataFailsClosedBeforeApiOnUnsafeHomeOrVarPaths(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-refresh-preflight-r05-07-")
+            try {
+                val outside = root.resolve("outside")
+                Files.createDirectories(outside)
+                val outsideFile = root.resolve("outside-file.txt")
+                Files.writeString(outsideFile, "external")
+
+                suspend fun assertRefreshRejectedBeforeApi(home: java.nio.file.Path) {
+                    val repo =
+                        JvmSdkmanRepository(
+                            fileSystem = FileSystem.SYSTEM,
+                            sdkmanHomeResolver = { home.toString().toPath() },
+                            apiClient = FailingSdkmanApiClient("refreshCandidateMetadata must fail before API for $home"),
+                        )
+                    val outcome = repo.refreshCandidateMetadata()
+                    assertFalse(outcome.success, "Expected failure for $home")
+                    assertEquals(CommandOutcomeStatus.Indeterminate, outcome.status, outcome.message)
+                }
+
+                // 1. Regular-file home
+                val fileHome = root.resolve("file-home")
+                Files.writeString(fileHome, "not-a-dir")
+                assertRefreshRejectedBeforeApi(fileHome)
+
+                // 2. Dangling-symlink home
+                val danglingHome = root.resolve("dangling-home")
+                Files.createSymbolicLink(danglingHome, root.resolve("nowhere"))
+                assertRefreshRejectedBeforeApi(danglingHome)
+
+                // 3. Symlinked var directory
+                val symlinkVarHome = root.resolve("symlink-var-home")
+                Files.createDirectories(symlinkVarHome.resolve("candidates"))
+                Files.createSymbolicLink(symlinkVarHome.resolve("var"), outside)
+                assertRefreshRejectedBeforeApi(symlinkVarHome)
+
+                // 4. Regular-file var entry
+                val fileVarHome = root.resolve("file-var-home")
+                Files.createDirectories(fileVarHome.resolve("candidates"))
+                Files.writeString(fileVarHome.resolve("var"), "not-a-dir")
+                assertRefreshRejectedBeforeApi(fileVarHome)
+
+                // 5. Symlinked var/candidates file
+                val symlinkCandidatesCacheHome = root.resolve("symlink-var-candidates-home")
+                Files.createDirectories(symlinkCandidatesCacheHome.resolve("candidates"))
+                Files.createDirectories(symlinkCandidatesCacheHome.resolve("var"))
+                Files.createSymbolicLink(symlinkCandidatesCacheHome.resolve("var/candidates"), outsideFile)
+                assertRefreshRejectedBeforeApi(symlinkCandidatesCacheHome)
+
+                // 6. Symlinked var/metadata directory
+                val symlinkMetadataHome = root.resolve("symlink-var-metadata-home")
+                Files.createDirectories(symlinkMetadataHome.resolve("candidates"))
+                Files.createDirectories(symlinkMetadataHome.resolve("var"))
+                Files.createSymbolicLink(symlinkMetadataHome.resolve("var/metadata"), outside)
+                assertRefreshRejectedBeforeApi(symlinkMetadataHome)
+                assertEquals("external", Files.readString(outsideFile))
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun mutationPostconditionsAndCommandSatisfactionCoverUnsatisfiedIndeterminateAndInvalidCases(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-postcond-r10-05-")
+            try {
+                // 1. install() postcondition Unsatisfied (moveDirectory no-op leaves target absent) -> Failed
+                val installUnsatHome = root.resolve("install-unsat")
+                Files.createDirectories(installUnsatHome.resolve("candidates"))
+                val noOpMoveManager = SdkmanFilesystemManager(moveDirectory = { _, _ -> })
+                val installUnsatRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { installUnsatHome.toString().toPath() },
+                        apiClient = StubSdkmanApiClient(),
+                        filesystemManager = noOpMoveManager,
+                    )
+                val installUnsat = installUnsatRepo.install("kotlin", "2.5.0")
+                assertFalse(installUnsat.success)
+                assertEquals(CommandOutcomeStatus.Failed, installUnsat.status)
+                assertTrue("not present" in installUnsat.message, installUnsat.message)
+
+                // 2. install() postcondition Indeterminate (IOException during post-install stat) -> Indeterminate
+                val installIndetHome = root.resolve("install-indet")
+                Files.createDirectories(installIndetHome.resolve("candidates"))
+                var failInstallPostStat = false
+                val installIndetFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (failInstallPostStat && path.name == "2.5.0") {
+                                throw IOException("post-install stat failure")
+                            }
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val installIndetManager =
+                    SdkmanFilesystemManager(
+                        moveDirectory = { src, dst ->
+                            Files.move(src, dst)
+                            failInstallPostStat = true
+                        },
+                    )
+                val installIndetRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = installIndetFs,
+                        sdkmanHomeResolver = { installIndetHome.toString().toPath() },
+                        apiClient = StubSdkmanApiClient(),
+                        filesystemManager = installIndetManager,
+                    )
+                val installIndet = installIndetRepo.install("kotlin", "2.5.0")
+                assertFalse(installIndet.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, installIndet.status)
+
+                // 3. uninstall() postcondition Unsatisfied (moveDirectory no-op leaves version installed) -> Failed
+                val uninstallUnsatHome = root.resolve("uninstall-unsat")
+                Files.createDirectories(uninstallUnsatHome.resolve("candidates/gradle/8.0"))
+                val uninstallUnsatRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { uninstallUnsatHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                        filesystemManager = noOpMoveManager,
+                    )
+                val uninstallUnsat = uninstallUnsatRepo.uninstall("gradle", "8.0")
+                assertFalse(uninstallUnsat.success)
+                assertEquals(CommandOutcomeStatus.Failed, uninstallUnsat.status)
+                assertTrue("still installed" in uninstallUnsat.message, uninstallUnsat.message)
+
+                // 4. uninstall() postcondition Indeterminate (IOException on post-uninstall stat) -> Indeterminate
+                val uninstallIndetHome = root.resolve("uninstall-indet")
+                Files.createDirectories(uninstallIndetHome.resolve("candidates/gradle/8.0"))
+                var failUninstallPostStat = false
+                val uninstallIndetFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (failUninstallPostStat && path.name == "8.0") {
+                                throw IOException("post-uninstall stat failure")
+                            }
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val uninstallIndetManager =
+                    SdkmanFilesystemManager(
+                        moveDirectory = { src, dst ->
+                            Files.move(src, dst)
+                            failUninstallPostStat = true
+                        },
+                    )
+                val uninstallIndetRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = uninstallIndetFs,
+                        sdkmanHomeResolver = { uninstallIndetHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                        filesystemManager = uninstallIndetManager,
+                    )
+                val uninstallIndet = uninstallIndetRepo.uninstall("gradle", "8.0")
+                assertFalse(uninstallIndet.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, uninstallIndet.status)
+
+                // 5. setDefault() postcondition Unsatisfied & Indeterminate
+                val setDefaultHome = root.resolve("set-default-postcond")
+                Files.createDirectories(setDefaultHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(setDefaultHome.resolve("candidates/gradle/9.0"))
+                var postSetDefaultMode = "unsatisfied"
+                var currentMetadataCalls = 0
+                val setDefaultPostFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (path.name == "current") {
+                                currentMetadataCalls += 1
+                                // Call 1: pre-check priorDefault; Call 2: post-check after setDefaultLink
+                                if (currentMetadataCalls == 2) {
+                                    when (postSetDefaultMode) {
+                                        "unsatisfied" -> return null
+                                        "indeterminate" -> throw IOException("post-default stat failure")
+                                    }
+                                }
+                            }
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val setDefaultRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = setDefaultPostFs,
+                        sdkmanHomeResolver = { setDefaultHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                    )
+                val defaultUnsat = setDefaultRepo.setDefault("gradle", "9.0")
+                assertFalse(defaultUnsat.success)
+                assertEquals(CommandOutcomeStatus.Failed, defaultUnsat.status)
+                assertTrue("default is not 9.0" in defaultUnsat.message, defaultUnsat.message)
+
+                Files.deleteIfExists(setDefaultHome.resolve("candidates/gradle/current"))
+                postSetDefaultMode = "indeterminate"
+                currentMetadataCalls = 0
+                val defaultIndet = setDefaultRepo.setDefault("gradle", "9.0")
+                assertFalse(defaultIndet.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, defaultIndet.status)
+
+                // 6. cleanLocalOnly() postcondition Unsatisfied, Indeterminate, and per-version pre-check Indeterminate
+                val localOnlyApi = StubSdkmanApiClient(versionsByCandidate = mutableMapOf("gradle" to listOf("9.0")))
+
+                val cleanUnsatHome = root.resolve("clean-unsat")
+                Files.createDirectories(cleanUnsatHome.resolve("candidates/gradle/8.0"))
+                val cleanUnsatRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { cleanUnsatHome.toString().toPath() },
+                        apiClient = localOnlyApi,
+                        filesystemManager = noOpMoveManager,
+                    )
+                val cleanUnsat = cleanUnsatRepo.cleanLocalOnly("gradle", listOf("8.0"))
+                assertFalse(cleanUnsat.success)
+                assertEquals(CommandOutcomeStatus.Failed, cleanUnsat.status)
+                assertTrue("still installed after cleanup" in cleanUnsat.message, cleanUnsat.message)
+
+                val cleanIndetHome = root.resolve("clean-indet")
+                Files.createDirectories(cleanIndetHome.resolve("candidates/gradle/8.0"))
+                var failCleanPostStat = false
+                val cleanIndetFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (failCleanPostStat && path.name == "8.0") {
+                                throw IOException("post-clean stat failure")
+                            }
+                            return super.metadataOrNull(path)
+                        }
+                    }
+                val cleanIndetManager =
+                    SdkmanFilesystemManager(
+                        moveDirectory = { src, dst ->
+                            Files.move(src, dst)
+                            failCleanPostStat = true
+                        },
+                    )
+                val cleanIndetRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = cleanIndetFs,
+                        sdkmanHomeResolver = { cleanIndetHome.toString().toPath() },
+                        apiClient = localOnlyApi,
+                        filesystemManager = cleanIndetManager,
+                    )
+                val cleanIndet = cleanIndetRepo.cleanLocalOnly("gradle", listOf("8.0"))
+                assertFalse(cleanIndet.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, cleanIndet.status)
+
+                // Pre-check Indeterminate inside cleanLocalOnly (version replaced by regular file during versionReport)
+                val cleanPreIndetHome = root.resolve("clean-pre-indet")
+                Files.createDirectories(cleanPreIndetHome.resolve("candidates/gradle/8.0"))
+                val replaceWithFileApi =
+                    StubSdkmanApiClient(
+                        versionsByCandidate = mutableMapOf("gradle" to listOf("9.0")),
+                        onFetchAllVersions = {
+                            Files.delete(cleanPreIndetHome.resolve("candidates/gradle/8.0"))
+                            Files.writeString(cleanPreIndetHome.resolve("candidates/gradle/8.0"), "not-a-dir")
+                        },
+                    )
+                val cleanPreIndetRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { cleanPreIndetHome.toString().toPath() },
+                        apiClient = replaceWithFileApi,
+                    )
+                val cleanPreIndet = cleanPreIndetRepo.cleanLocalOnly("gradle", listOf("8.0"))
+                assertFalse(cleanPreIndet.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, cleanPreIndet.status)
+
+                // 7. commandSatisfaction() invalid-input guard, SelfUpdate, Indeterminate, and Unsatisfied cases
+                assertFailsWith<IllegalArgumentException> {
+                    PlannedSdkmanCommand(SdkmanCommandAction.Install, "../kotlin", "2.5.0")
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    PlannedSdkmanCommand(SdkmanCommandAction.Install, "kotlin", "current")
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    PlannedSdkmanCommand(SdkmanCommandAction.Uninstall, "../kotlin", "2.5.0")
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    PlannedSdkmanCommand(SdkmanCommandAction.Uninstall, "kotlin", "bad/ver")
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "../kotlin", "2.5.0")
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "kotlin", "current")
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    PlannedSdkmanCommand(SdkmanCommandAction.SelfUpdate, "kotlin", "2.5.0")
+                }
+
+                val satHome = root.resolve("command-sat")
+                Files.createDirectories(satHome.resolve("candidates/kotlin/2.5.0"))
+                Files.createDirectories(satHome.resolve("candidates/kotlin/2.4.21"))
+                Files.writeString(satHome.resolve("candidates/kotlin/2.3.0"), "not-a-directory")
+                Files.createSymbolicLink(
+                    satHome.resolve("candidates/kotlin/current"),
+                    java.nio.file.Path
+                        .of("2.5.0"),
+                )
+                val satRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { satHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                    )
+                assertEquals(
+                    CommandSatisfaction.Indeterminate,
+                    satRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.SelfUpdate)),
+                )
+                assertEquals(
+                    CommandSatisfaction.Indeterminate,
+                    satRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.Install, "kotlin", "2.3.0")),
+                )
+                assertEquals(
+                    CommandSatisfaction.Indeterminate,
+                    satRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.Uninstall, "kotlin", "2.3.0")),
+                )
+                assertEquals(
+                    CommandSatisfaction.Unsatisfied,
+                    satRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.Uninstall, "kotlin", "2.5.0")),
+                )
+                assertEquals(
+                    CommandSatisfaction.Unsatisfied,
+                    satRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "kotlin", "2.4.21")),
+                )
+
+                // Regular-file `current` yields Indeterminate for SetDefault commandSatisfaction
+                Files.delete(satHome.resolve("candidates/kotlin/current"))
+                Files.writeString(satHome.resolve("candidates/kotlin/current"), "not-a-symlink")
+                assertEquals(
+                    CommandSatisfaction.Indeterminate,
+                    satRepo.commandSatisfaction(PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "kotlin", "2.5.0")),
+                )
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
 }

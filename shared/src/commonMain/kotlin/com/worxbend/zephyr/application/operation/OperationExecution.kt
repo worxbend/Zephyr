@@ -48,7 +48,7 @@ internal class OperationExecution(
                 TypedSdkmanCommand.SelfUpdate -> {
                     executeSelfUpdate()
                 }
-            }
+            }.normalizeMessage()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -56,7 +56,7 @@ internal class OperationExecution(
             // A thrown adapter error does not prove the external effect did not happen.
             CommandOutcome(
                 success = false,
-                message = failure.message?.takeIf(String::isNotBlank) ?: "Task outcome could not be verified.",
+                message = failure.message?.takeIf(String::isNotBlank) ?: INDETERMINATE_OUTCOME_FALLBACK,
                 status = CommandOutcomeStatus.Indeterminate,
             )
         }
@@ -117,3 +117,28 @@ internal fun CommandOutcome.operationStepStatus(): OperationStepStatus =
         CommandOutcomeStatus.AlreadySatisfied,
         -> OperationStepStatus.Succeeded
     }
+
+private fun CommandOutcome.normalizeMessage(): CommandOutcome {
+    if (message.isNotBlank()) return this
+    val fallback =
+        when (status) {
+            CommandOutcomeStatus.Indeterminate -> {
+                INDETERMINATE_OUTCOME_FALLBACK
+            }
+
+            CommandOutcomeStatus.Failed -> {
+                FAILED_OUTCOME_FALLBACK
+            }
+
+            CommandOutcomeStatus.Applied,
+            CommandOutcomeStatus.AppliedWithWarning,
+            CommandOutcomeStatus.AlreadySatisfied,
+            -> {
+                return this
+            }
+        }
+    return copy(message = fallback)
+}
+
+private const val INDETERMINATE_OUTCOME_FALLBACK = "Task outcome could not be verified."
+private const val FAILED_OUTCOME_FALLBACK = "Task execution failed."

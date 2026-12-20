@@ -3,6 +3,7 @@ package com.worxbend.zephyr.sdkman
 import com.worxbend.zephyr.domain.ConnectivityDiagnostic
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.URI
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
@@ -190,14 +191,34 @@ enum class SdkmanArchiveType(
             }
 
         private fun parseUrlFilenameHint(raw: String?): SdkmanArchiveType? {
-            val candidate =
-                raw
-                    ?.substringBefore('?')
-                    ?.substringBefore('#')
-                    ?.trim()
-                    ?.takeIf(String::isNotEmpty)
-                    ?: return null
-            return parseFilenameHint(candidate)
+            val trimmed = raw?.trim()?.takeIf(String::isNotEmpty) ?: return null
+            val path = extractUrlPath(trimmed) ?: return null
+            if (path.isEmpty() || path.endsWith('/')) return null
+            val lastSegment = path.substringAfterLast('/')
+            if (lastSegment.isEmpty()) return null
+            return parseFilenameHint(lastSegment)
+        }
+
+        private fun extractUrlPath(raw: String): String? {
+            try {
+                val uri = URI.create(raw)
+                return if (uri.isOpaque) null else uri.rawPath
+            } catch (_: IllegalArgumentException) {
+                // Fall back to stripping scheme and authority when the URL contains unencoded characters.
+            }
+            val withoutQueryOrFragment = raw.substringBefore('#').substringBefore('?')
+            val schemeSeparator = withoutQueryOrFragment.indexOf("://")
+            return if (schemeSeparator >= 0) {
+                val afterScheme = withoutQueryOrFragment.substring(schemeSeparator + 3)
+                val firstSlash = afterScheme.indexOf('/')
+                if (firstSlash >= 0) afterScheme.substring(firstSlash) else ""
+            } else if (withoutQueryOrFragment.startsWith("//")) {
+                val afterSlashes = withoutQueryOrFragment.substring(2)
+                val firstSlash = afterSlashes.indexOf('/')
+                if (firstSlash >= 0) afterSlashes.substring(firstSlash) else ""
+            } else {
+                withoutQueryOrFragment
+            }
         }
 
         private fun parseFilenameHint(raw: String?): SdkmanArchiveType? {

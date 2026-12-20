@@ -50,7 +50,6 @@ fun App(
 ) {
     val state by viewModel.state.collectAsState()
     val settings by settingsStore.state.collectAsState()
-    val settingsSaveStatus by settingsStore.saveStatus.collectAsState()
     var probedDarkTheme by remember { mutableStateOf(false) }
     var probedReducedMotion by remember { mutableStateOf(false) }
     if (systemDarkMode == null || systemReducedMotion == null) {
@@ -71,6 +70,17 @@ fun App(
             ThemePreference.Light -> false
             ThemePreference.Dark -> true
         }
+    val onRefreshAll = remember(viewModel) { viewModel::refreshAll }
+    val onSettingsChange = remember(settingsStore) { settingsStore::update }
+    val onRetrySettingsSave = remember(settingsStore) { settingsStore::retry }
+    val onToggleTheme =
+        remember(settingsStore, darkTheme) {
+            {
+                settingsStore.update {
+                    it.copy(themePreference = if (darkTheme) ThemePreference.Light else ThemePreference.Dark)
+                }
+            }
+        }
 
     ZephyrTheme(
         darkTheme = darkTheme,
@@ -85,7 +95,7 @@ fun App(
                 }
 
                 is ZephyrUiState.SdkmanMissing -> {
-                    SdkmanMissingScreen(current.message, viewModel::refreshAll)
+                    SdkmanMissingScreen(current.message, onRefreshAll)
                 }
 
                 is ZephyrUiState.Ready -> {
@@ -93,15 +103,11 @@ fun App(
                         state = current,
                         viewModel = viewModel,
                         settings = settings,
-                        onSettingsChange = settingsStore::update,
-                        settingsSaveStatus = settingsSaveStatus,
-                        onRetrySettingsSave = settingsStore::retry,
+                        onSettingsChange = onSettingsChange,
+                        settingsSaveStatusFlow = settingsStore.saveStatus,
+                        onRetrySettingsSave = onRetrySettingsSave,
                         darkTheme = darkTheme,
-                        onToggleTheme = {
-                            settingsStore.update {
-                                it.copy(themePreference = if (darkTheme) ThemePreference.Light else ThemePreference.Dark)
-                            }
-                        },
+                        onToggleTheme = onToggleTheme,
                     )
                 }
             }

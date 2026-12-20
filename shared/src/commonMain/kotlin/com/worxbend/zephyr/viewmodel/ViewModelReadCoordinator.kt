@@ -45,6 +45,7 @@ internal class ViewModelReadCoordinator(
     private val onCancelLocalOnlyAuditUpTo: (Long) -> Unit,
     private val onClearLocalOnlyBaseline: () -> Unit,
     private val onFail: (message: String, cause: Throwable?, shouldPublish: (ZephyrUiState.Ready) -> Boolean) -> Unit,
+    private val activeSubmissionTokens: () -> Set<Long> = { emptySet() },
 ) {
     private val connectivityMutex = Mutex()
     private val detailReadSlot = GenerationJobSlot()
@@ -257,15 +258,11 @@ internal class ViewModelReadCoordinator(
             launchQueuedRouteStorageRead(requestedGeneration)
             return
         }
-        var claimedToken: Long? = null
-        var claimedState = false
-        val clearBusy: () -> Unit = {
-            claimedToken?.let { token ->
-                if (claimedState) {
-                    clearStorageBusy(requestedGeneration, token)
-                } else {
-                    storageLease.release(requestedGeneration, token)
-                }
+        val claimedToken = MutableStateFlow<Long?>(null)
+        val claimedState = MutableStateFlow(false)
+        val clearBusyFlag: () -> Unit = {
+            if (claimedState.value) {
+                clearStorageScanFlag(requestedGeneration)
             }
         }
         lateinit var job: Job
@@ -276,32 +273,37 @@ internal class ViewModelReadCoordinator(
                 try {
                     try {
                         val storageToken = storageLease.claim(requestedGeneration) ?: return@launch
-                        claimedToken = storageToken
-                        val candidates =
-                            tryClaimStorageScan(
-                                generation = requestedGeneration,
+                        claimedToken.value = storageToken
+                        try {
+                            val candidates =
+                                tryClaimStorageScan(
+                                    generation = requestedGeneration,
+                                    storageToken = storageToken,
+                                    requireStorageRoute = false,
+                                ) ?: return@launch
+                            claimedState.value = true
+                            if (!storageReadSlot.installForGeneration(requestedGeneration, job)) {
+                                return@launch
+                            }
+                            executeStorageScan(
+                                candidates = candidates,
+                                requestedGeneration = requestedGeneration,
                                 storageToken = storageToken,
-                                requireStorageRoute = false,
-                            ) ?: return@launch
-                        claimedState = true
-                        if (!storageReadSlot.installForGeneration(requestedGeneration, job)) {
-                            return@launch
+                            )
+                        } finally {
+                            storageLease.release(requestedGeneration, storageToken)
                         }
-                        executeStorageScan(
-                            candidates = candidates,
-                            requestedGeneration = requestedGeneration,
-                            storageToken = storageToken,
-                        )
                     } finally {
                         operationMutex.unlock()
                     }
                 } finally {
-                    clearBusy()
+                    clearBusyFlag()
                 }
             }
         job.invokeOnCompletion { cause ->
             if (cause != null) {
-                clearBusy()
+                claimedToken.value?.let { token -> storageLease.release(requestedGeneration, token) }
+                clearBusyFlag()
             }
         }
         job.start()
@@ -309,15 +311,11 @@ internal class ViewModelReadCoordinator(
 
     private fun launchQueuedRouteStorageRead(requestedGeneration: Long) {
         val routeGeneration = routeStorageReadSlot.nextGeneration()
-        var claimedToken: Long? = null
-        var claimedState = false
-        val clearBusy: () -> Unit = {
-            claimedToken?.let { token ->
-                if (claimedState) {
-                    clearStorageBusy(requestedGeneration, token)
-                } else {
-                    storageLease.release(requestedGeneration, token)
-                }
+        val claimedToken = MutableStateFlow<Long?>(null)
+        val claimedState = MutableStateFlow(false)
+        val clearBusyFlag: () -> Unit = {
+            if (claimedState.value) {
+                clearStorageScanFlag(requestedGeneration)
             }
         }
         lateinit var job: Job
@@ -325,32 +323,37 @@ internal class ViewModelReadCoordinator(
             launchQueuedOperation(CoroutineStart.LAZY) { onAfterUnlock ->
                 if (!routeStorageReadSlot.isCurrent(routeGeneration)) return@launchQueuedOperation
                 if (storageReadSlot.currentGeneration > requestedGeneration) return@launchQueuedOperation
-                onAfterUnlock(clearBusy)
                 val storageToken = storageLease.claim(requestedGeneration) ?: return@launchQueuedOperation
-                claimedToken = storageToken
-                val candidates =
-                    tryClaimStorageScan(
-                        generation = requestedGeneration,
+                claimedToken.value = storageToken
+                try {
+                    val candidates =
+                        tryClaimStorageScan(
+                            generation = requestedGeneration,
+                            storageToken = storageToken,
+                            requireStorageRoute = true,
+                        ) ?: return@launchQueuedOperation
+                    claimedState.value = true
+                    onAfterUnlock(clearBusyFlag)
+                    if (
+                        !routeStorageReadSlot.isCurrent(routeGeneration) ||
+                        !storageReadSlot.installForGeneration(requestedGeneration, job)
+                    ) {
+                        return@launchQueuedOperation
+                    }
+                    executeStorageScan(
+                        candidates = candidates,
+                        requestedGeneration = requestedGeneration,
                         storageToken = storageToken,
-                        requireStorageRoute = true,
-                    ) ?: return@launchQueuedOperation
-                claimedState = true
-                if (
-                    !routeStorageReadSlot.isCurrent(routeGeneration) ||
-                    !storageReadSlot.installForGeneration(requestedGeneration, job)
-                ) {
-                    return@launchQueuedOperation
+                        routeGeneration = routeGeneration,
+                    )
+                } finally {
+                    storageLease.release(requestedGeneration, storageToken)
                 }
-                executeStorageScan(
-                    candidates = candidates,
-                    requestedGeneration = requestedGeneration,
-                    storageToken = storageToken,
-                    routeGeneration = routeGeneration,
-                )
             }
         job.invokeOnCompletion { cause ->
             if (cause != null) {
-                clearBusy()
+                claimedToken.value?.let { token -> storageLease.release(requestedGeneration, token) }
+                clearBusyFlag()
             }
         }
         if (routeStorageReadSlot.install(routeGeneration, job)) {
@@ -402,7 +405,7 @@ internal class ViewModelReadCoordinator(
                 if (requireStorageRoute) {
                     ready.liveOperationIds.isNotEmpty() ||
                         liveOperationIds.isNotEmpty() ||
-                        ready.isRefreshing ||
+                        activeSubmissionTokens().isNotEmpty() ||
                         ready.journalExportInProgress ||
                         ready.diagnosticsExportInProgress ||
                         ready.transactionPreviewLoading
@@ -423,13 +426,7 @@ internal class ViewModelReadCoordinator(
             }
         }
 
-    private fun clearStorageBusy(
-        generation: Long,
-        storageToken: Long,
-    ) {
-        if (!storageLease.release(generation, storageToken)) {
-            return
-        }
+    private fun clearStorageScanFlag(generation: Long) {
         state.updateReady { ready ->
             if (
                 ready.storageInventoryGeneration == generation &&
@@ -518,6 +515,7 @@ internal class ViewModelReadCoordinator(
                                 catalog = catalog.withInstalledCandidates(it.candidates),
                                 catalogCachedAtEpochMillis = null,
                                 catalogIsCached = false,
+                                catalogRefreshGeneration = it.catalogRefreshGeneration + 1L,
                                 lastOutcome = "Loaded ${catalog.size} SDKMAN packages.",
                             )
                         } else if (effectiveRefreshMetadata) {
@@ -804,7 +802,7 @@ internal class ViewModelReadCoordinator(
             liveOperationIds.isEmpty() &&
             pendingTransaction == null &&
             !transactionPreviewLoading &&
-            viewModelBusyTokens.isEmpty()
+            activeSubmissionTokens().isEmpty()
 
     /** [onRefused] runs when another operation owns the mutex or keeps the UI busy; omit it to stay first-wins and silent. */
     private fun <T> runBusyRefresh(

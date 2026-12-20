@@ -18,8 +18,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -30,6 +30,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.UnknownHostException
@@ -53,6 +54,7 @@ import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
+import javax.net.ssl.TrustManagerFactory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -1070,6 +1072,92 @@ class JdkHttpSdkmanApiClientTest {
             val singleThreadIo = Dispatchers.IO.limitedParallelism(1)
             val tmpDir = sdkmanTestDirectory("sdkman-http-single-thread-cancel-")
             try {
+                // 1. Deterministic barrier proof: cancelling while singleThreadIo's sole thread is blocked inside
+                //    InputStream.read() closes the stream from the cancelling thread without deadlocking.
+                val directClient = JdkHttpSdkmanApiClient(ioDispatcher = singleThreadIo)
+
+                class BlockingOnSecondReadStream : InputStream() {
+                    private var firstReturned = false
+                    val enteredBlockingRead = CountDownLatch(1)
+                    private val closedLatch = CountDownLatch(1)
+                    val closed = AtomicBoolean(false)
+
+                    override fun read(): Int {
+                        val single = ByteArray(1)
+                        val count = read(single, 0, 1)
+                        return if (count <= 0) -1 else single[0].toInt() and 0xFF
+                    }
+
+                    override fun read(
+                        b: ByteArray,
+                        off: Int,
+                        len: Int,
+                    ): Int {
+                        if (!firstReturned) {
+                            firstReturned = true
+                            val chunk = "java,".toByteArray(StandardCharsets.UTF_8)
+                            val toCopy = minOf(len, chunk.size)
+                            System.arraycopy(chunk, 0, b, off, toCopy)
+                            return toCopy
+                        }
+                        enteredBlockingRead.countDown()
+                        closedLatch.await(15, TimeUnit.SECONDS)
+                        throw IOException("Stream closed")
+                    }
+
+                    override fun close() {
+                        closed.set(true)
+                        closedLatch.countDown()
+                    }
+                }
+
+                val blockingMetaStream = BlockingOnSecondReadStream()
+                val directMetaJob =
+                    async(Dispatchers.Default) {
+                        withContext(singleThreadIo) {
+                            directClient.readBoundedStream(
+                                stream = blockingMetaStream,
+                                maxBytes = 1024L,
+                                operation = "deterministic single-thread metadata read",
+                                usingProxy = false,
+                            )
+                        }
+                    }
+                assertTrue(
+                    blockingMetaStream.enteredBlockingRead.await(5, TimeUnit.SECONDS),
+                    "readBoundedStream did not enter blocking read on singleThreadIo",
+                )
+                directMetaJob.cancel(CancellationException("cancel deterministic metadata read"))
+                withTimeout(3.seconds) {
+                    assertFailsWith<CancellationException> { directMetaJob.await() }
+                }
+                assertTrue(blockingMetaStream.closed.get(), "Expected blocking metadata InputStream to be closed on cancellation")
+
+                val blockingDownloadStream = BlockingOnSecondReadStream()
+                val directDest = tmpDir.resolve("deterministic-stream.bin")
+                val directDlJob =
+                    async(Dispatchers.Default) {
+                        withContext(singleThreadIo) {
+                            directClient.streamToFile(
+                                stream = blockingDownloadStream,
+                                destination = directDest,
+                                maxBytes = 1024L,
+                                operation = "deterministic single-thread download",
+                                usingProxy = false,
+                            )
+                        }
+                    }
+                assertTrue(
+                    blockingDownloadStream.enteredBlockingRead.await(5, TimeUnit.SECONDS),
+                    "streamToFile did not enter blocking read on singleThreadIo",
+                )
+                directDlJob.cancel(CancellationException("cancel deterministic artifact download"))
+                withTimeout(3.seconds) {
+                    assertFailsWith<CancellationException> { directDlJob.await() }
+                }
+                assertTrue(blockingDownloadStream.closed.get(), "Expected blocking download InputStream to be closed on cancellation")
+                assertFalse(Files.exists(directDest), "Partial download must be removed after deterministic cancellation")
+
                 withMockServer({ exchange ->
                     when (exchange.requestURI.rawPath) {
                         "/2/candidates/all" -> {
@@ -1098,19 +1186,19 @@ class JdkHttpSdkmanApiClientTest {
                     }
                 }) { baseUrl ->
                     val firstMetadataChunkRead = CountDownLatch(1)
-                    val metadataReaderThread = AtomicReference<Thread?>(null)
+                    val firstArtifactChunkRead = CountDownLatch(1)
+                    val activeLatch = AtomicReference(firstMetadataChunkRead)
                     val client =
                         JdkHttpSdkmanApiClient(
                             candidatesApiBase = "$baseUrl/2",
                             brokerApiBase = "$baseUrl/2/broker",
                             ioDispatcher = singleThreadIo,
                             onStreamReadProgress = {
-                                metadataReaderThread.compareAndSet(null, Thread.currentThread())
-                                firstMetadataChunkRead.countDown()
+                                activeLatch.get().countDown()
                             },
                         )
 
-                    // 1. Stalled metadata readBoundedStream cancels cleanly on a 1-thread dispatcher.
+                    // 2. End-to-end stalled metadata readBoundedStream cancels cleanly on a 1-thread dispatcher.
                     val metaJob =
                         async(Dispatchers.Default) {
                             client.fetchCandidateIds(SdkmanConfig.Default, 15.seconds)
@@ -1120,18 +1208,13 @@ class JdkHttpSdkmanApiClientTest {
                         firstMetadataChunkRead.await(5, TimeUnit.SECONDS),
                         "readBoundedStream did not read initial chunk",
                     )
-                    val readerThread = requireNotNull(metadataReaderThread.get())
-                    withTimeout(3.seconds) {
-                        while (readerThread.state != Thread.State.WAITING && readerThread.state != Thread.State.TIMED_WAITING) {
-                            yield()
-                        }
-                    }
                     metaJob.cancel(CancellationException("cancel metadata read"))
                     withTimeout(3.seconds) {
                         assertFailsWith<CancellationException> { metaJob.await() }
                     }
 
-                    // 2. Stalled artifact streamToFile cancels cleanly on a 1-thread dispatcher and removes partial file.
+                    // 3. End-to-end stalled artifact streamToFile cancels cleanly on a 1-thread dispatcher and removes partial file.
+                    activeLatch.set(firstArtifactChunkRead)
                     val dest = tmpDir.resolve("stalled-single.bin")
                     val spec =
                         BrokerDownloadSpec(
@@ -1146,11 +1229,10 @@ class JdkHttpSdkmanApiClientTest {
                             client.downloadArtifact(spec, dest, SdkmanConfig.Default, 15.seconds)
                         }
                     assertTrue(artifactChunkSent.await(5, TimeUnit.SECONDS), "Artifact server did not send initial chunk")
-                    withTimeout(3.seconds) {
-                        while (!Files.exists(dest) || Files.size(dest) <= 0L) {
-                            delay(5)
-                        }
-                    }
+                    assertTrue(
+                        firstArtifactChunkRead.await(5, TimeUnit.SECONDS),
+                        "streamToFile did not write initial chunk",
+                    )
                     dlJob.cancel(CancellationException("cancel artifact download"))
                     withTimeout(3.seconds) {
                         assertFailsWith<CancellationException> { dlJob.await() }
@@ -1675,10 +1757,10 @@ class JdkHttpSdkmanApiClientTest {
                     )
                 val bypassedHealth = bypassedProxyClient.probeHealth(SdkmanConfig.Default, 5.seconds)
                 assertEquals(ConnectivityRouteKind.Direct, bypassedHealth.route)
-                assertNotEquals(
-                    ConnectivityOutcome.ProxyAuthentication,
+                assertEquals(
+                    ConnectivityOutcome.Service,
                     bypassedHealth.outcome,
-                    "Direct origin 401 with NO_PROXY-bypassed credentialed proxy must not classify as ProxyAuthentication",
+                    "Direct origin 401 with NO_PROXY-bypassed credentialed proxy must classify as Service",
                 )
             }
         }
@@ -2940,10 +3022,10 @@ class JdkHttpSdkmanApiClientTest {
                                 proxyEnvironmentProvider = proxyEnv,
                             ).probeHealth(SdkmanConfig.Default, 5.seconds)
                         assertEquals(ConnectivityRouteKind.Direct, proxyToDirect401.route)
-                        assertNotEquals(
-                            ConnectivityOutcome.ProxyAuthentication,
+                        assertEquals(
+                            ConnectivityOutcome.Service,
                             proxyToDirect401.outcome,
-                            "Redirected NO_PROXY origin 401 must not misclassify as ProxyAuthentication",
+                            "Redirected NO_PROXY origin 401 must classify as Service",
                         )
                         assertNull(
                             observedDirectOriginProxyAuth.get(),
@@ -3064,9 +3146,11 @@ class JdkHttpSdkmanApiClientTest {
                 assertEquals(ConnectivityOutcome.ProxyAuthentication, noRetryHealth.outcome)
                 val baselineHits = connectHits.get()
                 assertTrue(baselineHits >= 1, "Expected at least one CONNECT attempt")
-                observedProxyAuth.get()?.let { authHeader ->
-                    assertEquals(expectedWrongAuth, authHeader, "Expected Proxy-Authorization to match configured credentials")
-                }
+                assertEquals(
+                    expectedWrongAuth,
+                    observedProxyAuth.get(),
+                    "Expected Proxy-Authorization to match configured credentials on HTTPS CONNECT",
+                )
 
                 // With retryCount = 3, our retry loop must perform zero retries (same CONNECT count as retryCount = 0).
                 connectHits.set(0)
@@ -3092,6 +3176,555 @@ class JdkHttpSdkmanApiClientTest {
             } finally {
                 proxySocket.close()
                 executor.shutdownNow()
+            }
+        }
+
+    @Test
+    fun tunnelsAuthenticatedHttpsConnectWithBasicProxyAuthWithoutForwardingToOrigin() =
+        runBlocking {
+            val expectedProxyAuth =
+                "Basic " + Base64.getEncoder().encodeToString("alice:s3cr3t".toByteArray(StandardCharsets.UTF_8))
+            val tlsFixture = createLoopbackTlsFixture()
+            val connectHits = AtomicInteger(0)
+            val observedConnectProxyAuth = AtomicReference<String?>(null)
+            val originHits = AtomicInteger(0)
+            val observedOriginProxyAuth = AtomicReference<String?>("UNSET")
+            val observedOriginAuth = AtomicReference<String?>("UNSET")
+
+            val proxySocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+            val proxyExecutor = Executors.newCachedThreadPool()
+            val proxyRunning = CompletableDeferred<Unit>()
+
+            try {
+                withMockHttpsServer(
+                    sslContext = tlsFixture.serverSslContext,
+                    handler = { exchange ->
+                        originHits.incrementAndGet()
+                        observedOriginProxyAuth.set(exchange.requestHeaders.getFirst("Proxy-Authorization"))
+                        observedOriginAuth.set(exchange.requestHeaders.getFirst("Authorization"))
+                        respondText(exchange, 200, "000000000000000000000000")
+                    },
+                ) { httpsBaseUrl ->
+                    val originPort = URI.create(httpsBaseUrl).port
+                    proxyExecutor.execute {
+                        proxyRunning.complete(Unit)
+                        while (!proxySocket.isClosed) {
+                            val clientConn =
+                                try {
+                                    proxySocket.accept()
+                                } catch (_: Exception) {
+                                    break
+                                }
+                            proxyExecutor.execute {
+                                clientConn.use { conn ->
+                                    val (requestLine, headers) = readHttpRequestLineAndHeaderMap(conn.getInputStream())
+                                    if (!requestLine.startsWith("CONNECT ")) {
+                                        val bad = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        conn.getOutputStream().write(bad.toByteArray(StandardCharsets.UTF_8))
+                                        conn.getOutputStream().flush()
+                                        return@use
+                                    }
+                                    connectHits.incrementAndGet()
+                                    val auth = headers["proxy-authorization"]
+                                    if (auth != expectedProxyAuth) {
+                                        val challenge =
+                                            "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                                                "Proxy-Authenticate: Basic realm=\"zephyr-tunnel-test\"\r\n" +
+                                                "Content-Length: 0\r\n" +
+                                                "Connection: close\r\n\r\n"
+                                        conn.getOutputStream().write(challenge.toByteArray(StandardCharsets.UTF_8))
+                                        conn.getOutputStream().flush()
+                                        return@use
+                                    }
+                                    observedConnectProxyAuth.set(auth)
+                                    Socket("127.0.0.1", originPort).use { upstream ->
+                                        conn
+                                            .getOutputStream()
+                                            .write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                                        conn.getOutputStream().flush()
+                                        val upstreamToClient =
+                                            proxyExecutor.submit {
+                                                runCatching {
+                                                    upstream.getInputStream().copyTo(conn.getOutputStream())
+                                                    conn.shutdownOutput()
+                                                }
+                                            }
+                                        runCatching {
+                                            conn.getInputStream().copyTo(upstream.getOutputStream())
+                                            upstream.shutdownOutput()
+                                        }
+                                        runCatching { upstreamToClient.get(5, TimeUnit.SECONDS) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    proxyRunning.await()
+                    val proxyPort = proxySocket.localPort
+                    val client =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$httpsBaseUrl/2",
+                            brokerApiBase = "$httpsBaseUrl/2/broker",
+                            proxyEnvironmentProvider =
+                                ProxyEnvironmentProvider {
+                                    mapOf("HTTPS_PROXY" to "http://alice:s3cr3t@127.0.0.1:$proxyPort")
+                                },
+                            sslContext = tlsFixture.clientSslContext,
+                        )
+
+                    val health = client.probeHealth(SdkmanConfig.Default, 5.seconds)
+                    assertEquals(ConnectivityRouteKind.Proxy, health.route)
+                    assertEquals(ConnectivityOutcome.Online, health.outcome)
+                    assertEquals(
+                        expectedProxyAuth,
+                        observedConnectProxyAuth.get(),
+                        "Expected Proxy-Authorization: Basic on HTTPS CONNECT",
+                    )
+                    assertTrue(connectHits.get() >= 2, "Expected 407 challenge followed by authenticated CONNECT tunnel")
+                    assertEquals(1, originHits.get(), "Expected tunneled HTTPS origin to receive exactly one request")
+                    assertNull(
+                        observedOriginProxyAuth.get(),
+                        "Proxy-Authorization must never be forwarded to the tunneled HTTPS origin",
+                    )
+                    assertNull(
+                        observedOriginAuth.get(),
+                        "Origin must not receive unexpected Authorization header",
+                    )
+                }
+            } finally {
+                proxySocket.close()
+                proxyExecutor.shutdownNow()
+            }
+        }
+
+    @Test
+    fun classifiesProxiedAndNoProxyBypassedOrigin401AsServiceWithZeroRetries() =
+        runBlocking {
+            val expectedProxyAuth =
+                "Basic " + Base64.getEncoder().encodeToString("alice:s3cr3t".toByteArray(StandardCharsets.UTF_8))
+            val proxyHits = AtomicInteger(0)
+            val originHits = AtomicInteger(0)
+            val observedProxyAuth = AtomicReference<String?>(null)
+            val observedOriginProxyAuth = AtomicReference<String?>("UNSET")
+
+            // Direct unit check for ScopedProxyAuthenticator per-hop rejection tracking.
+            val trackedProxy =
+                JdkHttpSdkmanApiClient.ResolvedProxy(
+                    host = "127.0.0.1",
+                    port = 8080,
+                    username = "alice",
+                    password = "s3cr3t".toCharArray(),
+                    noProxyHosts = emptySet(),
+                )
+            val authenticator = JdkHttpSdkmanApiClient.ScopedProxyAuthenticator(trackedProxy)
+            assertEquals(emptySet(), authenticator.rejectedRequestorTypes())
+            assertNull(
+                authenticator.requestPasswordAuthenticationInstance(
+                    "127.0.0.1",
+                    null,
+                    8080,
+                    "http",
+                    "origin",
+                    "Basic",
+                    null,
+                    Authenticator.RequestorType.SERVER,
+                ),
+            )
+            assertEquals(setOf(Authenticator.RequestorType.SERVER), authenticator.rejectedRequestorTypes())
+            authenticator.clearRejectedRequestors()
+            assertEquals(emptySet(), authenticator.rejectedRequestorTypes())
+            assertNull(
+                authenticator.requestPasswordAuthenticationInstance(
+                    "127.0.0.1",
+                    null,
+                    9999,
+                    "http",
+                    "proxy",
+                    "Basic",
+                    null,
+                    Authenticator.RequestorType.PROXY,
+                ),
+            )
+            assertEquals(setOf(Authenticator.RequestorType.PROXY), authenticator.rejectedRequestorTypes())
+            trackedProxy.wipePassword()
+
+            withMockServer({ exchange ->
+                originHits.incrementAndGet()
+                observedOriginProxyAuth.set(exchange.requestHeaders.getFirst("Proxy-Authorization"))
+                exchange.responseHeaders.add("WWW-Authenticate", "Basic realm=\"origin-realm\"")
+                respondText(exchange, 401, "Origin Unauthorized")
+            }) { originBase ->
+                withMockServer({ exchange ->
+                    proxyHits.incrementAndGet()
+                    val proxyAuth = exchange.requestHeaders.getFirst("Proxy-Authorization")
+                    if (proxyAuth != expectedProxyAuth) {
+                        exchange.responseHeaders.add("Proxy-Authenticate", "Basic realm=\"proxy-realm\"")
+                        respondText(exchange, 407, "Proxy Auth Required")
+                    } else {
+                        observedProxyAuth.set(proxyAuth)
+                        // Simulate authenticated proxy forwarding the request to origin, which returns 401.
+                        originHits.incrementAndGet()
+                        observedOriginProxyAuth.set(null)
+                        exchange.responseHeaders.add("WWW-Authenticate", "Basic realm=\"origin-realm\"")
+                        respondText(exchange, 401, "Origin Unauthorized")
+                    }
+                }) { proxyBase ->
+                    val proxyPort = URI.create(proxyBase).port
+                    val retryConfig = SdkmanConfig(retryCount = 3, retryMaxTimeSeconds = 10)
+
+                    // 1. Proxied route with origin 401 -> Proxy route + ConnectivityOutcome.Service with zero retries.
+                    val proxiedClient =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$originBase/2",
+                            brokerApiBase = "$originBase/2/broker",
+                            proxyEnvironmentProvider =
+                                ProxyEnvironmentProvider {
+                                    mapOf("HTTP_PROXY" to "http://alice:s3cr3t@127.0.0.1:$proxyPort")
+                                },
+                        )
+                    val proxiedHealth = proxiedClient.probeHealth(retryConfig, 5.seconds)
+                    assertEquals(ConnectivityRouteKind.Proxy, proxiedHealth.route)
+                    assertEquals(ConnectivityOutcome.Service, proxiedHealth.outcome)
+                    assertEquals(expectedProxyAuth, observedProxyAuth.get())
+                    assertEquals(1, originHits.get(), "Proxied origin 401 must perform zero retries on probeHealth")
+
+                    originHits.set(0)
+                    val proxiedApiError =
+                        assertFailsWith<SdkmanApiException> {
+                            proxiedClient.fetchCandidateIds(retryConfig, 5.seconds)
+                        }
+                    assertEquals(401, proxiedApiError.statusCode)
+                    assertEquals(1, originHits.get(), "Proxied origin 401 must perform zero retries on API calls")
+
+                    // 2. NO_PROXY-bypassed route with credentialed proxy configured and origin 401 -> Direct + Service, zero retries.
+                    originHits.set(0)
+                    val proxyHitsBeforeBypass = proxyHits.get()
+                    val bypassedClient =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$originBase/2",
+                            brokerApiBase = "$originBase/2/broker",
+                            proxyEnvironmentProvider =
+                                ProxyEnvironmentProvider {
+                                    mapOf(
+                                        "HTTP_PROXY" to "http://alice:s3cr3t@127.0.0.1:$proxyPort",
+                                        "NO_PROXY" to "127.0.0.1",
+                                    )
+                                },
+                        )
+                    val bypassedHealth = bypassedClient.probeHealth(retryConfig, 5.seconds)
+                    assertEquals(ConnectivityRouteKind.Direct, bypassedHealth.route)
+                    assertEquals(ConnectivityOutcome.Service, bypassedHealth.outcome)
+                    assertEquals(proxyHitsBeforeBypass, proxyHits.get(), "NO_PROXY bypass must not contact proxy")
+                    assertEquals(1, originHits.get(), "NO_PROXY-bypassed origin 401 must perform zero retries on probeHealth")
+                    assertNull(observedOriginProxyAuth.get())
+
+                    originHits.set(0)
+                    val bypassedApiError =
+                        assertFailsWith<SdkmanApiException> {
+                            bypassedClient.fetchCandidateIds(retryConfig, 5.seconds)
+                        }
+                    assertEquals(401, bypassedApiError.statusCode)
+                    assertEquals(1, originHits.get(), "NO_PROXY-bypassed origin 401 must perform zero retries on API calls")
+                }
+            }
+        }
+
+    @Test
+    fun rejectsSymlinkedAncestorMissingParentFileParentAndDirectoryDestinationBeforeNetwork() =
+        runBlocking {
+            val tmpDir = sdkmanTestDirectory("sdkman-http-dest-boundaries-")
+            val serverHits = AtomicInteger(0)
+            try {
+                withMockServer({ exchange ->
+                    serverHits.incrementAndGet()
+                    respondText(exchange, 200, "archive-bytes")
+                }) { baseUrl ->
+                    val client =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$baseUrl/2",
+                            brokerApiBase = "$baseUrl/2/broker",
+                        )
+                    val spec =
+                        BrokerDownloadSpec(
+                            candidate = "kotlin",
+                            version = "2.5.0",
+                            platform = SdkmanPlatform.LinuxX64,
+                            downloadUrl = "$baseUrl/ok.zip",
+                            archiveType = SdkmanArchiveType.Zip,
+                        )
+
+                    // 1. Symlinked intermediate ancestor directory (symlink-mid/real-sub/archive.zip).
+                    val outsideRoot = tmpDir.resolve("outside-root")
+                    val realSubDir = outsideRoot.resolve("real-sub")
+                    Files.createDirectories(realSubDir)
+                    val symlinkMid = tmpDir.resolve("symlink-mid")
+                    Files.createSymbolicLink(symlinkMid, outsideRoot)
+                    assertFailsWith<SdkmanApiException> {
+                        client.downloadArtifact(
+                            spec,
+                            symlinkMid.resolve("real-sub").resolve("archive.zip"),
+                            SdkmanConfig.Default,
+                            5.seconds,
+                        )
+                    }
+                    assertFalse(Files.exists(realSubDir.resolve("archive.zip")))
+
+                    // 2. Missing parent directory.
+                    assertFailsWith<SdkmanApiException> {
+                        client.downloadArtifact(
+                            spec,
+                            tmpDir.resolve("missing-parent").resolve("archive.zip"),
+                            SdkmanConfig.Default,
+                            5.seconds,
+                        )
+                    }
+
+                    // 3. Regular file used as parent path.
+                    val fileAsParent = tmpDir.resolve("regular-file")
+                    Files.writeString(fileAsParent, "not-a-directory")
+                    assertFailsWith<SdkmanApiException> {
+                        client.downloadArtifact(
+                            spec,
+                            fileAsParent.resolve("archive.zip"),
+                            SdkmanConfig.Default,
+                            5.seconds,
+                        )
+                    }
+
+                    // 4. Existing directory used as destination path.
+                    val existingDir = tmpDir.resolve("existing-dir")
+                    Files.createDirectories(existingDir)
+                    assertFailsWith<SdkmanApiException> {
+                        client.downloadArtifact(spec, existingDir, SdkmanConfig.Default, 5.seconds)
+                    }
+
+                    assertEquals(0, serverHits.get(), "All invalid download destinations must fail before any HTTP request")
+                }
+            } finally {
+                tmpDir.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun ignoresHostTldArchiveSuffixesAndHandlesUnencodedPathsInUrlFilenameHint() {
+        val ignoredHostTldAndDirectoryUrls =
+            listOf(
+                "https://downloads.zip",
+                "https://downloads.zip/",
+                "https://downloads.zip?file=artifact.zip",
+                "https://downloads.zip#artifact.zip",
+                "https://mirror.xz",
+                "https://mirror.xz/",
+                "https://downloads.zip/releases/folder.zip/",
+                "https://mirror.xz/releases/folder.tar.gz/",
+                "https://bad host.zip",
+                "mailto:user@downloads.zip",
+            )
+        ignoredHostTldAndDirectoryUrls.forEach { url ->
+            assertEquals(
+                SdkmanArchiveType.Unknown,
+                SdkmanArchiveType.fromHeaderOrUrl(headerValue = null, url = url),
+                "Host TLD or directory URL must not match archive extension: $url",
+            )
+        }
+
+        assertEquals(
+            SdkmanArchiveType.TarGz,
+            SdkmanArchiveType.fromHeaderOrUrl(
+                headerValue = null,
+                url = "https://downloads.zip/releases/kotlin-2.5.0.tar.gz?sig=abc",
+            ),
+        )
+        assertEquals(
+            SdkmanArchiveType.Zip,
+            SdkmanArchiveType.fromHeaderOrUrl(
+                headerValue = null,
+                url = "https://mirror.xz/releases/jdk-21.zip#frag",
+            ),
+        )
+        assertEquals(
+            SdkmanArchiveType.Zip,
+            SdkmanArchiveType.fromHeaderOrUrl(
+                headerValue = null,
+                url = "https://downloads.zip/releases/jdk 21.zip?sig=1",
+            ),
+        )
+    }
+
+    @Test
+    fun rejectsNonHttpsProductionBaseUrlsBeforeProxyLookupOrHttpClientAllocation() =
+        runBlocking {
+            val providerCalls = AtomicInteger(0)
+            val client =
+                JdkHttpSdkmanApiClient(
+                    candidatesApiBase = "http://api.sdkman.io/2",
+                    brokerApiBase = "http://api.sdkman.io/2/broker",
+                    proxyEnvironmentProvider =
+                        ProxyEnvironmentProvider {
+                            providerCalls.incrementAndGet()
+                            throw AssertionError("proxyEnvironmentProvider must not be invoked for invalid non-HTTPS production URLs")
+                        },
+                )
+
+            val health = client.probeHealth(SdkmanConfig.Default, 5.seconds)
+            assertEquals(ConnectivityRouteKind.Direct, health.route)
+            assertEquals(ConnectivityOutcome.Service, health.outcome)
+
+            assertFailsWith<SdkmanApiException> {
+                client.fetchCandidateIds(SdkmanConfig.Default, 5.seconds)
+            }
+            assertFailsWith<SdkmanApiException> {
+                client.fetchCandidatesCatalogRaw(SdkmanConfig.Default, 5.seconds)
+            }
+            assertFailsWith<SdkmanApiException> {
+                client.fetchDefaultVersion("java", SdkmanConfig.Default, 5.seconds)
+            }
+            assertFailsWith<SdkmanApiException> {
+                client.validateVersion("java", "21.0.5-tem", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+            }
+            assertFailsWith<SdkmanApiException> {
+                client.fetchAllVersions("java", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+            }
+            assertFailsWith<SdkmanApiException> {
+                client.fetchVersionsListRaw(
+                    candidate = "java",
+                    platform = SdkmanPlatform.LinuxX64,
+                    current = null,
+                    installed = emptyList(),
+                    config = SdkmanConfig.Default,
+                    timeout = 5.seconds,
+                )
+            }
+            assertFailsWith<SdkmanApiException> {
+                client.resolveBrokerDownload("java", "21.0.5-tem", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+            }
+            assertEquals(0, providerCalls.get(), "Non-HTTPS production endpoints must fail closed before proxy environment lookup")
+        }
+
+    @Test
+    fun fallsBackFromMissingOrBlankBrokerArchiveHeaderRejectsMalformedProxyUserinfoAndHostlessRedirects() =
+        runBlocking {
+            // 1. Malformed percent-encoding in proxy userinfo (%ZZ and truncated %2 in username and password).
+            listOf(
+                "http://alice%ZZ:s3cr3t@proxy.corp.example:8080",
+                "http://alice%2:s3cr3t@proxy.corp.example:8080",
+                "http://alice:s3cr3t%ZZ@proxy.corp.example:8080",
+                "http://alice:s3cr3t%2@proxy.corp.example:8080",
+            ).forEach { rawProxy ->
+                val error =
+                    assertFailsWith<SdkmanApiException>("Expected malformed percent-encoding rejection for $rawProxy") {
+                        JdkHttpSdkmanApiClient.resolveProxy(mapOf("HTTPS_PROXY" to rawProxy))
+                    }
+                val combined = causeChainMessages(error)
+                assertFalse("s3cr3t" in combined, "Proxy error leaked password for $rawProxy: $combined")
+                assertFalse("alice" in combined, "Proxy error leaked username for $rawProxy: $combined")
+                assertFalse(rawProxy in combined, "Proxy error echoed raw URL for $rawProxy: $combined")
+            }
+
+            // 2. Missing/blank X-Sdkman-ArchiveType broker fallback + hostless redirect URI -> UnsafeRedirect.
+            val tmpDir = sdkmanTestDirectory("sdkman-http-fallback-hostless-")
+            try {
+                withMockServer({ exchange ->
+                    when (exchange.requestURI.rawPath) {
+                        "/2/broker/download/java/21.0.5-tem/linuxx64" -> {
+                            exchange.responseHeaders.add("Location", "/cdn/hop1/artifact")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        "/cdn/hop1/artifact" -> {
+                            exchange.responseHeaders.add("Location", "/cdn/final/jdk-21.0.5-tem.tar.gz?sig=secret")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        "/cdn/final/jdk-21.0.5-tem.tar.gz" -> {
+                            respondText(exchange, 200, "tar-gz-bytes")
+                        }
+
+                        "/2/broker/download/kotlin/2.5.0/linuxx64" -> {
+                            exchange.responseHeaders.add("Location", "/cdn/extensionless-kotlin")
+                            exchange.responseHeaders.add("X-Sdkman-ArchiveType", "   ")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        "/cdn/extensionless-kotlin" -> {
+                            exchange.responseHeaders.add("Content-Disposition", "attachment; filename=\"kotlin-2.5.0.zip\"")
+                            respondText(exchange, 200, "zip-bytes")
+                        }
+
+                        "/redirect-hostless-https" -> {
+                            exchange.responseHeaders.add("Location", "https:///no-host/file.zip")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        "/redirect-hostless-file" -> {
+                            exchange.responseHeaders.add("Location", "file:///etc/passwd")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        else -> {
+                            respondText(exchange, 404, "")
+                        }
+                    }
+                }) { baseUrl ->
+                    val client =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$baseUrl/2",
+                            brokerApiBase = "$baseUrl/2/broker",
+                        )
+
+                    val missingHeaderSpec =
+                        client.resolveBrokerDownload("java", "21.0.5-tem", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                    assertEquals(SdkmanArchiveType.Unknown, missingHeaderSpec.archiveType)
+                    assertFalse(missingHeaderSpec.hasExplicitArchiveTypeHeader)
+                    val missingHeaderDl =
+                        client.downloadArtifact(
+                            missingHeaderSpec,
+                            tmpDir.resolve("missing-header.bin"),
+                            SdkmanConfig.Default,
+                            5.seconds,
+                        )
+                    assertEquals(SdkmanArchiveType.TarGz, missingHeaderDl.resolvedArchiveType)
+
+                    val blankHeaderSpec =
+                        client.resolveBrokerDownload("kotlin", "2.5.0", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                    assertEquals(SdkmanArchiveType.Unknown, blankHeaderSpec.archiveType)
+                    assertFalse(blankHeaderSpec.hasExplicitArchiveTypeHeader)
+                    val blankHeaderDl =
+                        client.downloadArtifact(
+                            blankHeaderSpec,
+                            tmpDir.resolve("blank-header.bin"),
+                            SdkmanConfig.Default,
+                            5.seconds,
+                        )
+                    assertEquals(SdkmanArchiveType.Zip, blankHeaderDl.resolvedArchiveType)
+
+                    listOf("$baseUrl/redirect-hostless-https", "$baseUrl/redirect-hostless-file").forEachIndexed { idx, url ->
+                        val hostlessError =
+                            assertFailsWith<SdkmanApiException>("Expected hostless redirect rejection for $url") {
+                                client.downloadArtifact(
+                                    missingHeaderSpec.copy(downloadUrl = url),
+                                    tmpDir.resolve("hostless-$idx.bin"),
+                                    SdkmanConfig.Default,
+                                    5.seconds,
+                                )
+                            }
+                        assertTrue(
+                            causeChainContains(hostlessError) {
+                                it is JdkHttpSdkmanApiClient.ServiceRejectionCause &&
+                                    it.reason == JdkHttpSdkmanApiClient.ServiceRejectionCause.Reason.UnsafeRedirect
+                            },
+                            "Expected UnsafeRedirect cause for hostless redirect $url, got: ${causeChainSummary(hostlessError)}",
+                        )
+                    }
+                }
+            } finally {
+                tmpDir.toFile().deleteRecursively()
             }
         }
 
@@ -3160,11 +3793,11 @@ class JdkHttpSdkmanApiClientTest {
     }
 
     private suspend fun withMockHttpsServer(
+        sslContext: SSLContext = createLoopbackTlsFixture().serverSslContext,
         onTlsConfigure: () -> Unit = {},
         handler: (HttpExchange) -> Unit,
         block: suspend (String) -> Unit,
     ) {
-        val sslContext = createSelfSignedLoopbackSslContext()
         val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val executor = Executors.newCachedThreadPool()
         server.executor = executor
@@ -3185,7 +3818,12 @@ class JdkHttpSdkmanApiClientTest {
         }
     }
 
-    private fun createSelfSignedLoopbackSslContext(): SSLContext {
+    private data class LoopbackTlsFixture(
+        val serverSslContext: SSLContext,
+        val clientSslContext: SSLContext,
+    )
+
+    private fun createLoopbackTlsFixture(): LoopbackTlsFixture {
         val keyPair =
             KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
         val sha256WithRsaOid =
@@ -3239,9 +3877,28 @@ class JdkHttpSdkmanApiClientTest {
             KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
                 init(keyStore, password)
             }
-        return SSLContext.getInstance("TLS").apply {
-            init(kmf.keyManagers, null, null)
-        }
+        val serverSslContext =
+            SSLContext.getInstance("TLS").apply {
+                init(kmf.keyManagers, null, null)
+            }
+
+        val trustStore =
+            KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+                setCertificateEntry("loopback", cert)
+            }
+        val tmf =
+            TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(trustStore)
+            }
+        val clientSslContext =
+            SSLContext.getInstance("TLS").apply {
+                init(null, tmf.trustManagers, null)
+            }
+        return LoopbackTlsFixture(
+            serverSslContext = serverSslContext,
+            clientSslContext = clientSslContext,
+        )
     }
 
     private fun derSequence(vararg elements: ByteArray): ByteArray {

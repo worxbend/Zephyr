@@ -21,13 +21,13 @@ internal class JvmProjectToolchainService(
     override suspend fun chooseAndRead(): SdkmanRcDocument? =
         withContext(Dispatchers.IO) {
             val path = chooseSdkmanRcPath() ?: return@withContext null
-            readWorkspace(referenceFor(path)).sdkmanRc
+            readValidatedWorkspace(path).sdkmanRc
         }
 
     override suspend fun chooseWorkspace(): ProjectWorkspaceDocument? =
         withContext(Dispatchers.IO) {
             val path = chooseSdkmanRcPath() ?: return@withContext null
-            readWorkspace(referenceFor(path))
+            readValidatedWorkspace(path)
         }
 
     override suspend fun readWorkspace(reference: ProjectWorkspaceReference): ProjectWorkspaceDocument =
@@ -39,13 +39,17 @@ internal class JvmProjectToolchainService(
                     throw IllegalArgumentException("Project workspace path is not a valid filesystem path.", failure)
                 }
             val path = runInterruptibleStorageIo { validateWorkspacePath(rawPath) }
-            val content = files.readInterruptible(path)
-            ProjectWorkspaceDocument(
-                reference = referenceForValidatedPath(path),
-                projectDirectory = requireNotNull(path.parent).toString(),
-                sdkmanRc = parseSdkmanRc(path.fileName.toString(), content),
-            )
+            readValidatedWorkspace(path)
         }
+
+    private suspend fun readValidatedWorkspace(path: Path): ProjectWorkspaceDocument {
+        val content = files.readInterruptible(path)
+        return ProjectWorkspaceDocument(
+            reference = referenceForValidatedPath(path),
+            projectDirectory = requireNotNull(path.parent).toString(),
+            sdkmanRc = parseSdkmanRc(path.fileName.toString(), content),
+        )
+    }
 
     override suspend fun chooseAndWrite(targets: List<InstallTarget>): SdkmanRcExportResult? =
         withContext(Dispatchers.IO) {
@@ -68,8 +72,6 @@ internal class JvmProjectToolchainService(
 
 actual fun createProjectToolchainService(): ProjectToolchainService = JvmProjectToolchainService()
 
-private fun referenceFor(path: Path): ProjectWorkspaceReference = referenceForValidatedPath(validateWorkspacePath(path))
-
 private fun referenceForValidatedPath(validated: Path): ProjectWorkspaceReference {
     val projectName =
         validated.parent
@@ -91,15 +93,32 @@ internal fun validateWorkspacePath(input: Path): Path {
     require(normalized.fileName?.toString() == ".sdkmanrc") {
         "Choose a file named .sdkmanrc."
     }
-    var current = requireNotNull(normalized.root)
-    normalized.forEach { segment ->
-        current = current.resolve(segment)
-        require(!Files.isSymbolicLink(current)) {
-            "Project workspace paths cannot contain symbolic links."
+    val projectDirectory =
+        requireNotNull(normalized.parent) {
+            "Project workspace path must have a parent directory."
         }
+    require(!Files.isSymbolicLink(projectDirectory)) {
+        "Project directory cannot be a symbolic link."
+    }
+    require(Files.isDirectory(projectDirectory, LinkOption.NOFOLLOW_LINKS)) {
+        "The selected project directory does not exist."
+    }
+    require(!Files.isSymbolicLink(normalized)) {
+        "The selected .sdkmanrc cannot be a symbolic link."
     }
     require(Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
         "The selected .sdkmanrc is not a regular file."
     }
-    return normalized.toRealPath(LinkOption.NOFOLLOW_LINKS)
+    val canonicalDirectory = projectDirectory.toRealPath()
+    require(!Files.isSymbolicLink(canonicalDirectory) && Files.isDirectory(canonicalDirectory, LinkOption.NOFOLLOW_LINKS)) {
+        "The selected project directory is not a valid directory."
+    }
+    val canonicalSdkmanRc = canonicalDirectory.resolve(normalized.fileName)
+    require(!Files.isSymbolicLink(canonicalSdkmanRc)) {
+        "The selected .sdkmanrc cannot be a symbolic link."
+    }
+    require(Files.isRegularFile(canonicalSdkmanRc, LinkOption.NOFOLLOW_LINKS)) {
+        "The selected .sdkmanrc is not a regular file."
+    }
+    return canonicalSdkmanRc
 }

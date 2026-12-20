@@ -459,4 +459,58 @@ class SettingsPresenterTest {
             assertEquals("memory-home", presenter.state.value.customSdkmanHome)
             presenter.close()
         }
+
+    @Test
+    fun cancelledLoadAndReloadProxyThrowingNonCancellationExceptionPublishNoFailureState() =
+        runTest {
+            val ports = MemoryRouteServices()
+            var loadPresenter: SettingsPresenter? = null
+            ports.proxyLoad = {
+                loadPresenter?.close()
+                throw IllegalStateException("Keyring socket closed")
+            }
+            loadPresenter = SettingsPresenter(ports.proxy, ports.sdkmanHome, ports.preferences, backgroundScope)
+            runCurrent()
+            assertFalse(loadPresenter.state.value.busy)
+            assertFalse(loadPresenter.state.value.loading)
+            assertFalse(loadPresenter.state.value.loaded)
+            assertEquals(null, loadPresenter.state.value.loadError)
+
+            var reloadPresenter: SettingsPresenter? = null
+            var loadCount = 0
+            val proxyService =
+                object : ProxyConfigurationService {
+                    override suspend fun load(): ProxyConfiguration {
+                        loadCount++
+                        if (loadCount == 1) {
+                            return ProxyConfiguration(
+                                enabled = true,
+                                host = "proxy.example",
+                                port = 8080,
+                                hasStoredPassword = true,
+                                credentialStatus = ProxyCredentialStatus.Found,
+                            )
+                        }
+                        reloadPresenter?.close()
+                        throw IllegalStateException("Reload aborted after close")
+                    }
+
+                    override suspend fun save(
+                        configuration: ProxyConfiguration,
+                        newPassword: String?,
+                    ) = ProxySaveResult(success = true, message = "Proxy settings saved.")
+
+                    override suspend fun clearPassword() = ProxySaveResult(success = true, message = "Password cleared.")
+                }
+            reloadPresenter = SettingsPresenter(proxyService, ports.sdkmanHome, ports.preferences, backgroundScope)
+            runCurrent()
+            reloadPresenter.saveProxy("secret")
+            runCurrent()
+
+            assertFalse(reloadPresenter.state.value.busy)
+            assertEquals("Proxy settings saved.", reloadPresenter.state.value.proxyMessage)
+            assertFalse(reloadPresenter.state.value.proxyMessageIsError)
+            assertTrue(reloadPresenter.state.value.proxy.hasStoredPassword)
+            assertEquals(ProxyCredentialStatus.Found, reloadPresenter.state.value.proxy.credentialStatus)
+        }
 }

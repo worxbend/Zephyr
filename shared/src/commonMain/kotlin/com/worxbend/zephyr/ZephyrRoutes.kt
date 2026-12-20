@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,10 +31,12 @@ import com.worxbend.zephyr.features.toolchains.ProjectToolchainImportScreen
 import com.worxbend.zephyr.features.toolchains.ProjectWorkspacesScreen
 import com.worxbend.zephyr.features.toolchains.ToolchainProfilesScreen
 import com.worxbend.zephyr.settings.AppSettings
+import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.reviewDueLocalOnly
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 internal fun Content(
@@ -43,7 +46,8 @@ internal fun Content(
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
     onClean: (String, List<String>) -> Unit,
     onUninstall: (String, String) -> Unit,
-    settingsSaveStatus: com.worxbend.zephyr.settings.SettingsSaveStatus? = null,
+    settingsSaveStatus: SettingsSaveStatus? = null,
+    settingsSaveStatusFlow: StateFlow<SettingsSaveStatus>? = null,
     onRetrySettingsSave: () -> Unit = {},
 ) {
     val metrics = LocalZephyrMetrics.current
@@ -225,7 +229,13 @@ internal fun Content(
                 }
 
                 ZephyrRoute.Settings -> {
-                    SettingsScreen(settings, onSettingsChange, settingsSaveStatus, onRetrySettingsSave)
+                    SettingsRouteContent(
+                        settings = settings,
+                        onSettingsChange = onSettingsChange,
+                        settingsSaveStatus = settingsSaveStatus,
+                        settingsSaveStatusFlow = settingsSaveStatusFlow,
+                        onRetrySettingsSave = onRetrySettingsSave,
+                    )
                 }
 
                 ZephyrRoute.About -> {
@@ -256,6 +266,18 @@ internal fun Content(
             }
         }
     }
+}
+
+@Composable
+private fun SettingsRouteContent(
+    settings: AppSettings,
+    onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
+    settingsSaveStatus: SettingsSaveStatus?,
+    settingsSaveStatusFlow: StateFlow<SettingsSaveStatus>?,
+    onRetrySettingsSave: () -> Unit,
+) {
+    val resolvedSaveStatus = settingsSaveStatusFlow?.collectAsState()?.value ?: settingsSaveStatus
+    SettingsScreen(settings, onSettingsChange, resolvedSaveStatus, onRetrySettingsSave)
 }
 
 internal fun ZephyrUiState.Ready.catalogFreshnessDescription(): String =

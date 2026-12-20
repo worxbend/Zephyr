@@ -59,6 +59,9 @@ internal class JvmTerminalLauncher(
         val normalizedSdkmanHome =
             normalizeAbsoluteSdkmanHome(sdkmanHome)
                 ?: return TerminalLaunchResult(false, "SDKMAN home directory must be an absolute path.")
+        if (':' in normalizedSdkmanHome) {
+            return TerminalLaunchResult(false, "SDKMAN home directory cannot contain colons (':').")
+        }
         sdkmanHomeValidator(normalizedSdkmanHome)?.let { violation ->
             ZephyrLogger.warn("Refusing to launch activated terminal for unsafe SDKMAN installation.")
             return TerminalLaunchResult(false, violation)
@@ -109,6 +112,9 @@ internal class JvmTerminalLauncher(
         val normalizedSdkmanHome =
             normalizeAbsoluteSdkmanHome(sdkmanHome)
                 ?: return TerminalLaunchResult(false, "SDKMAN home directory must be an absolute path.")
+        if (':' in normalizedSdkmanHome) {
+            return TerminalLaunchResult(false, "SDKMAN home directory cannot contain colons (':').")
+        }
         sdkmanHomeValidator(normalizedSdkmanHome)?.let { violation ->
             ZephyrLogger.warn("Refusing to launch project terminal for unsafe SDKMAN installation.")
             return TerminalLaunchResult(false, violation)
@@ -198,6 +204,9 @@ export SDKMAN_DIR="${'$'}ZEPHYR_SDKMAN_DIR"
 case "${'$'}SDKMAN_DIR" in
   /*) ;;
   *) exit 1 ;;
+esac
+case "${'$'}SDKMAN_DIR" in
+  *:*) exit 1 ;;
 esac
 [ -n "${'$'}SDKMAN_DIR" ] && [ ! -L "${'$'}SDKMAN_DIR" ] && [ -d "${'$'}SDKMAN_DIR" ] || exit 1
 export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
@@ -320,13 +329,13 @@ private fun safeWorkingDirectory(value: String): File? =
         val raw = Path.of(value)
         require(raw.isAbsolute) { "Project working directory must be an absolute path." }
         val path = raw.normalize()
-        var current = requireNotNull(path.root)
-        path.forEach { segment ->
-            current = current.resolve(segment)
-            require(!Files.isSymbolicLink(current))
+        require(!Files.isSymbolicLink(path)) { "Project working directory cannot be a symbolic link." }
+        require(Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) { "Project working directory is not a directory." }
+        val canonicalDirectory = path.toRealPath()
+        require(!Files.isSymbolicLink(canonicalDirectory) && Files.isDirectory(canonicalDirectory, LinkOption.NOFOLLOW_LINKS)) {
+            "Project working directory is not a valid directory."
         }
-        require(Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS))
-        path.toRealPath(LinkOption.NOFOLLOW_LINKS).toFile()
+        canonicalDirectory.toFile()
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {

@@ -18,7 +18,12 @@ enum class LocalOnlyCandidateScanStatus {
 data class LocalOnlyScanFailure(
     val candidate: String,
     val message: String,
-)
+) {
+    init {
+        require(candidate.isNotBlank()) { "Scan failure candidate must not be blank." }
+        require(message.isNotBlank()) { "Scan failure message must not be blank." }
+    }
+}
 
 data class LocalOnlyCandidateScanProgress(
     val candidate: String,
@@ -46,6 +51,15 @@ data class LocalOnlyScanProgress(
     val candidates: List<LocalOnlyCandidateScanProgress>,
     val running: Boolean,
 ) {
+    init {
+        require(candidates.distinctBy(LocalOnlyCandidateScanProgress::candidate).size == candidates.size) {
+            "Local-only scan progress candidates must be unique."
+        }
+        require(running || candidates.none { it.status == LocalOnlyCandidateScanStatus.Active }) {
+            "Completed local-only scan progress cannot contain active candidates."
+        }
+    }
+
     val total: Int get() = candidates.size
     val completed: Int
         get() =

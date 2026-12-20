@@ -37,14 +37,15 @@ migration from a renamed directory.
 
 `tools/architecture_check.py` scans **all production `commonMain` Kotlin files**
 and **all production `jvmMain` Kotlin files** (enforcing `PACKAGE_DIRECTORY`
-across all of `jvmMain`, and enforcing `SDKMAN_CORE_NATIVE` on every Kotlin file
-under `shared/src/jvmMain/kotlin/com/worxbend/zephyr/sdkman` as well as any
-`jvmMain` file declaring `com.worxbend.zephyr.sdkman` or a subpackage),
-including newly added files. It fails closed with exit status `2` if either
-`commonMain` or `jvmMain/sdkman` (`SDKMAN_CORE`) is missing or contains zero
-Kotlin files. Tests, desktop composition, and non-SDKMAN JVM adapters remain
-outside `commonMain` platform restrictions so adapters and composition can use
-platform APIs.
+and `JVM_DEPENDENCY` across all of `jvmMain`, and enforcing `SDKMAN_CORE_NATIVE`
+on every Kotlin file under `shared/src/jvmMain/kotlin/com/worxbend/zephyr/sdkman`
+as well as any `jvmMain` file declaring `com.worxbend.zephyr.sdkman` or a
+subpackage), including newly added files. It fails closed with exit status `2`
+if either `commonMain` or `jvmMain/sdkman` (`SDKMAN_CORE`) is missing or
+contains zero Kotlin files. Tests, desktop composition, and non-SDKMAN JVM
+adapters remain outside `commonMain` platform restrictions so adapters and
+composition can use platform APIs (while `jvmMain` still enforces its own
+inward-dependency and nonvisual rules below).
 
 - `COMMON_PLATFORM`: prohibit Java/JVM, Swing, Android, platform Kotlin helpers,
   Commons Exec, Okio and coroutine Swing imports/references. Fully qualified Java
@@ -75,6 +76,19 @@ platform APIs.
   `sdkman`/`storage` packages; depend on common service ports instead.
 - `COMMON_LIFECYCLE`: common code cannot directly use process/thread APIs or
   `GlobalScope`; lifecycle ownership must be explicit.
+- `JVM_DEPENDENCY`: every `jvmMain` file enforces inward-dependency and
+  nonvisual boundaries without suppression baselines or per-file exemptions.
+  All `jvmMain` files reject UI/Compose/lifecycle/generated-resource prefixes
+  (`androidx.compose`, `org.jetbrains.compose`,
+  `zephyr.shared.generated.resources`, `androidx.lifecycle`,
+  `androidx.savedstate`, `androidx.navigationevent`; `okio` remains permitted
+  in `jvmMain`) and outward project packages (`com.worxbend.zephyr.features`,
+  `.viewmodel`, `.runtime`, `.application`, `.actions`) in imports (including
+  aliased and wildcard imports) and qualified references. In addition, every
+  file under `jvmMain/sdkman` or `jvmMain/storage` (or declaring
+  `com.worxbend.zephyr.sdkman`, `com.worxbend.zephyr.storage`, or a subpackage)
+  rejects `javax.swing` and `java.awt` imports and references, keeping Swing
+  and AWT confined to desktop adapter code under `jvmMain/data`.
 - `SDKMAN_CORE_NATIVE`: every file under `jvmMain/sdkman` (`SDKMAN_CORE`) or
   declaring `com.worxbend.zephyr.sdkman` rejects `ProcessBuilder`, `Process`,
   `ProcessHandle`, `Runtime`, external/desktop process prefixes
@@ -96,9 +110,9 @@ platform APIs.
   `jvmMain/kotlin`. A missing header is the default package and is reported.
   No file is exempt.
 
-Both the declared package and directory determine core and `sdkman` scopes, and
-`PACKAGE_DIRECTORY` requires them to agree, so moving the file or renaming its
-package alone does not bypass these rules.
+Both the declared package and directory determine core, `sdkman`, and `storage`
+scopes, and `PACKAGE_DIRECTORY` requires them to agree, so moving the file or
+renaming its package alone does not bypass these rules.
 The checker lexes nested block/line comments, character literals, escaped/raw
 strings, backtick identifiers and executable `${…}`/`$name` interpolation;
 literal examples in comments/text do not become code dependencies (while string
@@ -295,11 +309,11 @@ shared/desktop test and coverage checks. Root `./gradlew check` JUnit XML
 reports **1,080 Kotlin/Compose tests in 95 suites** (`shared`: **353**
 `commonTest` tests in **48** suites and **710** `jvmTest` tests in **46**
 suites; `desktopApp`: **17** tests in **1** suite), with zero failures, errors,
-or skips. The architecture checker has **54 passing synthetic tests** and scans
+or skips. The architecture checker has **58 passing synthetic tests** and scans
 **108 production `commonMain` Kotlin files** and **42 `jvmMain` Kotlin files**
 (including **14 `jvmMain/sdkman` Kotlin files**) with **0 violations**
 (alongside **10** dependency-audit tests and **23** site-builder tests in
-`tools/`, **87** Python tool tests total). Packaging contract suites separately
+`tools/`, **91** Python tool tests total). Packaging contract suites separately
 pass **84 tests** (**19** release, **20** Snap/store-listing, **22** AppImage,
 **23** Flatpak).
 

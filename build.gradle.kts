@@ -188,8 +188,11 @@ val siteBuilderTest =
             .withPathSensitivity(PathSensitivity.RELATIVE)
             .withPropertyName("testSources")
         inputs
-            .files(fileTree("site"))
-            .withPathSensitivity(PathSensitivity.RELATIVE)
+            .files(
+                "site/release.json",
+                "site/index.html",
+                fileTree("site/assets"),
+            ).withPathSensitivity(PathSensitivity.RELATIVE)
             .withPropertyName("siteSources")
         inputs
             .files(

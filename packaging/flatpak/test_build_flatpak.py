@@ -308,8 +308,35 @@ fi
         self.assertIn("--socket=x11", finish_args)
         self.assertIn("--share=ipc", finish_args)
         self.assertIn("--device=dri", finish_args)
+        self.assertIn("--talk-name=org.freedesktop.secrets", finish_args)
         self.assertNotIn("--socket=fallback-x11", finish_args)
         self.assertNotIn("--socket=wayland", finish_args)
+
+    def test_manifest_bundles_secret_tool_from_freedesktop_sdk(self):
+        manifest = Path(__file__).with_name("com.worxbend.zephyr.yml").read_text()
+        self.assertIn('runtime: org.freedesktop.Platform', manifest)
+        self.assertIn('runtime-version: "25.08"', manifest)
+        self.assertIn('sdk: org.freedesktop.Sdk', manifest)
+        build_commands = []
+        in_build_commands = False
+        for line in manifest.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped == "build-commands:":
+                in_build_commands = True
+                continue
+            if in_build_commands:
+                if line.startswith("      - "):
+                    build_commands.append(stripped[2:].strip())
+                else:
+                    break
+        self.assertIn("install -m 0755 flatpak-launcher /app/bin/zephyr", build_commands)
+        self.assertIn("install -m 0755 /usr/bin/secret-tool /app/bin/secret-tool", build_commands)
+        self.assertIn(
+            "install -m 0644 com.worxbend.zephyr.png /app/share/icons/hicolor/512x512/apps/com.worxbend.zephyr.png",
+            build_commands,
+        )
 
 
 if __name__ == "__main__":

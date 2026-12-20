@@ -10,9 +10,11 @@ import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.UpdateActivationTarget
 import com.worxbend.zephyr.domain.resumeTransaction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 class OperationRecoveryTest {
@@ -740,5 +742,68 @@ class OperationRecoveryTest {
             assertEquals(OperationStepStatus.Succeeded, reviewedSatisfied.steps.single().status)
             assertEquals(250L, reviewedSatisfied.steps.single().completedAtEpochMillis)
             assertNull(reviewedSatisfied.resumeTransaction())
+        }
+
+    @Test
+    fun throwingClockFallsBackToStartTimeAndPropagatesCancellation() =
+        runTest {
+            val transaction = SdkmanTransaction.Install("java", "21.0.5-tem")
+            val command = transaction.commands.single()
+            val runningEntry =
+                OperationJournalEntry(
+                    id = 320L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 1_250L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Running,
+                    steps = listOf(OperationStep(0, command, OperationStepStatus.Running)),
+                )
+
+            val satisfiedRestart =
+                OperationRecovery(
+                    verifier = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Satisfied)),
+                    clock = { throw IllegalStateException("clock unavailable") },
+                ).reconcileAfterRestart(runningEntry)
+            assertEquals(OperationStatus.Succeeded, satisfiedRestart.status)
+            assertEquals(1_250L, satisfiedRestart.completedAtEpochMillis)
+            assertEquals(OperationStepStatus.Succeeded, satisfiedRestart.steps.single().status)
+            assertEquals(1_250L, satisfiedRestart.steps.single().completedAtEpochMillis)
+
+            val unsatisfiedRestart =
+                OperationRecovery(
+                    verifier = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Unsatisfied)),
+                    clock = { throw IllegalStateException("clock unavailable") },
+                ).reconcileAfterRestart(runningEntry)
+            assertEquals(OperationStatus.Interrupted, unsatisfiedRestart.status)
+            assertEquals(1_250L, unsatisfiedRestart.completedAtEpochMillis)
+            assertEquals(OperationStepStatus.Interrupted, unsatisfiedRestart.steps.single().status)
+
+            val interruptedEntry =
+                OperationJournalEntry(
+                    id = 321L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 2_400L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Interrupted,
+                    outcome = "Interrupted.",
+                    steps = listOf(OperationStep(0, command, OperationStepStatus.Interrupted, "Interrupted.", null)),
+                )
+            val reviewedSatisfied =
+                OperationRecovery(
+                    verifier = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Satisfied)),
+                    clock = { throw IllegalStateException("clock fault") },
+                ).reconcileForReview(interruptedEntry)
+            assertEquals(OperationStatus.Succeeded, reviewedSatisfied.status)
+            assertEquals(2_400L, reviewedSatisfied.completedAtEpochMillis)
+            assertEquals(OperationStepStatus.Succeeded, reviewedSatisfied.steps.single().status)
+            assertEquals(2_400L, reviewedSatisfied.steps.single().completedAtEpochMillis)
+
+            val cancelledRecovery =
+                OperationRecovery(
+                    verifier = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Satisfied)),
+                    clock = { throw CancellationException("cancelled during clock read") },
+                )
+            assertFailsWith<CancellationException> { cancelledRecovery.reconcileAfterRestart(runningEntry) }
+            assertFailsWith<CancellationException> { cancelledRecovery.reconcileForReview(interruptedEntry) }
         }
 }

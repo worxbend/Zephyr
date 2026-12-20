@@ -20,6 +20,8 @@ COMMON = Path("shared/src/commonMain/kotlin")
 JVM_MAIN = Path("shared/src/jvmMain/kotlin")
 SDKMAN_PACKAGE = PACKAGE + ".sdkman"
 SDKMAN_CORE = JVM_MAIN / "com/worxbend/zephyr/sdkman"
+STORAGE_PACKAGE = PACKAGE + ".storage"
+STORAGE_CORE = JVM_MAIN / "com/worxbend/zephyr/storage"
 SDKMAN_NATIVE_FORBIDDEN_NAMES = {"ProcessBuilder", "Process", "ProcessHandle", "Runtime"}
 SDKMAN_NATIVE_FORBIDDEN_PREFIXES = ("org.apache.commons.exec", "java.awt.Desktop")
 SDKMAN_NATIVE_FORBIDDEN_ADAPTERS = {
@@ -76,6 +78,14 @@ NONVISUAL_FORBIDDEN_PREFIXES = COMPOSE_PREFIXES + (
     "androidx.navigationevent",
     "okio",
 )
+JVM_NONVISUAL_FORBIDDEN_PREFIXES = tuple(
+    prefix for prefix in NONVISUAL_FORBIDDEN_PREFIXES if prefix != "okio"
+)
+JVM_OUTWARD_PACKAGES = tuple(
+    PACKAGE + "." + layer
+    for layer in ("features", "viewmodel", "runtime", "application", "actions")
+)
+JVM_HEADLESS_FORBIDDEN_PREFIXES = ("javax.swing", "java.awt")
 CORE_LAYER_ALLOWED = {
     "domain": ("domain",),
     "logging": ("logging",),
@@ -272,15 +282,88 @@ def inside(name, prefix):
     return name == prefix or name.startswith(prefix + ".")
 
 
+def _skip_annotation_backward(tokens, index):
+    """If tokens[:index + 1] ends with @Annotation or @Annotation(...), return the index before '@'."""
+    pos = index
+    if pos >= 0 and tokens[pos].text == ")":
+        paren_depth = 0
+        while pos >= 0:
+            if tokens[pos].text == ")":
+                paren_depth += 1
+            elif tokens[pos].text == "(":
+                paren_depth -= 1
+                if paren_depth == 0:
+                    pos -= 1
+                    break
+            pos -= 1
+        if paren_depth != 0:
+            return None
+    if pos >= 0 and tokens[pos].text == ">":
+        angle_depth = 0
+        while pos >= 0:
+            if tokens[pos].text == ">":
+                angle_depth += 1
+            elif tokens[pos].text == "<":
+                angle_depth -= 1
+                if angle_depth == 0:
+                    pos -= 1
+                    break
+            elif tokens[pos].text in {"{", "}", ";"}:
+                return None
+            pos -= 1
+        if angle_depth != 0:
+            return None
+    if pos < 0 or not _is_identifier(tokens[pos].text):
+        return None
+    pos -= 1
+    while pos >= 1 and tokens[pos].text == "." and _is_identifier(tokens[pos - 1].text):
+        pos -= 2
+    if pos >= 1 and tokens[pos].text == ":" and _is_identifier(tokens[pos - 1].text):
+        pos -= 2
+    if pos >= 0 and tokens[pos].text == "@":
+        return pos - 1
+    return None
+
+
+def _collect_fun_modifiers(tokens, fun_index, allowed_modifiers):
+    """Collect declaration modifiers immediately before `fun`, skipping @Annotation and @Annotation(...)."""
+    modifiers = set()
+    k = fun_index - 1
+    while k >= 0:
+        if tokens[k].text in allowed_modifiers:
+            modifiers.add(tokens[k].text)
+            k -= 1
+            continue
+        before_annotation = _skip_annotation_backward(tokens, k)
+        if before_annotation is not None:
+            k = before_annotation
+            continue
+        break
+    return modifiers
+
+
 def expect_factory(tokens, index):
-    if index == 0 or tokens[index - 1].text != "fun":
+    fun_idx = index - 1
+    if fun_idx >= 0 and tokens[fun_idx].text == ">":
+        angle_depth = 0
+        while fun_idx >= 0:
+            if tokens[fun_idx].text == ">":
+                angle_depth += 1
+            elif tokens[fun_idx].text == "<":
+                angle_depth -= 1
+                if angle_depth == 0:
+                    fun_idx -= 1
+                    break
+            elif tokens[fun_idx].text in {"{", "}", ";"}:
+                return False
+            fun_idx -= 1
+        if angle_depth != 0:
+            return False
+    if fun_idx < 0 or tokens[fun_idx].text != "fun":
         return False
-    index -= 2
-    modifiers = []
-    while index >= 0 and tokens[index].text in MODIFIERS:
-        modifiers.append(tokens[index].text)
-        index -= 1
-    return "expect" in modifiers
+    if fun_idx > 0 and tokens[fun_idx - 1].text in {".", "::"}:
+        return False
+    return "expect" in _collect_fun_modifiers(tokens, fun_idx, MODIFIERS)
 
 
 def _is_identifier(text):
@@ -389,11 +472,7 @@ def _discover_jvm_shared_factories(tokens):
             continue
         if i > 0 and tokens[i - 1].text in {".", "::"}:
             continue
-        k = i - 1
-        modifiers = set()
-        while k >= 0 and tokens[k].text in JVM_FUN_MODIFIERS:
-            modifiers.add(tokens[k].text)
-            k -= 1
+        modifiers = _collect_fun_modifiers(tokens, i, JVM_FUN_MODIFIERS)
         if "actual" in modifiers or "private" in modifiers:
             continue
         j = i + 1
@@ -431,8 +510,85 @@ def _check_jvm_package_directory(path, source, tokens):
     ]
 
 
+def _check_jvm_dependencies(path, source, tokens):
+    path = Path(path)
+    if JVM_MAIN not in path.parents:
+        return []
+    package, _ = _extract_package(tokens)
+    in_headless_core = (
+        SDKMAN_CORE in path.parents
+        or STORAGE_CORE in path.parents
+        or inside(package, SDKMAN_PACKAGE)
+        or inside(package, STORAGE_PACKAGE)
+    )
+    violations = set()
+    imports = set()
+    forbidden_aliases = set()
+
+    def report(token, detail):
+        violations.add(
+            Violation(
+                path.as_posix(),
+                source.count("\n", 0, token.offset) + 1,
+                "JVM_DEPENDENCY",
+                detail,
+            )
+        )
+
+    brace_depth = 0
+    for i, token in enumerate(tokens):
+        if token.text == "{":
+            brace_depth += 1
+            continue
+        if token.text == "}":
+            brace_depth = max(0, brace_depth - 1)
+            continue
+        if not _is_import_directive(tokens, i, brace_depth):
+            continue
+        name, end = qualified(tokens, i + 1)
+        imports.update(range(i, end))
+        imported = name.split(".")[-1]
+        alias = None
+        if end + 1 < len(tokens) and tokens[end].text == "as":
+            alias = tokens[end + 1].text
+            imports.update((end, end + 1))
+        bound_name = alias or imported
+        if any(inside(name, prefix) for prefix in JVM_NONVISUAL_FORBIDDEN_PREFIXES):
+            if _is_identifier(bound_name):
+                forbidden_aliases.add(bound_name)
+            report(token, f"UI/nonvisual-forbidden import {name} is not allowed in jvmMain")
+        if any(inside(name, prefix) for prefix in JVM_OUTWARD_PACKAGES):
+            if _is_identifier(bound_name):
+                forbidden_aliases.add(bound_name)
+            report(token, f"outward package import {name} violates jvmMain inward dependency direction")
+        if in_headless_core and any(inside(name, prefix) for prefix in JVM_HEADLESS_FORBIDDEN_PREFIXES):
+            if _is_identifier(bound_name):
+                forbidden_aliases.add(bound_name)
+            report(token, f"Swing/AWT import {name} is not allowed in sdkman or storage packages")
+
+    for i, token in enumerate(tokens):
+        if i in imports:
+            continue
+        name = token.text
+        full, _ = qualified(tokens, i)
+        is_package_decl = i > 0 and tokens[i - 1].text == "package"
+        if name in forbidden_aliases:
+            report(token, f"forbidden jvmMain dependency reference {name}")
+        if any(inside(full, prefix) for prefix in JVM_NONVISUAL_FORBIDDEN_PREFIXES):
+            report(token, f"UI/nonvisual-forbidden reference {full} is not allowed in jvmMain")
+        if not is_package_decl and any(inside(full, prefix) for prefix in JVM_OUTWARD_PACKAGES):
+            report(token, f"outward package reference {full} violates jvmMain inward dependency direction")
+        if in_headless_core and any(inside(full, prefix) for prefix in JVM_HEADLESS_FORBIDDEN_PREFIXES):
+            report(token, f"Swing/AWT reference {full} is not allowed in sdkman or storage packages")
+
+    return sorted(violations)
+
+
 def _check_jvm_main(path, source, tokens, literals):
+    if JVM_MAIN not in Path(path).parents:
+        return []
     violations = set(_check_jvm_package_directory(path, source, tokens))
+    violations.update(_check_jvm_dependencies(path, source, tokens))
     violations.update(_check_sdkman_core_native(path, source, tokens, literals))
     return sorted(violations)
 
@@ -680,16 +836,15 @@ def check_repository(root):
         source = path.read_text(encoding="utf-8")
         tokens, literals = _lex(source)
         package, _ = _extract_package(tokens)
-        violations.update(_check_jvm_package_directory(rel, source, tokens))
+        violations.update(_check_jvm_main(rel, source, tokens, literals))
         if (
             inside(package, PACKAGE)
             and not inside(package, SDKMAN_PACKAGE)
-            and not inside(package, PACKAGE + ".storage")
+            and not inside(package, STORAGE_PACKAGE)
         ):
             factories.update(_discover_jvm_shared_factories(tokens))
         if SDKMAN_CORE in rel.parents or inside(package, SDKMAN_PACKAGE):
             sdkman_count += 1
-            violations.update(_check_sdkman_core_native(rel, source, tokens, literals))
     for path, (source, tokens) in tokenized.items():
         violations.update(_check_tokens(path, source, tokens, factories))
     return sorted(violations), len(tokenized), sdkman_count

@@ -460,7 +460,7 @@ class OperationCoordinatorTest {
             val state = coordinator.state.value
             assertTrue(state.liveOperationIds.isEmpty())
             val entry = state.entries.single()
-            assertEquals(OperationStatus.Interrupted, entry.status)
+            assertEquals(OperationStatus.Indeterminate, entry.status)
             assertEquals("Task execution stopped due to a fatal error.", entry.outcome)
             assertEquals(OperationStepStatus.Indeterminate, entry.steps.single().status)
             assertEquals(200L, entry.completedAtEpochMillis)
@@ -718,7 +718,8 @@ class OperationCoordinatorTest {
             runCurrent()
             assertTrue(shutdown.await())
             val interruptedEntry = interruptStore.entries.single()
-            assertEquals(OperationStatus.Interrupted, interruptedEntry.status)
+            assertEquals(OperationStatus.Indeterminate, interruptedEntry.status)
+            assertEquals(OperationStepStatus.Indeterminate, interruptedEntry.steps.single().status)
             assertEquals(9_000L, interruptedEntry.startedAtEpochMillis)
             assertEquals(9_000L, interruptedEntry.completedAtEpochMillis)
             assertEquals(9_000L, interruptedEntry.steps.single().completedAtEpochMillis)
@@ -1388,8 +1389,16 @@ class OperationCoordinatorTest {
                     .isEmpty(),
             )
             assertEquals(
-                OperationStatus.Interrupted,
+                OperationStatus.Indeterminate,
                 coordinator.state.value.entries
+                    .single()
+                    .status,
+            )
+            assertEquals(
+                OperationStepStatus.Indeterminate,
+                coordinator.state.value.entries
+                    .single()
+                    .steps
                     .single()
                     .status,
             )
@@ -1447,7 +1456,7 @@ class OperationCoordinatorTest {
             val state = coordinator.state.value
             assertTrue(state.liveOperationIds.isEmpty())
             val entry = state.entries.single()
-            assertEquals(OperationStatus.Interrupted, entry.status)
+            assertEquals(OperationStatus.Indeterminate, entry.status)
             assertEquals(200L, entry.completedAtEpochMillis)
             assertEquals(OperationStepStatus.Indeterminate, entry.steps.single().status)
             assertNotNull(state.ledgerFailure)
@@ -1460,7 +1469,7 @@ class OperationCoordinatorTest {
 
             assertTrue(coordinator.retryPersistence())
             assertNull(coordinator.state.value.ledgerFailure)
-            assertEquals(OperationStatus.Interrupted, store.entries.single().status)
+            assertEquals(OperationStatus.Indeterminate, store.entries.single().status)
             assertTrue(coordinator.shutdownAndJoin())
         }
 
@@ -2905,6 +2914,658 @@ class OperationCoordinatorTest {
             assertEquals(listOf(Long.MAX_VALUE, Long.MAX_VALUE - 1L), boundaryStore.entries.map { it.id })
             assertEquals(listOf("install:gradle:8.14"), boundaryRepo.mutationCalls)
             assertTrue(boundaryCoordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun interruptionAfterEarlierIndeterminateStepClassifiesAsIndeterminateAndReviewNoOpsWithoutSaving() =
+        runTest {
+            val multiTransaction =
+                SdkmanTransaction.UpdateActivation(
+                    listOf(
+                        UpdateActivationTarget("gradle", "8.14", requiresInstall = true),
+                        UpdateActivationTarget("kotlin", "2.2.0", requiresInstall = true),
+                    ),
+                )
+
+            // 1. Mid-step ledger failure after step 0 ended Indeterminate classifies the entry as Indeterminate.
+            var failAfterStepZero = false
+            var ledgerPersisted = emptyList<OperationJournalEntry>()
+            val ledgerStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = ledgerPersisted
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        if (failAfterStepZero) error("disk full")
+                        ledgerPersisted = entries
+                    }
+                }
+            val ledgerCoordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            installHandler = { _, _ ->
+                                failAfterStepZero = true
+                                CommandOutcome(
+                                    success = false,
+                                    message = "Install timed out before verification.",
+                                    status = CommandOutcomeStatus.Indeterminate,
+                                )
+                            },
+                        ),
+                    store = ledgerStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 200L },
+                )
+            ledgerCoordinator.initialize()
+
+            val ledgerAdmission = ledgerCoordinator.submit(multiTransaction)
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(ledgerAdmission.await())
+
+            val ledgerEntry =
+                ledgerCoordinator.state.value.entries
+                    .single()
+            assertEquals(OperationStatus.Indeterminate, ledgerEntry.status)
+            assertEquals(
+                listOf(
+                    OperationStepStatus.Indeterminate,
+                    OperationStepStatus.Pending,
+                    OperationStepStatus.Pending,
+                    OperationStepStatus.Pending,
+                ),
+                ledgerEntry.steps.map { it.status },
+            )
+            assertEquals("Install timed out before verification.", ledgerEntry.steps[0].outcome)
+            assertFalse(ledgerCoordinator.shutdownAndJoin())
+
+            failAfterStepZero = false
+            assertTrue(ledgerCoordinator.retryPersistence())
+            assertEquals(OperationStatus.Indeterminate, ledgerPersisted.single().status)
+            assertTrue(ledgerCoordinator.shutdownAndJoin())
+
+            // 2. Cancellation between steps after an earlier Indeterminate step classifies the entry as Indeterminate.
+            lateinit var cancelCoordinator: OperationCoordinator
+            val cancelStore = MemoryOperationStore()
+            cancelCoordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            installHandler = { _, _ ->
+                                cancelCoordinator.close()
+                                CommandOutcome(
+                                    success = false,
+                                    message = "Install verification timed out.",
+                                    status = CommandOutcomeStatus.Indeterminate,
+                                )
+                            },
+                        ),
+                    store = cancelStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 300L },
+                )
+            cancelCoordinator.initialize()
+
+            val cancelAdmission = cancelCoordinator.submit(multiTransaction)
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(cancelAdmission.await())
+            assertTrue(cancelCoordinator.shutdownAndJoin())
+
+            val cancelEntry = cancelStore.entries.single()
+            assertEquals(OperationStatus.Indeterminate, cancelEntry.status)
+            assertEquals(
+                listOf(
+                    OperationStepStatus.Indeterminate,
+                    OperationStepStatus.Pending,
+                    OperationStepStatus.Pending,
+                    OperationStepStatus.Pending,
+                ),
+                cancelEntry.steps.map { it.status },
+            )
+            assertEquals("Install verification timed out.", cancelEntry.steps[0].outcome)
+
+            // 3. In-flight interruption is classified Indeterminate and a subsequent no-op reviewRemaining preserves
+            //    the original diagnostic outcome without saving.
+            val installStarted = CompletableDeferred<Unit>()
+            val installGate = CompletableDeferred<Unit>()
+            val inflightStore = MemoryOperationStore()
+            val inflightCoordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            installHandler = { _, _ ->
+                                installStarted.complete(Unit)
+                                installGate.await()
+                                CommandOutcome(true, "installed")
+                            },
+                        ),
+                    store = inflightStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 400L },
+                )
+            inflightCoordinator.initialize()
+            val inflightAdmission = inflightCoordinator.submit(SdkmanTransaction.Install("java", "21.0.5-tem"))
+            runCurrent()
+            installStarted.await()
+            assertIs<OperationAdmission.Accepted>(inflightAdmission.await())
+            assertTrue(inflightCoordinator.shutdownAndJoin())
+
+            val interruptedInflight = inflightStore.entries.single()
+            assertEquals(OperationStatus.Indeterminate, interruptedInflight.status)
+            assertEquals(OperationStepStatus.Indeterminate, interruptedInflight.steps.single().status)
+            assertEquals(
+                "Task execution was interrupted; any in-flight outcome must be verified.",
+                interruptedInflight.outcome,
+            )
+
+            var reviewSaveCalls = 0
+            val reviewStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = listOf(interruptedInflight)
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        reviewSaveCalls += 1
+                    }
+                }
+            val reviewCoordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            satisfaction =
+                                mapOf(
+                                    interruptedInflight.steps.single().command to CommandSatisfaction.Indeterminate,
+                                ),
+                        ),
+                    store = reviewStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 500L },
+                )
+            reviewCoordinator.initialize()
+
+            val reviewed = assertIs<OperationReview.Reviewed>(reviewCoordinator.reviewRemaining(interruptedInflight.id))
+            assertEquals(interruptedInflight, reviewed.entry)
+            assertNull(reviewed.transaction)
+            assertEquals(0, reviewSaveCalls)
+            assertTrue(reviewCoordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun failedOrCancelledPreAdmissionSavePreservesNextIdIncludingMaxLongBoundary() =
+        runTest {
+            // 1. Transient disk and clock failures before durable admission do not leak ID 1.
+            var failSave = true
+            var failClock = false
+            var persisted = emptyList<OperationJournalEntry>()
+            val store =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = persisted
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        if (failSave) error("transient disk failure")
+                        persisted = entries
+                    }
+                }
+            val coordinator =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store = store,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = {
+                        if (failClock) throw IllegalStateException("clock unavailable")
+                        100L
+                    },
+                )
+            coordinator.initialize()
+
+            val failedSaveAdmission = coordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertIs<OperationAdmission.Rejected>(failedSaveAdmission.await())
+
+            failSave = false
+            assertTrue(coordinator.retryPersistenceIfNeeded())
+
+            failClock = true
+            val failedClockAdmission = coordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertIs<OperationAdmission.Rejected>(failedClockAdmission.await())
+
+            failClock = false
+            val firstSuccess = coordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertEquals(OperationAdmission.Accepted(1L), firstSuccess.await())
+            assertEquals(listOf(1L), persisted.map { it.id })
+            assertTrue(coordinator.shutdownAndJoin())
+
+            // 2. At id == Long.MAX_VALUE, both a failed save and a cancelled save preserve Long.MAX_VALUE for retry.
+            val existingTx = SdkmanTransaction.Install("java", "21.0.5-tem")
+            val penultimateEntry =
+                OperationJournalEntry(
+                    id = Long.MAX_VALUE - 1L,
+                    transaction = existingTx,
+                    startedAtEpochMillis = 50L,
+                    completedAtEpochMillis = 60L,
+                    status = OperationStatus.Succeeded,
+                    outcome = "installed",
+                    steps =
+                        listOf(
+                            OperationStep(0, existingTx.commands.single(), OperationStepStatus.Succeeded, "installed", 60L),
+                        ),
+                )
+            var boundaryAction = "fail"
+            var boundaryPersisted = listOf(penultimateEntry)
+            val boundaryStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = boundaryPersisted
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        when (boundaryAction) {
+                            "fail" -> error("disk temporarily full")
+                            "cancel" -> throw CancellationException("pre-admission save cancelled")
+                            else -> boundaryPersisted = entries
+                        }
+                    }
+                }
+            val boundaryCoordinator =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store = boundaryStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 200L },
+                )
+            boundaryCoordinator.initialize()
+
+            val failedMax = boundaryCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertIs<OperationAdmission.Rejected>(failedMax.await())
+
+            boundaryAction = "ok"
+            assertTrue(boundaryCoordinator.retryPersistenceIfNeeded())
+
+            boundaryAction = "cancel"
+            val cancelledMax = boundaryCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertIs<OperationAdmission.Rejected>(cancelledMax.await())
+            assertNull(boundaryCoordinator.state.value.ledgerFailure)
+
+            boundaryAction = "ok"
+            val admittedMax = boundaryCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertEquals(OperationAdmission.Accepted(Long.MAX_VALUE), admittedMax.await())
+            assertEquals(listOf(Long.MAX_VALUE, Long.MAX_VALUE - 1L), boundaryPersisted.map { it.id })
+
+            val exhaustedAfterMax = boundaryCoordinator.submit(SdkmanTransaction.Install("kotlin", "2.2.0"))
+            runCurrent()
+            val exhaustedRejection = assertIs<OperationAdmission.Rejected>(exhaustedAfterMax.await())
+            assertTrue(exhaustedRejection.reason.contains("exhausted", ignoreCase = true))
+            assertTrue(boundaryCoordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun clockFailureDuringInitializeAndReviewRemainingPreservesReadableLedgerAndStartTimeFallback() =
+        runTest {
+            val transaction = SdkmanTransaction.Install("gradle", "8.14")
+            val command = transaction.commands.single()
+            val runningEntry =
+                OperationJournalEntry(
+                    id = 1L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 420L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Running,
+                    steps = listOf(OperationStep(0, command, OperationStepStatus.Running)),
+                )
+            val interruptedEntry =
+                OperationJournalEntry(
+                    id = 2L,
+                    transaction = SdkmanTransaction.Install("kotlin", "2.2.0"),
+                    startedAtEpochMillis = 550L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Interrupted,
+                    outcome = "Interrupted.",
+                    steps =
+                        listOf(
+                            OperationStep(
+                                index = 0,
+                                command = SdkmanTransaction.Install("kotlin", "2.2.0").commands.single(),
+                                status = OperationStepStatus.Interrupted,
+                                outcome = "Interrupted.",
+                                completedAtEpochMillis = null,
+                            ),
+                        ),
+                )
+            val store = MemoryOperationStore(listOf(runningEntry, interruptedEntry))
+            val coordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            satisfaction =
+                                mapOf(
+                                    command to CommandSatisfaction.Unsatisfied,
+                                    interruptedEntry.steps.single().command to CommandSatisfaction.Satisfied,
+                                ),
+                        ),
+                    store = store,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { throw IllegalStateException("system clock unavailable") },
+                )
+
+            val initialized = coordinator.initialize()
+            assertTrue(initialized.initialized)
+            assertTrue(initialized.ledgerReadable)
+            assertNull(initialized.ledgerFailure)
+            assertFalse(initialized.hasUnpersistedChanges)
+            val reconciledStartup = initialized.entries.first { it.id == 1L }
+            assertEquals(OperationStatus.Interrupted, reconciledStartup.status)
+            assertEquals(420L, reconciledStartup.completedAtEpochMillis)
+            assertEquals(initialized.entries, store.entries)
+
+            val reviewed = assertIs<OperationReview.Reviewed>(coordinator.reviewRemaining(interruptedEntry.id))
+            assertEquals(OperationStatus.Succeeded, reviewed.entry.status)
+            assertEquals(550L, reviewed.entry.completedAtEpochMillis)
+            assertEquals(
+                550L,
+                reviewed.entry.steps
+                    .single()
+                    .completedAtEpochMillis,
+            )
+            assertNull(reviewed.transaction)
+            assertTrue(coordinator.state.value.ledgerReadable)
+            assertNull(coordinator.state.value.ledgerFailure)
+            assertEquals(coordinator.state.value.entries, store.entries)
+            assertTrue(coordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun blankNonSucceededCommandOutcomesAreNormalizedAcrossAllCommandsWhilePreservingStatus() =
+        runTest {
+            val cases =
+                listOf(
+                    SdkmanTransaction.Install("gradle", "8.14"),
+                    SdkmanTransaction.Uninstall("gradle", "8.14"),
+                    SdkmanTransaction.CleanLocalOnly("java", listOf("21.0.5-tem")),
+                    SdkmanTransaction.SetDefault("gradle", "8.14"),
+                    SdkmanTransaction.RefreshMetadata,
+                )
+
+            for (statusCase in listOf(
+                Triple(CommandOutcomeStatus.Failed, false, "Task execution failed."),
+                Triple(CommandOutcomeStatus.Indeterminate, false, "Task outcome could not be verified."),
+            )) {
+                val (outcomeStatus, success, expectedMessage) = statusCase
+                val blankOutcome = CommandOutcome(success = success, message = " \t\n ", status = outcomeStatus)
+                val executor =
+                    object : SdkmanCommandExecutor {
+                        override suspend fun refreshCandidateMetadata(): CommandOutcome = blankOutcome
+
+                        override suspend fun selfUpdate(): SdkmanSelfUpdateStatus =
+                            SdkmanSelfUpdateStatus.Failed("   ", indeterminate = outcomeStatus == CommandOutcomeStatus.Indeterminate)
+
+                        override suspend fun install(
+                            candidate: String,
+                            version: String,
+                        ): CommandOutcome = blankOutcome
+
+                        override suspend fun uninstall(
+                            candidate: String,
+                            version: String,
+                        ): CommandOutcome = blankOutcome
+
+                        override suspend fun setDefault(
+                            candidate: String,
+                            version: String,
+                        ): CommandOutcome = blankOutcome
+
+                        override suspend fun cleanLocalOnly(
+                            candidate: String,
+                            versions: List<String>,
+                        ): CommandOutcome = blankOutcome
+                    }
+                val execution = OperationExecution(executor)
+
+                for (transaction in cases) {
+                    val result = execution.execute(transaction, transaction.commands.single())
+                    assertEquals(outcomeStatus, result.status)
+                    assertEquals(false, result.success)
+                    assertEquals(expectedMessage, result.message)
+                }
+
+                // End-to-end through OperationCoordinator records normalized step and entry outcomes.
+                val store = MemoryOperationStore()
+                val coordinator =
+                    OperationCoordinator(
+                        executor = executor,
+                        verifier = StubOperationRepository(),
+                        store = store,
+                        dispatcher = StandardTestDispatcher(testScheduler),
+                        clock = { 100L },
+                    )
+                coordinator.initialize()
+                val admission = coordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+                runCurrent()
+                assertIs<OperationAdmission.Accepted>(admission.await())
+                val entry = store.entries.single()
+                val expectedEntryStatus =
+                    if (outcomeStatus == CommandOutcomeStatus.Indeterminate) {
+                        OperationStatus.Indeterminate
+                    } else {
+                        OperationStatus.Failed
+                    }
+                val expectedStepStatus =
+                    if (outcomeStatus == CommandOutcomeStatus.Indeterminate) {
+                        OperationStepStatus.Indeterminate
+                    } else {
+                        OperationStepStatus.Failed
+                    }
+                assertEquals(expectedEntryStatus, entry.status)
+                assertEquals(expectedMessage, entry.outcome)
+                assertEquals(expectedStepStatus, entry.steps.single().status)
+                assertEquals(expectedMessage, entry.steps.single().outcome)
+                assertTrue(coordinator.shutdownAndJoin())
+            }
+
+            // Succeeded statuses keep their status and are not rewritten to failure fallback copy.
+            for (succeededStatus in listOf(
+                CommandOutcomeStatus.Applied,
+                CommandOutcomeStatus.AppliedWithWarning,
+                CommandOutcomeStatus.AlreadySatisfied,
+            )) {
+                val blankSuccess = CommandOutcome(success = true, message = "   ", status = succeededStatus)
+                val execution =
+                    OperationExecution(
+                        StubOperationRepository(installHandler = { _, _ -> blankSuccess }),
+                    )
+                val tx = SdkmanTransaction.Install("gradle", "8.14")
+                val result = execution.execute(tx, tx.commands.single())
+                assertEquals(succeededStatus, result.status)
+                assertEquals(true, result.success)
+                assertEquals("   ", result.message)
+            }
+        }
+
+    @Test
+    fun concurrentReviewRemainingSerializesUnderLifecycleLockAndFastRejectsOnShutdownOrPendingSubmit() =
+        runTest {
+            val tx1 = SdkmanTransaction.Install("gradle", "8.14")
+            val tx2 = SdkmanTransaction.Install("kotlin", "2.2.0")
+            val entry1 =
+                OperationJournalEntry(
+                    id = 1L,
+                    transaction = tx1,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = 120L,
+                    status = OperationStatus.Interrupted,
+                    outcome = "Stopped 1.",
+                    steps = listOf(OperationStep(0, tx1.commands.single(), OperationStepStatus.Interrupted, "Stopped 1.", 120L)),
+                )
+            val entry2 =
+                OperationJournalEntry(
+                    id = 2L,
+                    transaction = tx2,
+                    startedAtEpochMillis = 200L,
+                    completedAtEpochMillis = 220L,
+                    status = OperationStatus.Interrupted,
+                    outcome = "Stopped 2.",
+                    steps = listOf(OperationStep(0, tx2.commands.single(), OperationStepStatus.Interrupted, "Stopped 2.", 220L)),
+                )
+
+            // 1. Two concurrent reviewRemaining calls serialize cleanly under the lifecycle mutex.
+            val firstStarted = CompletableDeferred<Unit>()
+            val releaseFirst = CompletableDeferred<Unit>()
+            var activeChecks = 0
+            var maxConcurrentChecks = 0
+            val events = mutableListOf<String>()
+            val serialStore = MemoryOperationStore(listOf(entry1, entry2))
+            val serialCoordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            satisfactionReader = { command ->
+                                activeChecks += 1
+                                maxConcurrentChecks = maxOf(maxConcurrentChecks, activeChecks)
+                                events += "start:${command.candidate}"
+                                if (command == tx1.commands.single()) {
+                                    firstStarted.complete(Unit)
+                                    releaseFirst.await()
+                                }
+                                events += "end:${command.candidate}"
+                                activeChecks -= 1
+                                CommandSatisfaction.Satisfied
+                            },
+                        ),
+                    store = serialStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 400L },
+                )
+            serialCoordinator.initialize()
+
+            val firstReview = async { serialCoordinator.reviewRemaining(1L) }
+            runCurrent()
+            firstStarted.await()
+
+            val secondReview = async { serialCoordinator.reviewRemaining(2L) }
+            runCurrent()
+            assertFalse(secondReview.isCompleted)
+            assertEquals(1, activeChecks)
+
+            releaseFirst.complete(Unit)
+            runCurrent()
+
+            val firstResult = assertIs<OperationReview.Reviewed>(firstReview.await())
+            val secondResult = assertIs<OperationReview.Reviewed>(secondReview.await())
+            assertEquals(OperationStatus.Succeeded, firstResult.entry.status)
+            assertEquals(OperationStatus.Succeeded, secondResult.entry.status)
+            assertEquals(1, maxConcurrentChecks)
+            assertEquals(listOf("start:gradle", "end:gradle", "start:kotlin", "end:kotlin"), events)
+            assertTrue(serialCoordinator.shutdownAndJoin())
+
+            // 2. Contended reviewRemaining waiting on lifecycle rejects as Busy once a submit arrives,
+            //    and a new reviewRemaining after submit fast-rejects without suspending.
+            val busyFirstStarted = CompletableDeferred<Unit>()
+            val releaseBusyFirst = CompletableDeferred<Unit>()
+            val checkedCandidates = mutableListOf<String>()
+            val busyCoordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            satisfactionReader = { command ->
+                                checkedCandidates += command.candidate.orEmpty()
+                                if (command == tx1.commands.single()) {
+                                    busyFirstStarted.complete(Unit)
+                                    releaseBusyFirst.await()
+                                }
+                                CommandSatisfaction.Satisfied
+                            },
+                        ),
+                    store = MemoryOperationStore(listOf(entry1, entry2)),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 500L },
+                )
+            busyCoordinator.initialize()
+
+            val busyReview1 = async { busyCoordinator.reviewRemaining(1L) }
+            runCurrent()
+            busyFirstStarted.await()
+
+            val contendedReview2 = async { busyCoordinator.reviewRemaining(2L) }
+            runCurrent()
+            assertFalse(contendedReview2.isCompleted)
+
+            val queuedSubmit = busyCoordinator.submit(SdkmanTransaction.Install("maven", "3.9.9"))
+            val fastBusyReview = async { busyCoordinator.reviewRemaining(2L) }
+            runCurrent()
+            assertTrue(fastBusyReview.isCompleted)
+            assertEquals(OperationReview.Busy, fastBusyReview.await())
+            assertFalse(queuedSubmit.isCompleted)
+
+            releaseBusyFirst.complete(Unit)
+            runCurrent()
+            assertIs<OperationReview.Reviewed>(busyReview1.await())
+            assertEquals(OperationReview.Busy, contendedReview2.await())
+            assertIs<OperationAdmission.Accepted>(queuedSubmit.await())
+            assertEquals(listOf("gradle"), checkedCandidates)
+            assertTrue(busyCoordinator.shutdownAndJoin())
+
+            // 3. Contended reviewRemaining waiting on lifecycle rejects on shutdown without reading evidence or saving,
+            //    and a new reviewRemaining after close() fast-rejects immediately.
+            val shutdownFirstStarted = CompletableDeferred<Unit>()
+            val releaseShutdownFirst = CompletableDeferred<Unit>()
+            var shutdownSaveCalls = 0
+            val shutdownChecked = mutableListOf<String>()
+            val shutdownCoordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            satisfactionReader = { command ->
+                                shutdownChecked += command.candidate.orEmpty()
+                                if (command == tx1.commands.single()) {
+                                    shutdownFirstStarted.complete(Unit)
+                                    releaseShutdownFirst.await()
+                                }
+                                CommandSatisfaction.Satisfied
+                            },
+                        ),
+                    store =
+                        object : OperationStore {
+                            override suspend fun load(): List<OperationJournalEntry> = listOf(entry1, entry2)
+
+                            override suspend fun save(entries: List<OperationJournalEntry>) {
+                                shutdownSaveCalls += 1
+                            }
+                        },
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 600L },
+                )
+            shutdownCoordinator.initialize()
+
+            val shutdownReview1 = async { shutdownCoordinator.reviewRemaining(1L) }
+            runCurrent()
+            shutdownFirstStarted.await()
+
+            val contendedShutdownReview2 = async { shutdownCoordinator.reviewRemaining(2L) }
+            runCurrent()
+            assertFalse(contendedShutdownReview2.isCompleted)
+
+            shutdownCoordinator.close()
+            val fastShutdownReview = async { shutdownCoordinator.reviewRemaining(2L) }
+            runCurrent()
+            assertTrue(fastShutdownReview.isCompleted)
+            assertEquals(
+                OperationReview.Rejected("Operation coordinator is shutting down."),
+                fastShutdownReview.await(),
+            )
+
+            releaseShutdownFirst.complete(Unit)
+            runCurrent()
+            assertEquals(
+                OperationReview.Rejected("Operation coordinator is shutting down."),
+                shutdownReview1.await(),
+            )
+            assertEquals(
+                OperationReview.Rejected("Operation coordinator is shutting down."),
+                contendedShutdownReview2.await(),
+            )
+            assertEquals(listOf("gradle"), shutdownChecked)
+            assertEquals(0, shutdownSaveCalls)
+            assertTrue(shutdownCoordinator.shutdownAndJoin())
         }
 
     private suspend fun runSingleSelfUpdate(

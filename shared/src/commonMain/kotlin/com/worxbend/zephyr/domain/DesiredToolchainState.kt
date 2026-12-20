@@ -69,6 +69,33 @@ data class DesiredStateDrift(
     val extraInstalledVersions: List<InstallTarget>,
     val localOnlyDesiredVersions: List<InstallTarget>,
 ) {
+    init {
+        require(missingVersions.all(InstallTarget::hasValidIdentifiers)) {
+            "Invalid missing desired-state target."
+        }
+        require(missingVersions.distinct().size == missingVersions.size) {
+            "Missing desired-state versions must be unique."
+        }
+        require(defaultChanges.all(InstallTarget::hasValidIdentifiers)) {
+            "Invalid default-change target."
+        }
+        require(defaultChanges.distinctBy(InstallTarget::candidate).size == defaultChanges.size) {
+            "Default changes must target unique candidates."
+        }
+        require(extraInstalledVersions.all(InstallTarget::hasValidIdentifiers)) {
+            "Invalid extra installed target."
+        }
+        require(extraInstalledVersions.distinct().size == extraInstalledVersions.size) {
+            "Extra installed versions must be unique."
+        }
+        require(localOnlyDesiredVersions.all(InstallTarget::hasValidIdentifiers)) {
+            "Invalid local-only desired target."
+        }
+        require(localOnlyDesiredVersions.distinct().size == localOnlyDesiredVersions.size) {
+            "Local-only desired versions must be unique."
+        }
+    }
+
     val isAligned: Boolean
         get() =
             missingVersions.isEmpty() &&
@@ -78,6 +105,8 @@ data class DesiredStateDrift(
     val remediationCommands: List<PlannedSdkmanCommand>
         get() = buildInstallThenDefaultCommands(missingVersions, defaultChanges)
 }
+
+private fun InstallTarget.hasValidIdentifiers(): Boolean = isValidSdkmanCandidateName(candidate) && isValidSdkmanVersion(version)
 
 private data class InstallAndDefaultPlan(
     val missingVersions: List<InstallTarget>,

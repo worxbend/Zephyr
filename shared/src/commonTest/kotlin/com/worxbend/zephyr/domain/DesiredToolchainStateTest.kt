@@ -392,6 +392,68 @@ class DesiredToolchainStateTest {
         }
     }
 
+    @Test
+    fun desiredStateDriftEnforcesTargetIdentifiersAndUniqueness() {
+        val empty =
+            DesiredStateDrift(
+                missingVersions = emptyList(),
+                defaultChanges = emptyList(),
+                extraInstalledVersions = emptyList(),
+                localOnlyDesiredVersions = emptyList(),
+            )
+        assertTrue(empty.isAligned)
+
+        val valid =
+            DesiredStateDrift(
+                missingVersions = listOf(InstallTarget("java", "17-tem"), InstallTarget("java", "21-tem")),
+                defaultChanges = listOf(InstallTarget("java", "21-tem"), InstallTarget("gradle", "9.0")),
+                extraInstalledVersions = listOf(InstallTarget("java", "11-tem"), InstallTarget("java", "8-tem")),
+                localOnlyDesiredVersions = listOf(InstallTarget("java", "17-tem"), InstallTarget("java", "21-tem")),
+            )
+        assertEquals(2, valid.missingVersions.size)
+        assertEquals(2, valid.defaultChanges.size)
+
+        val invalidTargets =
+            listOf(
+                InstallTarget("../java", "21-tem"),
+                InstallTarget("Java", "21-tem"),
+                InstallTarget("java", "current"),
+                InstallTarget("java", "21-tem;bad"),
+            )
+        for (invalid in invalidTargets) {
+            assertFailsWith<IllegalArgumentException> {
+                DesiredStateDrift(listOf(invalid), emptyList(), emptyList(), emptyList())
+            }
+            assertFailsWith<IllegalArgumentException> {
+                DesiredStateDrift(emptyList(), listOf(invalid), emptyList(), emptyList())
+            }
+            assertFailsWith<IllegalArgumentException> {
+                DesiredStateDrift(emptyList(), emptyList(), listOf(invalid), emptyList())
+            }
+            assertFailsWith<IllegalArgumentException> {
+                DesiredStateDrift(emptyList(), emptyList(), emptyList(), listOf(invalid))
+            }
+        }
+
+        val java21 = InstallTarget("java", "21-tem")
+        val java17 = InstallTarget("java", "17-tem")
+        assertFailsWith<IllegalArgumentException> {
+            DesiredStateDrift(listOf(java21, java21), emptyList(), emptyList(), emptyList())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DesiredStateDrift(emptyList(), listOf(java21, java21), emptyList(), emptyList())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DesiredStateDrift(emptyList(), listOf(java21, java17), emptyList(), emptyList())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DesiredStateDrift(emptyList(), emptyList(), listOf(java21, java21), emptyList())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DesiredStateDrift(emptyList(), emptyList(), emptyList(), listOf(java21, java21))
+        }
+    }
+
     private fun candidate(
         name: String,
         default: String?,

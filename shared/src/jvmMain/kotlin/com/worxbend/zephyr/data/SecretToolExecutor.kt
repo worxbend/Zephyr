@@ -362,7 +362,7 @@ internal class SecretToolExecutor(
     ): Boolean {
         val stat =
             try {
-                Files.readString(statFile, StandardCharsets.UTF_8)
+                Files.readString(statFile, StandardCharsets.ISO_8859_1)
             } catch (_: IOException) {
                 return false
             }
@@ -405,9 +405,23 @@ internal class SecretToolExecutor(
 
 private const val MAX_DEADLINE_MILLIS = Long.MAX_VALUE / 2 / 1_000_000L
 private val PROC_ROOT: Path = Path.of("/proc")
+private const val FLATPAK_INFO_PATH = "/.flatpak-info"
+private const val FLATPAK_SECRET_TOOL_PATH = "/app/bin/secret-tool"
+private const val SYSTEM_SECRET_TOOL_PATH = "/usr/bin/secret-tool"
+
+internal fun defaultSecretToolExecutable(
+    flatpakInfo: File = File(FLATPAK_INFO_PATH),
+    flatpakExecutable: File = File(FLATPAK_SECRET_TOOL_PATH),
+    systemExecutable: File = File(SYSTEM_SECRET_TOOL_PATH),
+): File =
+    if (flatpakInfo.isFile && flatpakExecutable.isFile && flatpakExecutable.canExecute()) {
+        flatpakExecutable
+    } else {
+        systemExecutable
+    }
 
 internal class SecretToolProxyStore(
-    private val executable: File = File("/usr/bin/secret-tool"),
+    private val executable: File = defaultSecretToolExecutable(),
     private val executor: SecretToolExecutor = SecretToolExecutor(),
 ) : ProxySecretStore {
     override suspend fun read(binding: ProxyCredentialBinding): ProxySecretLookup =

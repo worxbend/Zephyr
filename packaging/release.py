@@ -2,8 +2,9 @@
 """Fail-closed validation for Zephyr's native Linux release artifacts (stdlib only)."""
 import argparse
 import configparser
+import fnmatch
 import hashlib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import struct
 import subprocess
@@ -16,6 +17,9 @@ SKIKO_ARCHES = {"amd64": "x64", "arm64": "arm64"}
 FORMATS = ("AppImage", "flatpak", "snap")
 REQUIRED_RUNTIME_MODULES = frozenset({"java.net.http", "java.prefs", "java.desktop", "jdk.crypto.ec"})
 REQUIRED_TUNNELING_OPTION = "java-options=-Djdk.http.auth.tunneling.disabledSchemes="
+CANONICAL_REPO_URL = "https://github.com/worxbend/Zephyr"
+CANONICAL_RAW_PREFIX = "https://raw.githubusercontent.com/worxbend/Zephyr/"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 KOTLIN_VERSION_FILE = Path("shared/src/commonMain/kotlin/com/worxbend/zephyr/domain/ZephyrVersion.kt")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 
@@ -50,22 +54,22 @@ def source_version(root, tag=None):
     snap = (root / "snap/snapcraft.yaml").read_text()
     require(scalar(snap, "adopt-info") == "zephyr", "Snap must adopt the Gradle version from the zephyr part")
     metainfo = ET.parse(root / f"packaging/linux/{APP_ID}.metainfo.xml").getroot()
+    require(metainfo.findtext("id") == APP_ID, "AppStream application ID mismatch")
     releases = metainfo.findall("releases/release")
     require(bool(releases) and releases[0].get("version") == version, "Latest AppStream release differs from Gradle")
     urls = [(node.text or "").strip() for node in metainfo.findall("url")]
     require(bool(urls), "AppStream metadata must declare project URLs")
     for url in urls:
         require(
-            "worxbend/Zephyr" in url and "w0rxbend/" not in url,
-            f"AppStream URL must point to worxbend/Zephyr: {url!r}",
+            url == CANONICAL_REPO_URL or url.startswith(f"{CANONICAL_REPO_URL}/"),
+            f"AppStream URL must start with {CANONICAL_REPO_URL}: {url!r}",
         )
     for image in metainfo.findall("screenshots/screenshot/image"):
         image_url = (image.text or "").strip()
-        if image_url:
-            require(
-                "worxbend/Zephyr" in image_url and "w0rxbend/" not in image_url,
-                f"AppStream screenshot URL must point to worxbend/Zephyr: {image_url!r}",
-            )
+        require(
+            image_url.startswith(CANONICAL_RAW_PREFIX) and len(image_url) > len(CANONICAL_RAW_PREFIX),
+            f"AppStream screenshot URL must start with {CANONICAL_RAW_PREFIX}: {image_url!r}",
+        )
     if tag is not None:
         require(tag == f"v{version}", f"Tag {tag!r} must match v{version}")
     return version
@@ -97,10 +101,42 @@ def runtime_modules(text):
     return modules
 
 
-def application_image(cat, prefix, version, arch):
+def check_skiko_entries(entries, arch):
+    expected_name = f"libskiko-linux-{SKIKO_ARCHES[arch]}.so"
+    skiko = sorted(
+        PurePosixPath(entry).name
+        for entry in entries
+        if fnmatch.fnmatchcase(PurePosixPath(entry).name, "libskiko-linux-*.so")
+    )
+    require(
+        skiko == [expected_name],
+        f"Expected exact native Skiko library {expected_name}, found {skiko}",
+    )
+
+
+def squashfs_paths(path, *members, offset=None):
+    cmd = ["unsquashfs"]
+    if offset is not None:
+        cmd.extend(["-offset", str(offset)])
+    cmd.extend(["-q", "-l", str(path), *members])
+    entries = set()
+    for line in output(*cmd).decode("utf-8", errors="surrogateescape").splitlines():
+        if line.startswith("squashfs-root/"):
+            entries.add(line.removeprefix("squashfs-root/"))
+    return entries
+
+
+def context_values(metadata, key):
+    raw = metadata.get("Context", key, fallback="")
+    return {item.strip() for item in raw.split(";") if item.strip()}
+
+
+def application_image(cat, prefix, version, arch, list_app_files=None):
     elf_arch(cat(f"{prefix}/bin/{APP_ID}"), arch)
     elf_arch(cat(f"{prefix}/lib/runtime/lib/server/libjvm.so"), arch)
     elf_arch(cat(f"{prefix}/lib/app/libskiko-linux-{SKIKO_ARCHES[arch]}.so"), arch)
+    if list_app_files is not None:
+        check_skiko_entries(list_app_files(f"{prefix}/lib/app"), arch)
     runtime_modules(cat(f"{prefix}/lib/runtime/release").decode())
     config = cat(f"{prefix}/lib/app/{APP_ID}.cfg").decode()
     versions = re.findall(r"^java-options=-Djpackage\.app-version=(.+)$", config, re.MULTILINE)
@@ -112,8 +148,17 @@ def application_image(cat, prefix, version, arch):
 
 
 def validate_snap(path, version, arch):
-    metadata = output("unsquashfs", "-cat", str(path), "meta/snap.yaml").decode()
-    for key, expected in {"name": "zephyr", "version": version, "confinement": "classic", "grade": "stable"}.items():
+    def cat(name):
+        return output("unsquashfs", "-cat", str(path), name)
+
+    metadata = cat("meta/snap.yaml").decode()
+    for key, expected in {
+        "name": "zephyr",
+        "version": version,
+        "base": "core24",
+        "confinement": "classic",
+        "grade": "stable",
+    }.items():
         require(scalar(metadata, key) == expected, f"Unexpected Snap {key}")
     lines = metadata.splitlines()
     require(lines.count("architectures:") == 1, "Expected one Snap architectures list")
@@ -125,10 +170,23 @@ def validate_snap(path, version, arch):
         declared.append(match[1].strip("\"'"))
     require(declared == [arch], "Snap architecture metadata mismatch")
     require(re.search(r"^\s+command: usr/lib/zephyr/bin/com\.worxbend\.zephyr\s*$", metadata, re.MULTILINE), "Snap command mismatch")
-    application_image(lambda name: output("unsquashfs", "-cat", str(path), name), "usr/lib/zephyr", version, arch)
+    require(
+        re.search(rf'^\s+common-id:\s*["\']?{re.escape(APP_ID)}["\']?\s*$', metadata, re.MULTILINE),
+        "Snap common-id mismatch",
+    )
+    application_image(
+        cat,
+        "usr/lib/zephyr",
+        version,
+        arch,
+        list_app_files=lambda directory: squashfs_paths(path, directory),
+    )
     for desktop in ("meta/gui/zephyr.desktop", f"usr/share/applications/{APP_ID}.desktop"):
-        require(b"[Desktop Entry]" in output("unsquashfs", "-cat", str(path), desktop), f"Missing Snap desktop entry {desktop}")
-    appstream_version(output("unsquashfs", "-cat", str(path), f"usr/share/metainfo/{APP_ID}.metainfo.xml"), version)
+        require(b"[Desktop Entry]" in cat(desktop), f"Missing Snap desktop entry {desktop}")
+    require(cat("meta/gui/icon.png").startswith(PNG_MAGIC), "Missing or invalid Snap icon meta/gui/icon.png")
+    icon_svg = f"usr/share/icons/hicolor/scalable/apps/{APP_ID}.svg"
+    require(b"<svg" in cat(icon_svg), f"Missing or invalid Snap icon {icon_svg}")
+    appstream_version(cat(f"usr/share/metainfo/{APP_ID}.metainfo.xml"), version)
 
 
 def validate_appimage(path, version, arch):
@@ -146,7 +204,19 @@ def validate_appimage(path, version, arch):
     def cat(name):
         return output("unsquashfs", "-offset", str(offset), "-cat", str(path), name)
     require(cat("AppRun").startswith(b"#!/"), "Missing AppRun launcher")
-    application_image(cat, "usr/lib/zephyr", version, arch)
+    entries = squashfs_paths(path, offset=offset)
+    require(f"{APP_ID}.desktop" in entries, f"Missing AppImage root desktop entry {APP_ID}.desktop")
+    require(".DirIcon" in entries, "Missing AppImage root icon .DirIcon")
+    require("usr/bin/zephyr" in entries, "Missing AppImage launcher link usr/bin/zephyr")
+    icon_svg = f"usr/share/icons/hicolor/scalable/apps/{APP_ID}.svg"
+    require(b"<svg" in cat(icon_svg), f"Missing or invalid AppImage icon {icon_svg}")
+    application_image(
+        cat,
+        "usr/lib/zephyr",
+        version,
+        arch,
+        list_app_files=lambda directory: [entry for entry in entries if entry.startswith(f"{directory}/")],
+    )
     desktop = f"usr/share/applications/{APP_ID}.desktop"
     require(b"[Desktop Entry]" in cat(desktop), f"Missing AppImage desktop entry {desktop}")
     appstream_version(cat(f"usr/share/metainfo/{APP_ID}.metainfo.xml"), version)
@@ -162,16 +232,25 @@ def validate_flatpak(path, version, arch):
         require(refs == [ref], f"Unexpected Flatpak refs: {refs}")
         def cat(name):
             return output("ostree", f"--repo={repo}", "cat", ref, name)
+        def list_app_files(directory):
+            raw = output("ostree", f"--repo={repo}", "ls", "--nul-filenames-only", ref, directory)
+            return [entry for entry in raw.decode("utf-8", errors="surrogateescape").split("\0") if entry]
         metadata = configparser.ConfigParser(interpolation=None)
         metadata.read_string(cat("/metadata").decode())
         require(metadata.get("Application", "name") == APP_ID, "Flatpak application ID mismatch")
         require(metadata.get("Application", "command") == "zephyr", "Flatpak application command mismatch")
         require(metadata.get("Application", "runtime").split("/")[1] == ARCHES[arch][1], "Flatpak runtime architecture mismatch")
         require(metadata.has_section("Context"), "Flatpak metadata is missing [Context] section")
-        raw_sockets = metadata.get("Context", "sockets", fallback="")
-        sockets = {item.strip() for item in raw_sockets.split(";") if item.strip()}
+        sockets = context_values(metadata, "sockets")
         require("x11" in sockets, f"Flatpak metadata [Context] sockets must include x11: {sorted(sockets)}")
         require("fallback-x11" not in sockets, f"Flatpak metadata [Context] sockets must not use fallback-x11: {sorted(sockets)}")
+        require("wayland" not in sockets, f"Flatpak metadata [Context] sockets must not include wayland: {sorted(sockets)}")
+        shared = context_values(metadata, "shared")
+        require({"network", "ipc"} <= shared, f"Flatpak metadata [Context] shared must include network and ipc: {sorted(shared)}")
+        devices = context_values(metadata, "devices")
+        require("dri" in devices, f"Flatpak metadata [Context] devices must include dri: {sorted(devices)}")
+        filesystems = context_values(metadata, "filesystems")
+        require("home" in filesystems, f"Flatpak metadata [Context] filesystems must include home: {sorted(filesystems)}")
         if metadata.has_section("Session Bus Policy"):
             forbidden_bus = [
                 bus for bus in metadata.options("Session Bus Policy")
@@ -179,9 +258,12 @@ def validate_flatpak(path, version, arch):
             ]
             require(not forbidden_bus, f"Flatpak must not request org.freedesktop.Flatpak host-spawn bus access: {forbidden_bus}")
         require(cat("/files/bin/zephyr").startswith(b"#!/"), "Missing Flatpak launcher script /files/bin/zephyr")
-        application_image(cat, "/files/lib/zephyr", version, arch)
+        elf_arch(cat("/files/bin/secret-tool"), arch)
+        application_image(cat, "/files/lib/zephyr", version, arch, list_app_files=list_app_files)
         desktop = f"/files/share/applications/{APP_ID}.desktop"
         require(b"[Desktop Entry]" in cat(desktop), f"Missing Flatpak desktop entry {desktop}")
+        icon = f"/files/share/icons/hicolor/512x512/apps/{APP_ID}.png"
+        require(cat(icon).startswith(PNG_MAGIC), f"Missing or invalid Flatpak icon {icon}")
         appstream_version(cat(f"/files/share/metainfo/{APP_ID}.metainfo.xml"), version)
 
 

@@ -72,7 +72,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
@@ -115,6 +114,15 @@ internal fun OverviewScreen(
         }
     val sortedFavoriteCandidates = remember(settings.favoriteCandidates) { settings.favoriteCandidates.sorted() }
     val sortedFavoriteJdkVendors = remember(settings.favoriteJdkVendors) { settings.favoriteJdkVendors.sorted() }
+    val (integrityLabel, integrityTone) =
+        remember(state.integrityChecks) {
+            when {
+                state.integrityChecks.isEmpty() -> "SDKMAN integrity unavailable" to StatusTone.Neutral
+                state.integrityChecks.any { it.status == IntegrityStatus.Failed } -> "SDKMAN integrity" to StatusTone.Error
+                state.integrityChecks.any { it.status == IntegrityStatus.Warning } -> "SDKMAN integrity" to StatusTone.Warning
+                else -> "SDKMAN integrity" to StatusTone.Success
+            }
+        }
 
     ZephyrScrollPane(
         modifier = Modifier.fillMaxSize(),
@@ -253,10 +261,7 @@ internal fun OverviewScreen(
                     HealthRow("SDKMAN engine ready", !state.sdkmanStatus.cliVersion.isNullOrBlank())
                     HealthRow("Default JDK configured", jdk?.defaultVersion != null)
                     HealthRow("No local-only versions", localOnly == 0)
-                    HealthRow(
-                        "SDKMAN integrity",
-                        state.integrityChecks.none { it.status == IntegrityStatus.Failed },
-                    )
+                    HealthRow(integrityLabel, integrityTone)
                     ZephyrToolbarButton(
                         label = "Open diagnostics",
                         onClick = { viewModel.navigate(ZephyrRoute.Diagnostics) },
@@ -431,14 +436,10 @@ internal class ReleaseNotesLaunchController(
                 }
             },
             onFailure = { current, _ ->
-                if (!scope.isActive) {
-                    current
-                } else {
-                    current.copy(
-                        statusMessage = RELEASE_NOTES_LAUNCH_FAILURE_MESSAGE,
-                        statusIsError = true,
-                    )
-                }
+                current.copy(
+                    statusMessage = RELEASE_NOTES_LAUNCH_FAILURE_MESSAGE,
+                    statusIsError = true,
+                )
             },
             release = { current ->
                 current.copy(openingIds = current.openingIds - id)
@@ -454,9 +455,7 @@ internal class ReleaseNotesLaunchController(
                 }
             currentCoroutineContext().ensureActive()
             mutableState.update { current ->
-                if (!scope.isActive) {
-                    current
-                } else if (opened) {
+                if (opened) {
                     current.copy(
                         statusMessage = "Opened upstream release notes for ${update.displayName}.",
                         statusIsError = false,
@@ -526,11 +525,9 @@ internal fun UpdateCenterScreen(
                 )
             }
             releaseNotesState.statusMessage?.let {
-                Text(
-                    it,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                InlineFeedbackText(
+                    message = it,
+                    isError = releaseNotesState.statusIsError,
                 )
             }
             if (state.updateActivationProgress.isNotEmpty()) {
@@ -1019,12 +1016,23 @@ private fun HealthRow(
     label: String,
     healthy: Boolean,
 ) {
+    HealthRow(
+        label = label,
+        tone = if (healthy) StatusTone.Success else StatusTone.Warning,
+    )
+}
+
+@Composable
+private fun HealthRow(
+    label: String,
+    tone: StatusTone,
+) {
     Row(
         modifier = Modifier.semantics(mergeDescendants = true) {},
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        StatusDot(if (healthy) StatusTone.Success else StatusTone.Warning)
+        StatusDot(tone)
         Text(label)
     }
 }

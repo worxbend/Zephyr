@@ -96,6 +96,7 @@ class ZephyrViewModel(
             onFail = { message, cause, shouldPublish ->
                 fail(message = message, cause = cause, shouldPublish = shouldPublish)
             },
+            activeSubmissionTokens = { transactions.activeBusyTokensSnapshot() },
         )
 
     private val audits: LocalOnlyAuditCoordinator =
@@ -235,10 +236,10 @@ class ZephyrViewModel(
                     .copy(
                         route = route,
                         previousRoute =
-                            if (route is ZephyrRoute.JdkDetail || route is ZephyrRoute.SdkDetail) {
-                                ready.route
-                            } else {
-                                null
+                            when {
+                                route !is ZephyrRoute.JdkDetail && route !is ZephyrRoute.SdkDetail -> null
+                                ready.route == route -> ready.previousRoute
+                                else -> ready.route
                             },
                         selectedCandidate = null,
                         detailLoadingCandidate = null,

@@ -1,8 +1,11 @@
 package com.worxbend.zephyr.logging
 
+import java.io.ByteArrayOutputStream
 import java.io.PrintStream
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 
 private data class LogRedactorConfig(
@@ -17,6 +20,7 @@ private data class CachedLogRedactor(
 
 private val logRedactorConfig = AtomicReference(LogRedactorConfig(generation = 0L, sensitivePathsProvider = null))
 private val cachedLogRedactor = AtomicReference<CachedLogRedactor?>(null)
+private val capturedLogStreams = CopyOnWriteArrayList<PrintStream>()
 
 internal actual fun logWarning(
     message: String,
@@ -73,17 +77,59 @@ internal fun invalidateLogRedactor() {
     cachedLogRedactor.set(null)
 }
 
+internal inline fun <T> withCapturedLogOutput(action: (readCaptured: () -> String) -> T): T {
+    val buffer = ByteArrayOutputStream()
+    val captureStream = PrintStream(buffer, true, StandardCharsets.UTF_8)
+    registerCapturedLogStream(captureStream)
+    return try {
+        action {
+            captureStream.flush()
+            buffer.toString(StandardCharsets.UTF_8)
+        }
+    } finally {
+        unregisterCapturedLogStream(captureStream)
+    }
+}
+
+internal fun registerCapturedLogStream(stream: PrintStream) {
+    capturedLogStreams.add(stream)
+}
+
+internal fun unregisterCapturedLogStream(stream: PrintStream) {
+    capturedLogStreams.remove(stream)
+}
+
 internal fun emitLog(
     level: String,
     message: String,
     throwable: Throwable?,
-    stream: PrintStream = System.err,
+    stream: PrintStream? = null,
     redactor: SensitiveTextRedactor = currentLogRedactor(),
 ) {
+    val formatted = formatLogEntry(level, message, throwable, redactor)
+    if (stream != null) {
+        stream.println(formatted)
+        return
+    }
+    var captured = false
+    for (sink in capturedLogStreams) {
+        sink.println(formatted)
+        captured = true
+    }
+    if (!captured) {
+        System.err.println(formatted)
+    }
+}
+
+private fun formatLogEntry(
+    level: String,
+    message: String,
+    throwable: Throwable?,
+    redactor: SensitiveTextRedactor,
+): String {
     val redactedMessage = redactor.redact(message)
     if (throwable == null) {
-        stream.println("[Zephyr][$level] $redactedMessage")
-        return
+        return "[Zephyr][$level] $redactedMessage"
     }
     val stackTrace =
         StringWriter()
@@ -92,7 +138,7 @@ internal fun emitLog(
                     throwable.printStackTrace(writer)
                 }
             }.toString()
-    stream.println("[Zephyr][$level] $redactedMessage\n${redactor.redact(stackTrace).trimEnd()}")
+    return "[Zephyr][$level] $redactedMessage\n${redactor.redact(stackTrace).trimEnd()}"
 }
 
 private fun defaultLogSensitivePaths(): List<String> =

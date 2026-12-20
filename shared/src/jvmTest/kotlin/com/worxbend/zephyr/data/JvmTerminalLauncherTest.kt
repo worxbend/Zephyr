@@ -915,4 +915,122 @@ class JvmTerminalLauncherTest {
             root.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun rejectsSdkmanHomeContainingColonsInUnitAndRealBash() {
+        val realBash = File("/usr/bin/bash")
+        assertTrue(realBash.canExecute(), "Expected /usr/bin/bash to be executable")
+        val root = testScratchDirectory("zephyr-terminal-colon-")
+        try {
+            val project = Files.createDirectory(root.resolve("project"))
+            var validatorCalled = false
+            var started = false
+            val launcher =
+                JvmTerminalLauncher(
+                    terminalCandidates = listOf(executable),
+                    bash = executable,
+                    processStarter = { started = true },
+                    sdkmanHomeValidator = {
+                        validatorCalled = true
+                        null
+                    },
+                )
+
+            for (colonHome in listOf("/tmp/sdkman:home", "/tmp/sdkman::home", "/tmp/:sdkman", "/tmp/sdkman:")) {
+                val single = launcher.launch(colonHome, "java", "21.0.5-tem")
+                assertFalse(single.launched, "Expected launch() to reject '$colonHome'")
+                assertTrue(single.message.contains("colon", ignoreCase = true) || single.message.contains(':'), single.message)
+
+                val workspace =
+                    launcher.launchWorkspace(
+                        sdkmanHome = colonHome,
+                        workingDirectory = project.toString(),
+                        targets = listOf(InstallTarget("java", "21.0.5-tem")),
+                    )
+                assertFalse(workspace.launched, "Expected launchWorkspace() to reject '$colonHome'")
+                assertTrue(
+                    workspace.message.contains("colon", ignoreCase = true) || workspace.message.contains(':'),
+                    workspace.message,
+                )
+            }
+            assertFalse(validatorCalled, "Colon-containing sdkmanHome must be rejected before calling validator")
+            assertFalse(started, "Colon-containing sdkmanHome must be rejected before spawning any process")
+
+            // Defense-in-depth real Bash check even when colon-named directories actually exist on disk.
+            val envDumpShell = writeScratchExecutable(root, "dump-shell", "printf 'OK\\n'\n").toFile()
+            val singleScript = terminalCommand(executable, realBash).last()
+            val workspaceScript = workspaceTerminalCommand(executable, realBash).last()
+            for (dirName in listOf("sdkman:single", "sdkman::double")) {
+                val colonDir = Files.createDirectory(root.resolve(dirName))
+                Files.createDirectories(colonDir.resolve("candidates/java/21.0.5-tem/bin"))
+
+                val singleProcess =
+                    ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                        .apply {
+                            environment()["ZEPHYR_SDKMAN_DIR"] = colonDir.toString()
+                            environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "java"
+                            environment()["ZEPHYR_SDKMAN_VERSION"] = "21.0.5-tem"
+                            environment()["SHELL"] = envDumpShell.absolutePath
+                        }.start()
+                assertEquals(1, singleProcess.waitFor(), "Expected single script to reject '$colonDir'")
+
+                val workspaceProcess =
+                    ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
+                        .apply {
+                            environment()["ZEPHYR_SDKMAN_DIR"] = colonDir.toString()
+                            environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "1"
+                            environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = "java"
+                            environment()["ZEPHYR_SDKMAN_VERSION_0"] = "21.0.5-tem"
+                            environment()["SHELL"] = envDumpShell.absolutePath
+                        }.start()
+                assertEquals(1, workspaceProcess.waitFor(), "Expected workspace script to reject '$colonDir'")
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun workspaceTerminalAllowsAncestorSymlinkWhileRejectingSymlinkedProjectDirectory() {
+        val root = testScratchDirectory("zephyr-terminal-ancestor-link-")
+        try {
+            val realHome = Files.createDirectories(root.resolve("var-home/alice"))
+            val realProject = Files.createDirectory(realHome.resolve("project"))
+            val linkedHome = root.resolve("home")
+            Files.createSymbolicLink(linkedHome, root.resolve("var-home"))
+
+            var started: ProcessBuilder? = null
+            val launcher =
+                JvmTerminalLauncher(
+                    terminalCandidates = listOf(executable),
+                    bash = executable,
+                    processStarter = { started = it },
+                    sdkmanHomeValidator = { null },
+                )
+
+            val viaAncestorSymlink =
+                launcher.launchWorkspace(
+                    sdkmanHome = "/tmp/sdkman",
+                    workingDirectory = linkedHome.resolve("alice/project").toString(),
+                    targets = listOf(InstallTarget("java", "21.0.5-tem")),
+                )
+            assertTrue(viaAncestorSymlink.launched, viaAncestorSymlink.message)
+            assertEquals(realProject.toRealPath().toFile(), requireNotNull(started).directory())
+
+            // Symlinked target project directory under the symlinked ancestor must still be rejected.
+            val linkedProject = realHome.resolve("linked-project")
+            Files.createSymbolicLink(linkedProject, realProject)
+            started = null
+            val rejected =
+                launcher.launchWorkspace(
+                    sdkmanHome = "/tmp/sdkman",
+                    workingDirectory = linkedHome.resolve("alice/linked-project").toString(),
+                    targets = listOf(InstallTarget("java", "21.0.5-tem")),
+                )
+            assertFalse(rejected.launched)
+            assertEquals(null, started)
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
 }

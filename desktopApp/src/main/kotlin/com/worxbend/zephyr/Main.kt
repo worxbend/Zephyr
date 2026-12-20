@@ -42,6 +42,7 @@ import com.worxbend.zephyr.runtime.AppRuntime
 import com.worxbend.zephyr.settings.AppSettingsRepository
 import com.worxbend.zephyr.settings.AppSettingsStore
 import com.worxbend.zephyr.settings.SettingsCloseResult
+import com.worxbend.zephyr.settings.SettingsFailureReason
 import com.worxbend.zephyr.settings.ThemePreference
 import com.worxbend.zephyr.settings.createAppSettingsRepository
 import com.worxbend.zephyr.settings.reducesMotion
@@ -52,10 +53,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.awt.Dimension
 import java.io.InputStream
 
+private const val SETTINGS_LOAD_FAILURE = "Settings could not be loaded; existing settings were not overwritten."
 private const val SETTINGS_NOT_SAVED_FAILURE = "Settings have not been durably saved."
 private const val SETTINGS_TIMEOUT_FAILURE = "Settings shutdown timed out; saving may still be in progress."
 private const val DEFAULT_SHUTDOWN_FAILURE = "Task shutdown or receipt persistence was not acknowledged."
 private const val SHUTDOWN_HOOK_TIMEOUT_MILLIS = 5_000L
+private const val SHUTDOWN_HOOK_OUTER_GRACE_MILLIS = 250L
 private const val WINDOW_ICON_RESOURCE = "com.worxbend.zephyr.png"
 
 internal fun loadWindowIcon(
@@ -127,7 +130,13 @@ internal class DesktopCloseStateMachine(
                 }
 
                 is SettingsCloseResult.Failed -> {
-                    updateState(state.copy(failure = SETTINGS_NOT_SAVED_FAILURE))
+                    val failureMessage =
+                        if (result.status.reason == SettingsFailureReason.Load) {
+                            SETTINGS_LOAD_FAILURE
+                        } else {
+                            SETTINGS_NOT_SAVED_FAILURE
+                        }
+                    updateState(state.copy(failure = failureMessage))
                     result
                 }
 
@@ -184,14 +193,21 @@ internal fun unregisterShutdownHook(
         false
     }
 
+internal fun shutdownHookInnerBudgetMillis(outerTimeoutMillis: Long): Long {
+    require(outerTimeoutMillis > 0L) { "Shutdown hook timeout must be positive." }
+    if (outerTimeoutMillis == 1L) return 1L
+    val grace = minOf(SHUTDOWN_HOOK_OUTER_GRACE_MILLIS, (outerTimeoutMillis / 10L).coerceAtLeast(1L))
+    return (outerTimeoutMillis - grace).coerceAtLeast(1L)
+}
+
 internal fun runShutdownHook(
     runtime: AppRuntime,
     timeoutMillis: Long = SHUTDOWN_HOOK_TIMEOUT_MILLIS,
 ) {
-    require(timeoutMillis > 0L) { "Shutdown hook timeout must be positive." }
+    val innerBudgetMillis = shutdownHookInnerBudgetMillis(timeoutMillis)
     runShutdownHook(
         isClosed = { runtime.isClosed },
-        requestClose = { runtime.requestCloseForShutdownHook(timeoutMillis = timeoutMillis) },
+        requestClose = { runtime.requestCloseForShutdownHook(timeoutMillis = innerBudgetMillis) },
         closeBestEffort = runtime::closeBestEffort,
         timeoutMillis = timeoutMillis,
     )
@@ -241,21 +257,47 @@ internal fun runDesktopMain(
     exitProcess: (Int) -> Unit = { status -> kotlin.system.exitProcess(status) },
 ) {
     val runtime = createRuntime()
-    val shutdownHook = Thread({ runShutdownHook(runtime) }, "zephyr-shutdown-hook")
-    val hookRegistered = registerShutdownHook(shutdownHook, addHook = addShutdownHook)
+    var shutdownHook: Thread? = null
+    var hookRegistered = false
     var hookUnregistered = false
     var normalExit = false
+    var primaryFailure: Throwable? = null
     try {
+        val hook = Thread({ runShutdownHook(runtime) }, "zephyr-shutdown-hook")
+        shutdownHook = hook
+        hookRegistered = registerShutdownHook(hook, addHook = addShutdownHook)
         if (hookRegistered) {
             runApplication(runtime)
             normalExit = true
         }
+    } catch (failure: Throwable) {
+        primaryFailure = failure
+        throw failure
     } finally {
         if (hookRegistered) {
-            hookUnregistered = unregisterShutdownHook(shutdownHook, removeHook = removeShutdownHook)
+            val hook = shutdownHook
+            if (hook != null) {
+                try {
+                    hookUnregistered = unregisterShutdownHook(hook, removeHook = removeShutdownHook)
+                } catch (cleanupFailure: Throwable) {
+                    if (primaryFailure != null) {
+                        primaryFailure.addSuppressed(cleanupFailure)
+                    } else {
+                        ZephyrLogger.error("Failed to unregister desktop shutdown hook.", cleanupFailure)
+                    }
+                }
+            }
         }
         if ((!hookRegistered || hookUnregistered) && !runtime.isClosed) {
-            closeBestEffort(runtime)
+            try {
+                closeBestEffort(runtime)
+            } catch (cleanupFailure: Throwable) {
+                if (primaryFailure != null) {
+                    primaryFailure.addSuppressed(cleanupFailure)
+                } else {
+                    ZephyrLogger.error("Best-effort desktop runtime close failed during exit.", cleanupFailure)
+                }
+            }
         }
     }
     if (normalExit && hookUnregistered) {

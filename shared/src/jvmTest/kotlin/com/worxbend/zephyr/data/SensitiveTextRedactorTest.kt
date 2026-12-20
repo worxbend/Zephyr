@@ -660,4 +660,97 @@ class SensitiveTextRedactorTest {
             kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
         }
     }
+
+    @Test
+    fun redactsJsonEscapedAuthorizationHeadersIdempotently() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val cases =
+            listOf(
+                """{\"Authorization\": \"Bearer eyJ.secret\", \"Host\": \"proxy.example.com\"}""" to
+                    """{\"Authorization\": \"<redacted-credentials>\", \"Host\": \"proxy.example.com\"}""",
+                """{\"Proxy-Authorization\":\"Basic dXNlcjpwYXNz\",\"Authorization\":\"Bearer tok\\\"en\"}""" to
+                    """{\"Proxy-Authorization\":\"<redacted-credentials>\",\"Authorization\":\"<redacted-credentials>\"}""",
+                """{"body": "{\"Authorization\": \"Bearer eyJ.secret\", \"Host\": \"proxy.example.com\"}"}""" to
+                    """{"body": "{\"Authorization\": \"<redacted-credentials>\", \"Host\": \"proxy.example.com\"}"}""",
+                """{"body": "{\"Authorization\": \"Bearer tok\\\\\"}", "ok": true}""" to
+                    """{"body": "{\"Authorization\": \"<redacted-credentials>\"}", "ok": true}""",
+                """{"body": "{\"Authorization\": \"Bearer truncated-secret", "Host": "proxy.example.com"}""" to
+                    """{"body": "{\"Authorization\": \"<redacted-credentials>", "Host": "proxy.example.com"}""",
+                """{\"Authorization\": \"Bearer truncated-eol""" to
+                    """{\"Authorization\": \"<redacted-credentials>""",
+                """{\"Authorization\": [\"Bearer sec]ret\", \"Bearer tok\\\"en\"], \"Host\": \"api.example.com\"}""" to
+                    """{\"Authorization\": [<redacted-credentials>], \"Host\": \"api.example.com\"}""",
+                """{\"Authorization\": token123, \"Host\": \"proxy.example.com\"}""" to
+                    """{\"Authorization\": <redacted-credentials>, \"Host\": \"proxy.example.com\"}""",
+                """{\"X-Authorization\": \"visible-non-auth-header\"}""" to
+                    """{\"X-Authorization\": \"visible-non-auth-header\"}""",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            assertFalse(actual.contains("eyJ.secret"), "leaked secret for $input: $actual")
+            assertFalse(actual.contains("dXNlcjpwYXNz"), "leaked basic auth for $input: $actual")
+            assertFalse(actual.contains("truncated-secret"), "leaked truncated secret for $input: $actual")
+            assertFalse(actual.contains("truncated-eol"), "leaked eol secret for $input: $actual")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
+
+    @Test
+    fun resetsUnclosedQuotesAcrossNewlinesTracksEscapedQuotesAndHandlesCustomMultiParamSchemesLinearly() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val cases =
+            listOf(
+                "note: \"unclosed\n{msg=\"a}b\", Authorization=Bearer secret-token, Host=proxy.example.com}" to
+                    "note: \"unclosed\n{msg=\"a}b\", Authorization=<redacted-credentials>, Host=proxy.example.com}",
+                "note: \"unclosed\r\n{msg=\"a}b\", Authorization=Bearer secret-token; Host=proxy.example.com}" to
+                    "note: \"unclosed\r\n{msg=\"a}b\", Authorization=<redacted-credentials>; Host=proxy.example.com}",
+                "note: \"unclosed\n{msg=\"a}b\", Authorization=Bearer secret-token}" to
+                    "note: \"unclosed\n{msg=\"a}b\", Authorization=<redacted-credentials>}",
+                "note: 'unclosed\n{msg='a}b', Authorization=Bearer secret-token, Host=proxy.example.com}" to
+                    "note: 'unclosed\n{msg='a}b', Authorization=<redacted-credentials>, Host=proxy.example.com}",
+                "note: 'unclosed\r\n{msg='a}b', Authorization=Bearer secret-token; Host=proxy.example.com}" to
+                    "note: 'unclosed\r\n{msg='a}b', Authorization=<redacted-credentials>; Host=proxy.example.com}",
+                "note: 'unclosed\n{msg='a}b', Authorization=Bearer secret-token}" to
+                    "note: 'unclosed\n{msg='a}b', Authorization=<redacted-credentials>}",
+                """{msg="a\"b}c", Authorization=Bearer secret-token, Host=proxy.example.com}""" to
+                    """{msg="a\"b}c", Authorization=<redacted-credentials>, Host=proxy.example.com}""",
+                """{msg='a\'b}c', Authorization=Bearer secret-token, Host=proxy.example.com}""" to
+                    """{msg='a\'b}c', Authorization=<redacted-credentials>, Host=proxy.example.com}""",
+                """{msg="trailing\\", Authorization=Bearer secret-token}""" to
+                    """{msg="trailing\\", Authorization=<redacted-credentials>}""",
+                """{Authorization=CustomScheme key=val1, sig=secret-sig}""" to
+                    """{Authorization=<redacted-credentials>}""",
+                """{Authorization=Vendor-Auth_1 key.id=abc, realm="x}y", mac=secret-mac}""" to
+                    """{Authorization=<redacted-credentials>}""",
+                """{Authorization=Basic dXNlcjpwYXNz==, Host=proxy.example.com}""" to
+                    """{Authorization=<redacted-credentials>, Host=proxy.example.com}""",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            assertFalse(actual.contains("secret"), "leaked secret for $input: $actual")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+
+        // Linear-time scanning on long runs of unclosed double/single quotes before authorization headers.
+        val adversarialInputs =
+            listOf(
+                "\"".repeat(20_000) + " Authorization=Bearer secret-token",
+                " '".repeat(20_000) + " Authorization=Bearer secret-token",
+                "\"unclosed\n".repeat(5_000) + "{msg=\"a}b\", Authorization=Bearer secret-token, Host=proxy.example.com}",
+            )
+        adversarialInputs.forEach { input ->
+            val started = System.nanoTime()
+            val redacted = redactor.redact(input)
+            val elapsedMillis = (System.nanoTime() - started) / 1_000_000
+            assertTrue(elapsedMillis < 10_000L, "Redaction took ${elapsedMillis}ms for input length ${input.length}")
+            assertFalse(redacted.contains("secret-token"), "leaked secret in adversarial input")
+            assertTrue(redacted.contains("<redacted-credentials>"))
+            if (input.endsWith("Host=proxy.example.com}")) {
+                assertTrue(redacted.endsWith("Authorization=<redacted-credentials>, Host=proxy.example.com}"))
+            }
+            kotlin.test.assertEquals(redacted, redactor.redact(redacted), "idempotency failed for adversarial input")
+        }
+    }
 }
