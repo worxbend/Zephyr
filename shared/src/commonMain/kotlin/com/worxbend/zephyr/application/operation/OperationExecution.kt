@@ -72,7 +72,12 @@ internal class OperationExecution(
             }
 
             SdkmanSelfUpdateStatus.UpToDate -> {
-                CommandOutcome(success = true, message = "SDKMAN is up to date.")
+                CommandOutcome(
+                    success = true,
+                    message =
+                        "Verified the native SDKMAN home layout and refreshed candidate metadata with Zephyr's " +
+                            "built-in pure-Kotlin core.",
+                )
             }
 
             SdkmanSelfUpdateStatus.Updated -> {
@@ -81,22 +86,24 @@ internal class OperationExecution(
 
             is SdkmanSelfUpdateStatus.Failed -> {
                 val status =
-                    if (isIndeterminateSelfUpdateFailureMessage(result.message)) {
+                    if (result.indeterminate) {
                         CommandOutcomeStatus.Indeterminate
                     } else {
                         CommandOutcomeStatus.Failed
                     }
-                CommandOutcome(success = false, message = result.message, status = status)
+                val fallback =
+                    if (result.indeterminate) {
+                        "SDKMAN update outcome could not be verified."
+                    } else {
+                        "unexpected error"
+                    }
+                CommandOutcome(
+                    success = false,
+                    message = result.message.takeIf(String::isNotBlank) ?: fallback,
+                    status = status,
+                )
             }
         }
-}
-
-private fun isIndeterminateSelfUpdateFailureMessage(message: String): Boolean {
-    val normalized = message.lowercase()
-    return "timed out" in normalized ||
-        "timeout" in normalized ||
-        "incomplete output" in normalized ||
-        "truncated" in normalized
 }
 
 internal fun CommandOutcome.operationStepStatus(): OperationStepStatus =

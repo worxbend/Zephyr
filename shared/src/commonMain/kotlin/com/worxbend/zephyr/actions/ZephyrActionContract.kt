@@ -116,7 +116,8 @@ private val ZEPHYR_ACTION_DESCRIPTORS: Map<ZephyrAction, ZephyrActionDescriptor>
                 ZephyrActionDescriptor(
                     ZephyrActionIds.CHECK_SDKMAN_UPDATES,
                     "Check SDKMAN updates",
-                    "Open review for SDKMAN self-update.",
+                    "Open review to verify \$SDKMAN_DIR and refresh SDKMAN API v2 metadata with Zephyr's built-in " +
+                        "pure-Kotlin core without modifying external CLI files or executing remote shell scripts.",
                     true,
                 )
             }

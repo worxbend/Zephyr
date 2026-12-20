@@ -63,6 +63,9 @@ class JvmSdkmanRepository internal constructor(
     private val platformResolver: (NioPath, SdkmanConfig) -> SdkmanPlatform = { home, config ->
         SdkmanPlatform.resolveForHome(home, config)
     },
+    private val checksumVerifier: suspend (NioPath, Map<String, String>, Boolean) -> ChecksumVerificationResult =
+        SdkmanChecksumVerifier::verify,
+    private val hookNormalizer: (String, String, SdkmanPlatform, NioPath) -> NioPath = SdkmanHookNormalizer::normalize,
 ) : SdkmanRepository {
     constructor(
         fileSystem: FileSystem,
@@ -88,6 +91,7 @@ class JvmSdkmanRepository internal constructor(
     private var catalogPublishSequence = 0L
     private var catalogCache: CatalogCacheEntry? = null
     private val protectedVersionsMutex = Mutex()
+    private val operationMutex = Mutex()
 
     override suspend fun detect(): SdkmanStatus =
         withContext(ioDispatcher) {
@@ -417,37 +421,42 @@ class JvmSdkmanRepository internal constructor(
         }
     }
 
-    override suspend fun refreshCandidateMetadata(): CommandOutcome {
-        invalidateCatalogCache()
-        return try {
-            val env = ensureEnvironment()
-            val config = loadConfig(env.home)
-            val ids = apiClient.fetchCandidateIds(config, METADATA_REFRESH_TIMEOUT)
-            val homeNio = requireHomeNio(env.home)
-            val platform = resolvePlatform(homeNio, config)
-            withContext(ioDispatcher) {
-                filesystemManager.bootstrapStandaloneHome(homeNio, platform)
-                filesystemManager.writeCandidatesCache(homeNio, ids)
-            }
-            CommandOutcome(true, "Candidate metadata refreshed (${ids.size} candidates).")
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (exception: SdkmanApiException) {
-            ZephyrLogger.warn("SDKMAN metadata refresh failed (timedOut=${exception.timedOut}, status=${exception.statusCode}).")
-            CommandOutcome(
-                success = false,
-                message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to refresh candidate metadata." },
-            )
-        } catch (exception: IOException) {
-            ZephyrLogger.warn("Unable to persist SDKMAN candidate metadata.", exception)
-            CommandOutcome(
-                success = false,
-                message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to persist candidate metadata." },
-            )
-        } finally {
+    override suspend fun refreshCandidateMetadata(): CommandOutcome =
+        operationMutex.withLock {
             invalidateCatalogCache()
+            try {
+                val env = ensureEnvironment()
+                val config = loadConfig(env.home)
+                val ids = apiClient.fetchCandidateIds(config, METADATA_REFRESH_TIMEOUT)
+                val homeNio = requireHomeNio(env.home)
+                val platform = resolvePlatform(homeNio, config)
+                withContext(ioDispatcher) {
+                    filesystemManager.bootstrapStandaloneHome(homeNio, platform)
+                    val refreshedEnv = refreshEnvironment()
+                    val canonicalHomeNio = requireHomeNio(refreshedEnv.home)
+                    sweepAbandonedArtifactsBestEffort(canonicalHomeNio)
+                    filesystemManager.writeCandidatesCache(canonicalHomeNio, ids)
+                }
+                CommandOutcome(true, "Candidate metadata refreshed (${ids.size} candidates).")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: SdkmanApiException) {
+                ZephyrLogger.warn("SDKMAN metadata refresh failed (timedOut=${exception.timedOut}, status=${exception.statusCode}).")
+                CommandOutcome(
+                    success = false,
+                    message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to refresh candidate metadata." },
+                    status = if (exception.timedOut) CommandOutcomeStatus.Indeterminate else CommandOutcomeStatus.Failed,
+                )
+            } catch (exception: IOException) {
+                ZephyrLogger.warn("Unable to persist SDKMAN candidate metadata.", exception)
+                CommandOutcome(
+                    success = false,
+                    message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to persist candidate metadata." },
+                )
+            } finally {
+                invalidateCatalogCache()
+            }
         }
-    }
 
     override suspend fun selfUpdate(): SdkmanSelfUpdateStatus {
         val status = detect()
@@ -461,7 +470,8 @@ class JvmSdkmanRepository internal constructor(
             SdkmanSelfUpdateStatus.UpToDate
         } else {
             SdkmanSelfUpdateStatus.Failed(
-                outcome.message.ifBlank { "Unable to verify SDKMAN API connectivity and refresh metadata." },
+                message = outcome.message.ifBlank { "Unable to verify SDKMAN API connectivity and refresh metadata." },
+                indeterminate = outcome.status == CommandOutcomeStatus.Indeterminate,
             )
         }
     }
@@ -471,110 +481,160 @@ class JvmSdkmanRepository internal constructor(
         version: String,
     ): CommandOutcome {
         invalidCommandInput(candidate, version)?.let { return it }
-        invalidateCatalogCache()
-        return try {
-            val env = ensureEnvironment()
-            val home = env.home
-            val homeNio = requireHomeNio(home)
-            val target = versionPath(home, candidate, version)
-            when (withContext(ioDispatcher) { versionPathState(home, target) }) {
-                PathPostcondition.Satisfied -> return alreadySatisfied("$version is already installed.")
-                PathPostcondition.Indeterminate -> return indeterminate("The existing $version installation could not be verified safely.")
-                PathPostcondition.Unsatisfied -> Unit
-            }
-
-            val config = loadConfig(home)
-            val platform = resolvePlatform(homeNio, config)
-            withContext(ioDispatcher) {
-                filesystemManager.bootstrapStandaloneHome(homeNio, platform)
-            }
-
-            val valid = apiClient.validateVersion(candidate, version, platform, config, SDKMAN_READ_TIMEOUT)
-            if (!valid) {
-                return CommandOutcome(false, "$candidate $version is not available for ${platform.apiCode}.")
-            }
-
-            val spec = apiClient.resolveBrokerDownload(candidate, version, platform, config, SDKMAN_READ_TIMEOUT)
-            if (spec.archiveType != SdkmanArchiveType.Unknown && !spec.archiveType.isNativelySupported) {
-                return CommandOutcome(
-                    false,
-                    "Archive format '${spec.archiveType.headerValue}' for $candidate $version is not supported natively.",
-                )
-            }
-
-            val stagingDir = withContext(ioDispatcher) { filesystemManager.createOperationStagingDir(homeNio) }
+        return operationMutex.withLock {
+            invalidateCatalogCache()
             try {
-                val archivePath = stagingDir.resolve("$candidate-$version.bin")
-                val downloaded = apiClient.downloadArtifact(spec, archivePath, config, INSTALL_TIMEOUT)
-                if (!downloaded.resolvedArchiveType.isNativelySupported) {
-                    return CommandOutcome(
+                var env = ensureEnvironment()
+                var home = env.home
+                var homeNio = requireHomeNio(home)
+                var bootstrapped = false
+                var config: SdkmanConfig? = null
+                var platform: SdkmanPlatform? = null
+
+                when (val root = withContext(ioDispatcher) { inspector(home).safeRoot() }) {
+                    FilesystemInspection.Safe -> {}
+
+                    FilesystemInspection.Missing -> {
+                        val initialConfig = loadConfig(home)
+                        val initialPlatform = resolvePlatform(homeNio, initialConfig)
+                        withContext(ioDispatcher) {
+                            filesystemManager.bootstrapStandaloneHome(homeNio, initialPlatform)
+                            env = refreshEnvironment()
+                        }
+                        home = env.home
+                        homeNio = requireHomeNio(home)
+                        config = loadConfig(home)
+                        platform = resolvePlatform(homeNio, config)
+                        bootstrapped = true
+                    }
+
+                    FilesystemInspection.UnsafeSymlink,
+                    FilesystemInspection.NotDirectory,
+                    -> {
+                        return@withLock indeterminate("The SDKMAN home directory could not be verified safely.")
+                    }
+
+                    is FilesystemInspection.IoError -> {
+                        ZephyrLogger.warn("Unable to inspect SDKMAN home directory before installing $candidate $version.", root.cause)
+                        return@withLock indeterminate("The SDKMAN home directory could not be verified safely.")
+                    }
+                }
+
+                val target = versionPath(home, candidate, version)
+                when (withContext(ioDispatcher) { versionPathState(home, target) }) {
+                    PathPostcondition.Satisfied -> {
+                        return@withLock alreadySatisfied("$version is already installed.")
+                    }
+
+                    PathPostcondition.Indeterminate -> {
+                        return@withLock indeterminate("The existing $version installation could not be verified safely.")
+                    }
+
+                    PathPostcondition.Unsatisfied -> {}
+                }
+
+                val activeConfig = config ?: loadConfig(home)
+                val activePlatform = platform ?: resolvePlatform(homeNio, activeConfig)
+                withContext(ioDispatcher) {
+                    if (!bootstrapped) {
+                        filesystemManager.bootstrapStandaloneHome(homeNio, activePlatform)
+                    }
+                    sweepAbandonedArtifactsBestEffort(homeNio)
+                }
+
+                val valid = apiClient.validateVersion(candidate, version, activePlatform, activeConfig, SDKMAN_READ_TIMEOUT)
+                if (!valid) {
+                    return@withLock CommandOutcome(false, "$candidate $version is not available for ${activePlatform.apiCode}.")
+                }
+
+                val spec = apiClient.resolveBrokerDownload(candidate, version, activePlatform, activeConfig, SDKMAN_READ_TIMEOUT)
+                if (spec.archiveType != SdkmanArchiveType.Unknown && !spec.archiveType.isNativelySupported) {
+                    return@withLock CommandOutcome(
                         false,
-                        "Unsupported archive format '${downloaded.resolvedArchiveType.headerValue}' for $candidate $version.",
+                        "Archive format '${spec.archiveType.headerValue}' for $candidate $version is not supported natively.",
                     )
                 }
 
-                when (val checksum = SdkmanChecksumVerifier.verify(archivePath, spec.checksums, config.checksumEnable)) {
-                    is ChecksumVerificationResult.Failed -> {
-                        return CommandOutcome(false, checksum.reason)
+                val stagingDir = withContext(ioDispatcher) { filesystemManager.createOperationStagingDir(homeNio) }
+                try {
+                    val archivePath = stagingDir.resolve("$candidate-$version.bin")
+                    val downloaded = apiClient.downloadArtifact(spec, archivePath, activeConfig, INSTALL_TIMEOUT)
+                    if (!downloaded.resolvedArchiveType.isNativelySupported) {
+                        return@withLock CommandOutcome(
+                            false,
+                            "Unsupported archive format '${downloaded.resolvedArchiveType.headerValue}' for $candidate $version.",
+                        )
                     }
 
-                    ChecksumVerificationResult.SkippedDisabled,
-                    ChecksumVerificationResult.SkippedNoneAdvertised,
-                    is ChecksumVerificationResult.Verified,
-                    -> {}
-                }
-
-                val extractDir = stagingDir.resolve("extract")
-                withContext(ioDispatcher) {
-                    archiveExtractor.extract(archivePath, downloaded.resolvedArchiveType, extractDir)
-                    val normalizedRoot = SdkmanHookNormalizer.normalize(candidate, version, platform, extractDir)
-                    filesystemManager.promoteStagedVersion(homeNio, candidate, version, normalizedRoot)
-                    runCatching {
-                        filesystemManager.writeMetadataHeaders(homeNio, candidate, version, spec.rawSdkmanHeaders)
-                    }.onFailure { failure ->
-                        ZephyrLogger.warn("Unable to write SDKMAN metadata headers for $candidate $version.", failure)
-                    }
-                }
-            } finally {
-                withContext(NonCancellable + ioDispatcher) {
-                    runCatching { filesystemManager.deleteDirectoryNoFollow(stagingDir) }
-                        .onFailure { failure ->
-                            ZephyrLogger.warn("Unable to clean SDKMAN staging directory.", failure)
+                    when (
+                        val checksum =
+                            withContext(ioDispatcher) {
+                                checksumVerifier(archivePath, spec.checksums, activeConfig.checksumEnable)
+                            }
+                    ) {
+                        is ChecksumVerificationResult.Failed -> {
+                            return@withLock CommandOutcome(false, checksum.reason)
                         }
-                }
-            }
 
-            val postcondition = withContext(ioDispatcher) { versionPathState(home, target) }
-            when (postcondition) {
-                PathPostcondition.Satisfied -> CommandOutcome(true, "Installed $version.")
-                PathPostcondition.Unsatisfied -> CommandOutcome(false, "Install finished, but $version is not present.")
-                PathPostcondition.Indeterminate -> indeterminate("Install finished, but $version could not be verified safely.")
+                        ChecksumVerificationResult.SkippedDisabled,
+                        ChecksumVerificationResult.SkippedNoneAdvertised,
+                        is ChecksumVerificationResult.Verified,
+                        -> {}
+                    }
+
+                    val extractDir = stagingDir.resolve("extract")
+                    withContext(ioDispatcher) {
+                        archiveExtractor.extract(archivePath, downloaded.resolvedArchiveType, extractDir)
+                        val normalizedRoot = hookNormalizer(candidate, version, activePlatform, extractDir)
+                        currentCoroutineContext().ensureActive()
+                        filesystemManager.promoteStagedVersion(homeNio, candidate, version, normalizedRoot)
+                        runCatching {
+                            filesystemManager.writeMetadataHeaders(homeNio, candidate, version, spec.rawSdkmanHeaders)
+                        }.onFailure { failure ->
+                            ZephyrLogger.warn("Unable to write SDKMAN metadata headers for $candidate $version.", failure)
+                        }
+                    }
+                } finally {
+                    withContext(NonCancellable + ioDispatcher) {
+                        runCatching { filesystemManager.deleteDirectoryNoFollow(stagingDir) }
+                            .onFailure { failure ->
+                                ZephyrLogger.warn("Unable to clean SDKMAN staging directory.", failure)
+                            }
+                    }
+                }
+
+                val postcondition = withContext(ioDispatcher) { versionPathState(home, target) }
+                when (postcondition) {
+                    PathPostcondition.Satisfied -> CommandOutcome(true, "Installed $version.")
+                    PathPostcondition.Unsatisfied -> CommandOutcome(false, "Install finished, but $version is not present.")
+                    PathPostcondition.Indeterminate -> indeterminate("Install finished, but $version could not be verified safely.")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: SdkmanApiException) {
+                ZephyrLogger.warn("SDKMAN install network failure for $candidate $version (timedOut=${exception.timedOut}).")
+                CommandOutcome(
+                    success = false,
+                    message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to download $candidate $version." },
+                )
+            } catch (exception: SdkmanArchiveException) {
+                ZephyrLogger.warn("SDKMAN archive extraction failure for $candidate $version.", exception)
+                CommandOutcome(
+                    success = false,
+                    message =
+                        redactErrorOutput(
+                            exception.message.orEmpty(),
+                        ).ifBlank { "Archive verification or extraction failed for $version." },
+                )
+            } catch (exception: IOException) {
+                ZephyrLogger.warn("SDKMAN filesystem failure while installing $candidate $version.", exception)
+                CommandOutcome(
+                    success = false,
+                    message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Filesystem error while installing $version." },
+                )
+            } finally {
+                invalidateCatalogCache()
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (exception: SdkmanApiException) {
-            ZephyrLogger.warn("SDKMAN install network failure for $candidate $version (timedOut=${exception.timedOut}).")
-            CommandOutcome(
-                success = false,
-                message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to download $candidate $version." },
-            )
-        } catch (exception: SdkmanArchiveException) {
-            ZephyrLogger.warn("SDKMAN archive extraction failure for $candidate $version.", exception)
-            CommandOutcome(
-                success = false,
-                message =
-                    redactErrorOutput(
-                        exception.message.orEmpty(),
-                    ).ifBlank { "Archive verification or extraction failed for $version." },
-            )
-        } catch (exception: IOException) {
-            ZephyrLogger.warn("SDKMAN filesystem failure while installing $candidate $version.", exception)
-            CommandOutcome(
-                success = false,
-                message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Filesystem error while installing $version." },
-            )
-        } finally {
-            invalidateCatalogCache()
         }
     }
 
@@ -583,64 +643,76 @@ class JvmSdkmanRepository internal constructor(
         version: String,
     ): CommandOutcome {
         invalidCommandInput(candidate, version)?.let { return it }
-        val env = ensureEnvironment()
-        when (val currentDefault = withContext(ioDispatcher) { defaultVersionLookup(env.home, candidate) }) {
-            is DefaultVersionLookup.Resolved -> {
-                if (currentDefault.version == version) {
-                    return CommandOutcome(false, "Choose another default before uninstalling $version.")
+        return operationMutex.withLock {
+            val env = ensureEnvironment()
+            when (val currentDefault = withContext(ioDispatcher) { defaultVersionLookup(env.home, candidate) }) {
+                is DefaultVersionLookup.Resolved -> {
+                    if (currentDefault.version == version) {
+                        return@withLock CommandOutcome(false, "Choose another default before uninstalling $version.")
+                    }
                 }
-            }
 
-            DefaultVersionLookup.Unverifiable -> {
-                return indeterminate("The current default for $candidate could not be verified safely.")
-            }
+                DefaultVersionLookup.Unverifiable -> {
+                    return@withLock indeterminate("The current default for $candidate could not be verified safely.")
+                }
 
-            DefaultVersionLookup.Absent,
-            DefaultVersionLookup.BrokenOrEscaping,
-            -> {}
-        }
-        val protected =
-            try {
-                protectedVersions()
-            } catch (exception: CancellationException) {
-                throw exception
-            } catch (exception: Exception) {
-                ZephyrLogger.warn("Unable to read protected SDKMAN versions before uninstalling $candidate $version.", exception)
-                return failedPreDispatchOutcome("Unable to verify protected versions before uninstalling $version", exception)
+                DefaultVersionLookup.Absent,
+                DefaultVersionLookup.BrokenOrEscaping,
+                -> {}
             }
-        if (ProtectedVersion(candidate, version) in protected) {
-            return CommandOutcome(false, "Unpin $version before uninstalling it.")
-        }
-        invalidateCatalogCache()
-        return try {
-            val target = versionPath(env.home, candidate, version)
-            when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
-                PathPostcondition.Unsatisfied -> return alreadySatisfied("$version is already absent.")
-                PathPostcondition.Indeterminate -> return indeterminate("The $version installation could not be verified safely.")
-                PathPostcondition.Satisfied -> Unit
+            val protected =
+                try {
+                    protectedVersions()
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: Exception) {
+                    ZephyrLogger.warn("Unable to read protected SDKMAN versions before uninstalling $candidate $version.", exception)
+                    return@withLock failedPreDispatchOutcome(
+                        "Unable to verify protected versions before uninstalling $version",
+                        exception,
+                    )
+                }
+            if (ProtectedVersion(candidate, version) in protected) {
+                return@withLock CommandOutcome(false, "Unpin $version before uninstalling it.")
             }
-            val homeNio = requireHomeNio(env.home)
-            withContext(ioDispatcher) {
-                filesystemManager.uninstallVersion(homeNio, candidate, version, removeCurrentIfPointingToVersion = false)
-            }
-            when (withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }) {
-                PathPostcondition.Satisfied -> CommandOutcome(true, "Uninstalled $version.")
-                PathPostcondition.Unsatisfied -> CommandOutcome(false, "Uninstall finished, but $version is still installed.")
-                PathPostcondition.Indeterminate -> indeterminate("Uninstall finished, but $version removal could not be verified.")
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (exception: IOException) {
-            ZephyrLogger.warn("Unable to uninstall $candidate $version.", exception)
-            val postcondition =
-                withContext(ioDispatcher) { versionPathState(env.home, versionPath(env.home, candidate, version)).inverted() }
-            if (postcondition == PathPostcondition.Unsatisfied) {
-                CommandOutcome(false, redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to uninstall $version." })
-            } else {
-                indeterminate("Uninstall encountered an I/O error and the resulting state of $version could not be confirmed.")
-            }
-        } finally {
             invalidateCatalogCache()
+            try {
+                val target = versionPath(env.home, candidate, version)
+                when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
+                    PathPostcondition.Unsatisfied -> {
+                        return@withLock alreadySatisfied("$version is already absent.")
+                    }
+
+                    PathPostcondition.Indeterminate -> {
+                        return@withLock indeterminate("The $version installation could not be verified safely.")
+                    }
+
+                    PathPostcondition.Satisfied -> {}
+                }
+                val homeNio = requireHomeNio(env.home)
+                withContext(ioDispatcher) {
+                    sweepAbandonedArtifactsBestEffort(homeNio)
+                    filesystemManager.uninstallVersion(homeNio, candidate, version, removeCurrentIfPointingToVersion = false)
+                }
+                when (withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }) {
+                    PathPostcondition.Satisfied -> CommandOutcome(true, "Uninstalled $version.")
+                    PathPostcondition.Unsatisfied -> CommandOutcome(false, "Uninstall finished, but $version is still installed.")
+                    PathPostcondition.Indeterminate -> indeterminate("Uninstall finished, but $version removal could not be verified.")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: IOException) {
+                ZephyrLogger.warn("Unable to uninstall $candidate $version.", exception)
+                val postcondition =
+                    withContext(ioDispatcher) { versionPathState(env.home, versionPath(env.home, candidate, version)).inverted() }
+                if (postcondition == PathPostcondition.Unsatisfied) {
+                    CommandOutcome(false, redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to uninstall $version." })
+                } else {
+                    indeterminate("Uninstall encountered an I/O error and the resulting state of $version could not be confirmed.")
+                }
+            } finally {
+                invalidateCatalogCache()
+            }
         }
     }
 
@@ -649,42 +721,51 @@ class JvmSdkmanRepository internal constructor(
         version: String,
     ): CommandOutcome {
         invalidCommandInput(candidate, version)?.let { return it }
-        val env = ensureEnvironment()
-        when (withContext(ioDispatcher) { versionPathState(env.home, versionPath(env.home, candidate, version)) }) {
-            PathPostcondition.Unsatisfied -> return CommandOutcome(false, "Install $version before making it the default.")
-            PathPostcondition.Indeterminate -> return indeterminate("The $version installation could not be verified safely.")
-            PathPostcondition.Satisfied -> Unit
-        }
-        when (val currentDefault = withContext(ioDispatcher) { defaultVersionLookup(env.home, candidate) }) {
-            is DefaultVersionLookup.Resolved -> {
-                if (currentDefault.version == version) {
-                    return alreadySatisfied("$version is already the default.")
+        return operationMutex.withLock {
+            val env = ensureEnvironment()
+            when (withContext(ioDispatcher) { versionPathState(env.home, versionPath(env.home, candidate, version)) }) {
+                PathPostcondition.Unsatisfied -> {
+                    return@withLock CommandOutcome(false, "Install $version before making it the default.")
                 }
-            }
 
-            DefaultVersionLookup.Unverifiable -> {
-                return indeterminate("The current default for $candidate could not be verified safely.")
-            }
+                PathPostcondition.Indeterminate -> {
+                    return@withLock indeterminate("The $version installation could not be verified safely.")
+                }
 
-            DefaultVersionLookup.Absent,
-            DefaultVersionLookup.BrokenOrEscaping,
-            -> {}
-        }
-        return try {
-            val homeNio = requireHomeNio(env.home)
-            withContext(ioDispatcher) {
-                filesystemManager.setDefaultLink(homeNio, candidate, version)
+                PathPostcondition.Satisfied -> {}
             }
-            when (withContext(ioDispatcher) { defaultPostcondition(env.home, candidate, version) }) {
-                PathPostcondition.Satisfied -> CommandOutcome(true, "Default set to $version.")
-                PathPostcondition.Unsatisfied -> CommandOutcome(false, "Default update finished, but the default is not $version.")
-                PathPostcondition.Indeterminate -> indeterminate("Default update finished, but the active link could not be verified.")
+            when (val currentDefault = withContext(ioDispatcher) { defaultVersionLookup(env.home, candidate) }) {
+                is DefaultVersionLookup.Resolved -> {
+                    if (currentDefault.version == version) {
+                        return@withLock alreadySatisfied("$version is already the default.")
+                    }
+                }
+
+                DefaultVersionLookup.Unverifiable -> {
+                    return@withLock indeterminate("The current default for $candidate could not be verified safely.")
+                }
+
+                DefaultVersionLookup.Absent,
+                DefaultVersionLookup.BrokenOrEscaping,
+                -> {}
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (exception: IOException) {
-            ZephyrLogger.warn("Unable to set default $candidate $version.", exception)
-            CommandOutcome(false, redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to set default to $version." })
+            try {
+                val homeNio = requireHomeNio(env.home)
+                withContext(ioDispatcher) {
+                    sweepAbandonedArtifactsBestEffort(homeNio)
+                    filesystemManager.setDefaultLink(homeNio, candidate, version)
+                }
+                when (withContext(ioDispatcher) { defaultPostcondition(env.home, candidate, version) }) {
+                    PathPostcondition.Satisfied -> CommandOutcome(true, "Default set to $version.")
+                    PathPostcondition.Unsatisfied -> CommandOutcome(false, "Default update finished, but the default is not $version.")
+                    PathPostcondition.Indeterminate -> indeterminate("Default update finished, but the active link could not be verified.")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: IOException) {
+                ZephyrLogger.warn("Unable to set default $candidate $version.", exception)
+                CommandOutcome(false, redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to set default to $version." })
+            }
         }
     }
 
@@ -695,132 +776,150 @@ class JvmSdkmanRepository internal constructor(
         if (!isValidCandidate(candidate)) return invalidCandidateOutcome()
         if (versions.isEmpty()) return CommandOutcome(false, "Select at least one version to clean.")
         if (versions.any { !isValidVersion(it) }) return invalidVersionOutcome()
-        val env = ensureEnvironment()
-        val default =
-            when (val currentDefault = withContext(ioDispatcher) { defaultVersionLookup(env.home, candidate) }) {
-                is DefaultVersionLookup.Resolved -> {
-                    currentDefault.version
-                }
-
-                DefaultVersionLookup.Unverifiable -> {
-                    return indeterminate("The current default for $candidate could not be verified safely.")
-                }
-
-                DefaultVersionLookup.Absent,
-                DefaultVersionLookup.BrokenOrEscaping,
-                -> {
-                    null
-                }
-            }
-        val requestedVersions = versions.distinct()
-        val eligible = requestedVersions.filterNot { it == default }
-        if (eligible.size != requestedVersions.size) {
-            return CommandOutcome(false, "Choose another default version before cleaning this one.")
-        }
-        val protected =
-            try {
-                protectedVersions()
-            } catch (exception: CancellationException) {
-                throw exception
-            } catch (exception: Exception) {
-                ZephyrLogger.warn("Unable to read protected SDKMAN versions before cleaning $candidate.", exception)
-                return failedPreDispatchOutcome("Unable to verify protected versions before cleaning", exception)
-            }
-        if (eligible.any { ProtectedVersion(candidate, it) in protected }) {
-            return CommandOutcome(false, "Unpin protected versions before cleaning them.")
-        }
-        val installed =
-            try {
-                withContext(ioDispatcher) { installedVersionsFor(env.home, candidate).toSet() }
-            } catch (exception: IllegalStateException) {
-                ZephyrLogger.warn("Unable to read installed versions for $candidate before cleanup.", exception)
-                return failedPreDispatchOutcome("Unable to verify installed versions for $candidate before cleaning", exception)
-            }
-        val evidence =
-            try {
-                versionReport(candidate, env, installed, default, validateDirectory = false)
-            } catch (exception: IllegalStateException) {
-                ZephyrLogger.warn("Unable to verify local-only versions before cleanup for $candidate.", exception)
-                return CommandOutcome(false, "Unable to verify local-only versions. Try scanning again.")
-            }
-        if (!evidence.isTrusted) {
-            ZephyrLogger.warn(
-                "Cleanup blocked because SDKMAN version evidence was incomplete for $candidate (issues=${evidence.issues.size}).",
-            )
-            return CommandOutcome(false, "Cleanup is blocked because live SDKMAN version evidence is incomplete.")
-        }
-        val localOnlyVersions =
-            evidence.versions
-                .filter { it.isConfirmedLocalOnly && it.version in installed }
-                .map { it.version }
-                .toSet()
-        if (eligible.any { it !in localOnlyVersions }) {
-            return CommandOutcome(false, "Only versions confirmed as local-only can be cleaned.")
-        }
-        invalidateCatalogCache()
-        val homeNio = requireHomeNio(env.home)
-        val outcomes = mutableListOf<CommandOutcome>()
-        try {
-            eligible.forEach { version ->
-                val target = versionPath(env.home, candidate, version)
-                when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
-                    PathPostcondition.Unsatisfied -> {
-                        outcomes += alreadySatisfied("$version is already absent.")
-                        return@forEach
+        return operationMutex.withLock {
+            val env = ensureEnvironment()
+            val default =
+                when (val currentDefault = withContext(ioDispatcher) { defaultVersionLookup(env.home, candidate) }) {
+                    is DefaultVersionLookup.Resolved -> {
+                        currentDefault.version
                     }
 
-                    PathPostcondition.Indeterminate -> {
-                        outcomes += indeterminate("The $version installation could not be verified safely.")
-                        return@forEach
+                    DefaultVersionLookup.Unverifiable -> {
+                        return@withLock indeterminate("The current default for $candidate could not be verified safely.")
                     }
 
-                    PathPostcondition.Satisfied -> {}
-                }
-                outcomes +=
-                    try {
-                        withContext(ioDispatcher) {
-                            filesystemManager.uninstallVersion(homeNio, candidate, version, removeCurrentIfPointingToVersion = false)
-                        }
-                        when (withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }) {
-                            PathPostcondition.Satisfied -> CommandOutcome(true, "Cleaned $version.")
-                            PathPostcondition.Unsatisfied -> CommandOutcome(false, "$version is still installed after cleanup.")
-                            PathPostcondition.Indeterminate -> indeterminate("Could not verify whether $version was removed.")
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (exception: IOException) {
-                        ZephyrLogger.warn("Cleanup failed for $candidate $version.", exception)
-                        CommandOutcome(false, redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to clean $version." })
+                    DefaultVersionLookup.Absent,
+                    DefaultVersionLookup.BrokenOrEscaping,
+                    -> {
+                        null
                     }
+                }
+            val requestedVersions = versions.distinct()
+            val eligible = requestedVersions.filterNot { it == default }
+            if (eligible.size != requestedVersions.size) {
+                return@withLock CommandOutcome(false, "Choose another default version before cleaning this one.")
             }
-        } finally {
-            invalidateCatalogCache()
-        }
-        if (eligible.size == 1) {
-            return outcomes.single()
-        }
-        val unsuccessful = outcomes.filterNot { it.success }
-        return when {
-            unsuccessful.isNotEmpty() -> {
-                val hasIndeterminate = unsuccessful.any { it.status == CommandOutcomeStatus.Indeterminate }
-                CommandOutcome(
-                    success = false,
-                    message =
-                        if (hasIndeterminate) {
-                            "Cleanup could not verify ${unsuccessful.size} of ${eligible.size} version(s)."
-                        } else {
-                            "Cleanup failed for ${unsuccessful.size} of ${eligible.size} version(s)."
-                        },
-                    status = if (hasIndeterminate) CommandOutcomeStatus.Indeterminate else CommandOutcomeStatus.Failed,
+            val protected =
+                try {
+                    protectedVersions()
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: Exception) {
+                    ZephyrLogger.warn("Unable to read protected SDKMAN versions before cleaning $candidate.", exception)
+                    return@withLock failedPreDispatchOutcome("Unable to verify protected versions before cleaning", exception)
+                }
+            if (eligible.any { ProtectedVersion(candidate, it) in protected }) {
+                return@withLock CommandOutcome(false, "Unpin protected versions before cleaning them.")
+            }
+            val installed =
+                try {
+                    withContext(ioDispatcher) { installedVersionsFor(env.home, candidate).toSet() }
+                } catch (exception: IllegalStateException) {
+                    ZephyrLogger.warn("Unable to read installed versions for $candidate before cleanup.", exception)
+                    return@withLock failedPreDispatchOutcome(
+                        "Unable to verify installed versions for $candidate before cleaning",
+                        exception,
+                    )
+                }
+            val evidence =
+                try {
+                    versionReport(candidate, env, installed, default, validateDirectory = false)
+                } catch (exception: IllegalStateException) {
+                    ZephyrLogger.warn("Unable to verify local-only versions before cleanup for $candidate.", exception)
+                    return@withLock CommandOutcome(false, "Unable to verify local-only versions. Try scanning again.")
+                }
+            if (!evidence.isTrusted) {
+                ZephyrLogger.warn(
+                    "Cleanup blocked because SDKMAN version evidence was incomplete for $candidate (issues=${evidence.issues.size}).",
                 )
+                return@withLock CommandOutcome(false, "Cleanup is blocked because live SDKMAN version evidence is incomplete.")
             }
-
-            outcomes.all { it.status == CommandOutcomeStatus.AlreadySatisfied } -> {
-                alreadySatisfied("Selected local-only versions are already absent.")
+            val localOnlyVersions =
+                evidence.versions
+                    .filter { it.isConfirmedLocalOnly && it.version in installed }
+                    .map { it.version }
+                    .toSet()
+            if (eligible.any { it !in localOnlyVersions }) {
+                return@withLock CommandOutcome(false, "Only versions confirmed as local-only can be cleaned.")
             }
+            invalidateCatalogCache()
+            val homeNio = requireHomeNio(env.home)
+            val outcomes = mutableListOf<CommandOutcome>()
+            try {
+                withContext(ioDispatcher) {
+                    sweepAbandonedArtifactsBestEffort(homeNio)
+                }
+                eligible.forEach { version ->
+                    val target = versionPath(env.home, candidate, version)
+                    when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
+                        PathPostcondition.Unsatisfied -> {
+                            outcomes += alreadySatisfied("$version is already absent.")
+                            return@forEach
+                        }
 
-            else -> {
-                CommandOutcome(true, "Cleaned ${eligible.size} local-only version(s).")
+                        PathPostcondition.Indeterminate -> {
+                            outcomes += indeterminate("The $version installation could not be verified safely.")
+                            return@forEach
+                        }
+
+                        PathPostcondition.Satisfied -> {}
+                    }
+                    outcomes +=
+                        try {
+                            withContext(ioDispatcher) {
+                                filesystemManager.uninstallVersion(homeNio, candidate, version, removeCurrentIfPointingToVersion = false)
+                            }
+                            when (withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }) {
+                                PathPostcondition.Satisfied -> CommandOutcome(true, "Cleaned $version.")
+                                PathPostcondition.Unsatisfied -> CommandOutcome(false, "$version is still installed after cleanup.")
+                                PathPostcondition.Indeterminate -> indeterminate("Could not verify whether $version was removed.")
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (exception: IOException) {
+                            ZephyrLogger.warn("Cleanup failed for $candidate $version.", exception)
+                            val postcondition = withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }
+                            if (postcondition == PathPostcondition.Unsatisfied) {
+                                CommandOutcome(
+                                    false,
+                                    redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to clean $version." },
+                                )
+                            } else {
+                                indeterminate(
+                                    "Cleanup encountered an I/O error and the resulting state of $version could not be confirmed.",
+                                )
+                            }
+                        }
+                }
+            } finally {
+                invalidateCatalogCache()
+            }
+            if (eligible.size == 1) {
+                return@withLock outcomes.single()
+            }
+            val unsuccessful = outcomes.filterNot { it.success }
+            when {
+                unsuccessful.isNotEmpty() -> {
+                    val hasIndeterminate = unsuccessful.any { it.status == CommandOutcomeStatus.Indeterminate }
+                    CommandOutcome(
+                        success = false,
+                        message =
+                            if (hasIndeterminate) {
+                                "Cleanup could not verify ${unsuccessful.size} of ${eligible.size} version(s)."
+                            } else {
+                                "Cleanup failed for ${unsuccessful.size} of ${eligible.size} version(s)."
+                            },
+                        status = if (hasIndeterminate) CommandOutcomeStatus.Indeterminate else CommandOutcomeStatus.Failed,
+                    )
+                }
+
+                outcomes.all { it.status == CommandOutcomeStatus.AlreadySatisfied } -> {
+                    alreadySatisfied("Selected local-only versions are already absent.")
+                }
+
+                else -> {
+                    CommandOutcome(true, "Cleaned ${eligible.size} local-only version(s).")
+                }
             }
         }
     }
@@ -924,6 +1023,14 @@ class JvmSdkmanRepository internal constructor(
     private fun requireHomeNio(home: Path): NioPath =
         parseNioPathOrNull(home.toString())
             ?: throw IOException("Invalid SDKMAN home path.")
+
+    private fun sweepAbandonedArtifactsBestEffort(homeNio: NioPath) {
+        try {
+            filesystemManager.recoverAbandonedArtifacts(homeNio)
+        } catch (exception: IOException) {
+            ZephyrLogger.warn("Unable to sweep abandoned SDKMAN operation artifacts.", exception)
+        }
+    }
 
     private fun versionPath(
         sdkmanHome: Path,

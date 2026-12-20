@@ -8,7 +8,7 @@ internal class SensitiveTextRedactor(
 ) {
     private val configuredPaths =
         sensitivePaths
-            .filter(String::isNotBlank)
+            .mapNotNull(::normalizeSensitivePath)
             .distinct()
             .sortedByDescending(String::length)
             .map { path ->
@@ -22,7 +22,7 @@ internal class SensitiveTextRedactor(
         // must not turn it into a path.
         val tokenRedacted = redactQuotedPathsAndUrls(text)
         val fallbackUrlRedacted = redactFallbackUrlCredentials(tokenRedacted)
-        val headerRedacted = AUTH_HEADER.replace(fallbackUrlRedacted, "$1$2<redacted-credentials>")
+        val headerRedacted = redactAuthorizationHeaders(fallbackUrlRedacted)
         return configuredPaths.fold(headerRedacted) { redacted, path -> path.replace(redacted, "<redacted-path>") }
     }
 
@@ -101,10 +101,14 @@ internal class SensitiveTextRedactor(
 private fun startsWithAbsolutePathRoot(
     text: String,
     index: Int,
+): Boolean = index < text.length && (text[index] == '/' || startsWithWindowsPathRoot(text, index))
+
+private fun startsWithWindowsPathRoot(
+    text: String,
+    index: Int,
 ): Boolean {
     if (index >= text.length) return false
     val first = text[index]
-    if (first == '/') return true
     if (first == '\\') return index + 1 < text.length && text[index + 1] == '\\'
     return ((first in 'A'..'Z') || (first in 'a'..'z')) &&
         index + 2 < text.length &&
@@ -127,7 +131,39 @@ private fun findDoubleQuotedPathEnd(
     text: String,
     openQuote: Int,
     lineEnd: Int,
-): Int = findCharUntil(text, '"', openQuote + 1, lineEnd)
+): Int {
+    val contentStart = openQuote + 1
+    var lastEscapedQuote = -1
+    var index = contentStart
+    while (index < lineEnd) {
+        val quote = findCharUntil(text, '"', index, lineEnd)
+        if (quote < 0) break
+        if (!isEscapedQuote(text, quote, contentStart)) {
+            return quote
+        }
+        lastEscapedQuote = quote
+        index = quote + 1
+    }
+    return if (lastEscapedQuote >= 0 && startsWithWindowsPathRoot(text, contentStart)) {
+        lastEscapedQuote
+    } else {
+        -1
+    }
+}
+
+private fun isEscapedQuote(
+    text: String,
+    quoteIndex: Int,
+    contentStart: Int,
+): Boolean {
+    var backslashes = 0
+    var cursor = quoteIndex - 1
+    while (cursor >= contentStart && text[cursor] == '\\') {
+        backslashes += 1
+        cursor -= 1
+    }
+    return backslashes % 2 == 1
+}
 
 private fun findSingleQuotedPathEnd(
     text: String,
@@ -373,14 +409,58 @@ private fun Char.isAsciiLetter(): Boolean = this in 'A'..'Z' || this in 'a'..'z'
 
 private fun isSchemeContinuationChar(ch: Char): Boolean = ch.isAsciiLetter() || ch in '0'..'9' || ch == '+' || ch == '.' || ch == '-'
 
+private fun redactAuthorizationHeaders(text: String): String =
+    AUTH_HEADER.replace(text) { match ->
+        val matched = match.value
+        var valueStart = 0
+        while (valueStart < matched.length && matched[valueStart] != ':' && matched[valueStart] != '=') {
+            valueStart += 1
+        }
+        valueStart += 1
+        while (valueStart < matched.length && (matched[valueStart] == ' ' || matched[valueStart] == '\t')) {
+            valueStart += 1
+        }
+        val prefix = matched.substring(0, valueStart)
+        val value = matched.substring(valueStart)
+        val first = value.firstOrNull()
+        if (first == '"' || first == '\'') {
+            val closed = value.length >= 2 && value.last() == first && !isEscapedQuote(value, value.lastIndex, 1)
+            if (closed) "$prefix$first<redacted-credentials>$first" else "$prefix$first<redacted-credentials>"
+        } else {
+            "$prefix<redacted-credentials>"
+        }
+    }
+
+private fun normalizeSensitivePath(path: String): String? {
+    if (path.isBlank()) return null
+    val trimmed = path.trimEnd('/', '\\')
+    if (trimmed.isBlank() || isBareDrivePrefix(trimmed)) return null
+    return trimmed
+}
+
+private fun isBareDrivePrefix(value: String): Boolean = value.length == 2 && value[0].isAsciiLetter() && value[1] == ':'
+
 // Apostrophes are valid filename characters, not unquoted-path terminators. Quoted
 // paths above use their matching delimiter (and allow embedded O'Reilly-style names).
 private const val REDACTED_CREDENTIALS_TOKEN = "<redacted-credentials>@"
 private const val UNQUOTED_PATH_TAIL = """[^\r\n\t"<>;,|)\]}“”]*"""
+private const val AUTH_HEADER_DOUBLE_QUOTED_VALUE = """"(?:\\.|[^"\\\r\n])*"?"""
+private const val AUTH_HEADER_SINGLE_QUOTED_VALUE = """'(?:\\.|[^'\\\r\n])*'?"""
+private const val AUTH_HEADER_DELIMITED_VALUE = """[^\r\n\t ,;\])}][^\r\n,;\])}]*"""
+private const val AUTH_HEADER_UNQUOTED_VALUE = """[^\r\n\t \])}][^\r\n\])}]*"""
 private val WINDOWS_ABSOLUTE_PATH = Regex("""(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]$UNQUOTED_PATH_TAIL""")
 private val UNC_ABSOLUTE_PATH = Regex("""(?<!\\)\\\\$UNQUOTED_PATH_TAIL""")
 private val AUTH_HEADER =
-    Regex("""(?i)(?<![A-Za-z0-9_-])((?:Proxy-)?Authorization)([ \t]*[:=][ \t]*)[^\r\n\t ][^\r\n]*""")
+    Regex(
+        """(?i)(?<![A-Za-z0-9_-])(?:""" +
+            """(?:"(?:Proxy-)?Authorization"|'(?:Proxy-)?Authorization')[ \t]*[:=][ \t]*""" +
+            """(?:$AUTH_HEADER_DOUBLE_QUOTED_VALUE|$AUTH_HEADER_SINGLE_QUOTED_VALUE|$AUTH_HEADER_DELIMITED_VALUE)""" +
+            """|(?:Proxy-)?Authorization[ \t]*=[ \t]*""" +
+            """(?:$AUTH_HEADER_DOUBLE_QUOTED_VALUE|$AUTH_HEADER_SINGLE_QUOTED_VALUE|$AUTH_HEADER_DELIMITED_VALUE)""" +
+            """|(?:Proxy-)?Authorization[ \t]*:[ \t]*""" +
+            """(?:$AUTH_HEADER_DOUBLE_QUOTED_VALUE|$AUTH_HEADER_SINGLE_QUOTED_VALUE|$AUTH_HEADER_UNQUOTED_VALUE)""" +
+            """)""",
+    )
 private val UNIX_ABSOLUTE_PATH = Regex("""(?<![A-Za-z0-9/\\])/$UNQUOTED_PATH_TAIL""")
 private val FILE_URI = Regex("""(?i)file:/+$UNQUOTED_PATH_TAIL""")
 

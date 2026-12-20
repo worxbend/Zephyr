@@ -227,9 +227,22 @@ class JvmTerminalLauncherTest {
             )
             assertFalse(started)
 
-            // Valid standalone SDKMAN home (with candidates/ and no bin/sdkman-init.sh) passes the default validator.
+            // Valid standalone SDKMAN home with candidates/ but missing version directory is rejected.
             Files.delete(candidatesLink)
             Files.createDirectory(candidatesLink)
+            assertFalse(launcher.launch(sdkmanHome.toString(), "java", "21.0.5-tem").launched)
+            assertFalse(
+                launcher
+                    .launchWorkspace(
+                        sdkmanHome.toString(),
+                        project.toString(),
+                        listOf(InstallTarget("java", "21.0.5-tem")),
+                    ).launched,
+            )
+            assertFalse(started)
+
+            // Valid standalone SDKMAN home with real candidate/version directories passes the default validator.
+            Files.createDirectories(candidatesLink.resolve("java/21.0.5-tem/bin"))
             assertTrue(launcher.launch(sdkmanHome.toString(), "java", "21.0.5-tem").launched)
             assertTrue(started)
             started = false
@@ -242,6 +255,181 @@ class JvmTerminalLauncherTest {
                     ).launched,
             )
             assertTrue(started)
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun defaultValidatorRejectsSymlinkedCandidateVersionAndBinDirectoriesAndMissingVersions() {
+        val root = Files.createTempDirectory("zephyr-terminal-target-validation-")
+        try {
+            val project = Files.createDirectory(root.resolve("project"))
+            val outsideDir = Files.createDirectories(root.resolve("outside/21.0.5-tem/bin"))
+            val sdkmanHome = Files.createDirectory(root.resolve("sdkman"))
+            val candidatesDir = Files.createDirectory(sdkmanHome.resolve("candidates"))
+            var started = false
+            val launcher =
+                JvmTerminalLauncher(
+                    terminalCandidates = listOf(executable),
+                    bash = executable,
+                    processStarter = { started = true },
+                )
+
+            // Symlinked candidate directory is rejected.
+            val linkedCandidate = candidatesDir.resolve("java")
+            Files.createSymbolicLink(linkedCandidate, root.resolve("outside"))
+            assertFalse(launcher.launch(sdkmanHome.toString(), "java", "21.0.5-tem").launched)
+            assertFalse(
+                launcher
+                    .launchWorkspace(
+                        sdkmanHome.toString(),
+                        project.toString(),
+                        listOf(InstallTarget("java", "21.0.5-tem")),
+                    ).launched,
+            )
+            assertFalse(started)
+            Files.delete(linkedCandidate)
+
+            // Missing version directory is rejected even when candidate directory exists.
+            val realCandidate = Files.createDirectory(linkedCandidate)
+            assertFalse(launcher.launch(sdkmanHome.toString(), "java", "21.0.5-tem").launched)
+            assertFalse(
+                launcher
+                    .launchWorkspace(
+                        sdkmanHome.toString(),
+                        project.toString(),
+                        listOf(InstallTarget("java", "21.0.5-tem")),
+                    ).launched,
+            )
+            assertFalse(started)
+
+            // Symlinked version directory is rejected.
+            val linkedVersion = realCandidate.resolve("21.0.5-tem")
+            Files.createSymbolicLink(linkedVersion, root.resolve("outside/21.0.5-tem"))
+            assertFalse(launcher.launch(sdkmanHome.toString(), "java", "21.0.5-tem").launched)
+            assertFalse(
+                launcher
+                    .launchWorkspace(
+                        sdkmanHome.toString(),
+                        project.toString(),
+                        listOf(InstallTarget("java", "21.0.5-tem")),
+                    ).launched,
+            )
+            assertFalse(started)
+            Files.delete(linkedVersion)
+
+            // Symlinked bin entry inside a real version directory is rejected.
+            val realVersion = Files.createDirectory(linkedVersion)
+            val linkedBin = realVersion.resolve("bin")
+            Files.createSymbolicLink(linkedBin, outsideDir)
+            assertFalse(launcher.launch(sdkmanHome.toString(), "java", "21.0.5-tem").launched)
+            assertFalse(
+                launcher
+                    .launchWorkspace(
+                        sdkmanHome.toString(),
+                        project.toString(),
+                        listOf(InstallTarget("java", "21.0.5-tem")),
+                    ).launched,
+            )
+            assertFalse(started)
+
+            // Version directory without a bin subdirectory is accepted.
+            Files.delete(linkedBin)
+            assertTrue(launcher.launch(sdkmanHome.toString(), "java", "21.0.5-tem").launched)
+            assertTrue(started)
+            started = false
+            assertTrue(
+                launcher
+                    .launchWorkspace(
+                        sdkmanHome.toString(),
+                        project.toString(),
+                        listOf(InstallTarget("java", "21.0.5-tem")),
+                    ).launched,
+            )
+            assertTrue(started)
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun activationScriptsHardenSymlinkChecksLocaleCasingAndDigitLeadingCandidateNames() {
+        val realBash = File("/usr/bin/bash")
+        assertTrue(realBash.canExecute(), "Expected /usr/bin/bash to be executable")
+        val root = Files.createTempDirectory("zephyr-terminal-script-exec-")
+        try {
+            val sdkmanHome = Files.createDirectory(root.resolve("sdkman"))
+            val candidatesDir = Files.createDirectory(sdkmanHome.resolve("candidates"))
+            val digitVersionDir = Files.createDirectories(candidatesDir.resolve("7zip/24.09/bin"))
+            val hyphenVersionDir = Files.createDirectories(candidatesDir.resolve("spring-boot/3.4.0/bin"))
+            val envDumpShell =
+                writeScratchExecutable(
+                    root,
+                    "dump-shell",
+                    "printf 'PATH=%s\\n' \"\$PATH\"\nenv | grep '_HOME=' || true\n",
+                ).toFile()
+
+            // Single activation with digit-leading candidate name must succeed without exporting invalid identifier.
+            val singleScript = terminalCommand(executable, realBash).last()
+            assertTrue(singleScript.contains("LC_ALL=C tr 'a-z-' 'A-Z_'"))
+            assertTrue(singleScript.contains("[ ! -L \"\$SDKMAN_CANDIDATES_DIR/\$candidate\" ]"))
+            assertTrue(singleScript.contains("[ ! -L \"\$candidate_dir/bin\" ] && [ -d \"\$candidate_dir/bin\" ]"))
+
+            val singleProcess =
+                ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                    .apply {
+                        environment()["SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "7zip"
+                        environment()["ZEPHYR_SDKMAN_VERSION"] = "24.09"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            val singleStdout = singleProcess.inputStream.bufferedReader().readText()
+            val singleStderr = singleProcess.errorStream.bufferedReader().readText()
+            assertEquals(0, singleProcess.waitFor(), "stderr=$singleStderr")
+            assertTrue(singleStdout.contains("PATH=$digitVersionDir:"), singleStdout)
+            assertFalse(singleStdout.contains("7ZIP_HOME="), singleStdout)
+            assertFalse(singleStderr.contains("not a valid identifier"), singleStderr)
+
+            // Workspace activation with both digit-leading and hyphenated candidates.
+            val workspaceScript = workspaceTerminalCommand(executable, realBash).last()
+            assertTrue(workspaceScript.contains("LC_ALL=C tr 'a-z-' 'A-Z_'"))
+            assertTrue(workspaceScript.contains("[ ! -L \"\$SDKMAN_CANDIDATES_DIR/\$candidate\" ]"))
+            assertTrue(workspaceScript.contains("[ ! -L \"\$candidate_dir/bin\" ] && [ -d \"\$candidate_dir/bin\" ]"))
+
+            val workspaceProcess =
+                ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
+                    .apply {
+                        environment()["SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "2"
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = "7zip"
+                        environment()["ZEPHYR_SDKMAN_VERSION_0"] = "24.09"
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE_1"] = "spring-boot"
+                        environment()["ZEPHYR_SDKMAN_VERSION_1"] = "3.4.0"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            val workspaceStdout = workspaceProcess.inputStream.bufferedReader().readText()
+            val workspaceStderr = workspaceProcess.errorStream.bufferedReader().readText()
+            assertEquals(0, workspaceProcess.waitFor(), "stderr=$workspaceStderr")
+            assertTrue(workspaceStdout.contains("$digitVersionDir:"), workspaceStdout)
+            assertTrue(workspaceStdout.contains("$hyphenVersionDir:"), workspaceStdout)
+            assertTrue(workspaceStdout.contains("SPRING_BOOT_HOME=${hyphenVersionDir.parent}"), workspaceStdout)
+            assertFalse(workspaceStdout.contains("7ZIP_HOME="), workspaceStdout)
+            assertFalse(workspaceStderr.contains("not a valid identifier"), workspaceStderr)
+
+            // Runtime shell defense-in-depth rejects symlinked bin directory even if bypassed.
+            val outsideBin = Files.createDirectory(root.resolve("outside-bin"))
+            val symlinkTargetDir = Files.createDirectories(candidatesDir.resolve("java/21-tem"))
+            Files.createSymbolicLink(symlinkTargetDir.resolve("bin"), outsideBin)
+            val rejectedProcess =
+                ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                    .apply {
+                        environment()["SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "java"
+                        environment()["ZEPHYR_SDKMAN_VERSION"] = "21-tem"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            assertEquals(1, rejectedProcess.waitFor())
         } finally {
             root.toFile().deleteRecursively()
         }

@@ -233,7 +233,7 @@ internal fun OverviewScreen(
                 OverviewSection("Environment health", "Read-only diagnostics") {
                     HealthRow("SDKMAN detected", true)
                     HealthRow("SDKMAN service online", state.connectivityStatus.state == ConnectivityState.Online)
-                    HealthRow("CLI version available", state.sdkmanStatus.cliVersion != null)
+                    HealthRow("SDKMAN engine ready", !state.sdkmanStatus.cliVersion.isNullOrBlank())
                     HealthRow("Default JDK configured", jdk?.defaultVersion != null)
                     HealthRow("No local-only versions", localOnly == 0)
                     HealthRow(
@@ -773,7 +773,7 @@ internal fun DiagnosticsScreen(
                 Column(Modifier.padding(metrics.panelPadding), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     PanelHeading("Installation", "Local SDKMAN environment")
                     DiagnosticRow("SDKMAN home", state.sdkmanStatus.home ?: "Unavailable", state.sdkmanStatus.home != null)
-                    DiagnosticRow("CLI version", sdkmanVersionLabel(state), state.sdkmanStatus.cliVersion != null)
+                    DiagnosticRow("SDKMAN engine", sdkmanVersionLabel(state), !state.sdkmanStatus.cliVersion.isNullOrBlank())
                     DiagnosticRow(
                         "SDKMAN service",
                         state.connectivityStatus.state.label,
@@ -930,7 +930,9 @@ internal fun AboutScreen(state: ZephyrUiState.Ready) {
                 PanelHeading("Project", "Open-source and designed for safe local toolchain management")
                 LinkText("SDKMAN: https://sdkman.io/")
                 Text(
-                    "Zephyr delegates package management to SDKMAN, validates command and filesystem boundaries, and keeps destructive cleanup behind explicit review.",
+                    "Zephyr manages toolchains directly with its native Kotlin SDKMAN API v2 core, " +
+                        "maintaining full \$SDKMAN_DIR interoperability, validating filesystem boundaries, " +
+                        "and keeping destructive cleanup behind explicit review.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

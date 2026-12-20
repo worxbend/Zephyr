@@ -416,7 +416,8 @@ private fun SdkmanInstallationSection(
         }
         message?.let { InlineFeedbackText(message = it, isError = messageIsError) }
         Text(
-            "Selection is accepted only when bin/sdkman-init.sh and candidates/ are present.",
+            "Any real, non-symlink directory containing candidates/ is accepted; " +
+                "bin/sdkman-init.sh is optional and validated safely when present.",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

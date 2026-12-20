@@ -158,6 +158,12 @@ fi
         self.assertIn("did not produce a nonempty bundle", result.stderr)
         self.assertEqual(list((self.root / "dist").glob("*.flatpak")), [])
 
+    def test_manifest_does_not_request_flatpak_host_spawn(self):
+        manifest = Path(__file__).with_name("com.worxbend.zephyr.yml").read_text()
+        self.assertNotIn("org.freedesktop.Flatpak", manifest)
+        self.assertIn("--filesystem=home", manifest)
+        self.assertIn("--share=network", manifest)
+
 
 if __name__ == "__main__":
     unittest.main()

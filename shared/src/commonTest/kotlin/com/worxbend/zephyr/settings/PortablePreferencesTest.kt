@@ -1,13 +1,18 @@
 package com.worxbend.zephyr.settings
 
+import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.DesiredStateSourceKind
 import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.RemoteAvailability
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class PortablePreferencesTest {
@@ -293,5 +298,131 @@ class PortablePreferencesTest {
                 AppSettings(recentCandidates = listOf("java", "kotlin", "java", "gradle")).portablePreferences(),
             )
         assertEquals(listOf("java", "kotlin", "gradle"), parsePortablePreferences(rendered).recentCandidates)
+    }
+
+    @Test
+    fun canonicalToolchainProfileValidationAndActiveDefaultCaptureEnforceSharedContract() {
+        val validProfile =
+            ToolchainProfile(
+                "Backend JVM",
+                listOf(
+                    InstallTarget("java", "25.0.5.1+2-tem"),
+                    InstallTarget("gradle", "8.14"),
+                ),
+            )
+        assertTrue(validProfile.isValid)
+        assertNull(validProfile.validationError())
+        assertNull(validProfile.validationIssue())
+
+        assertEquals(
+            ToolchainProfileValidationIssue.BlankName,
+            ToolchainProfile("   ", validProfile.targets).validationIssue(),
+        )
+        assertEquals(
+            ToolchainProfileValidationIssue.ControlCharactersInName,
+            ToolchainProfile("Backend\nJVM", validProfile.targets).validationIssue(),
+        )
+        assertEquals(
+            ToolchainProfileValidationIssue.EmptyTargets,
+            ToolchainProfile("Empty", emptyList()).validationIssue(),
+        )
+        assertEquals(
+            ToolchainProfileValidationIssue.InvalidCandidateName,
+            ToolchainProfile("Bad", listOf(InstallTarget("../java", "21-tem"))).validationIssue(),
+        )
+        assertEquals(
+            ToolchainProfileValidationIssue.InvalidVersion,
+            ToolchainProfile("Bad", listOf(InstallTarget("java", "a..b"))).validationIssue(),
+        )
+        assertEquals(
+            ToolchainProfileValidationIssue.InvalidVersion,
+            ToolchainProfile("Bad", listOf(InstallTarget("java", "1.0."))).validationIssue(),
+        )
+        assertEquals(
+            ToolchainProfileValidationIssue.DuplicateCandidate,
+            ToolchainProfile(
+                "Dup",
+                listOf(
+                    InstallTarget("java", "21-tem"),
+                    InstallTarget("java", "17-tem"),
+                ),
+            ).validationIssue(),
+        )
+        assertFalse(ToolchainProfile("Bad\u0085Name", validProfile.targets).isValid)
+        assertEquals("Backend JVM", sanitizeToolchainProfileName("  Backend\n\u0085 JVM\t "))
+
+        val captured =
+            captureActiveDefaultTargets(
+                listOf(
+                    Candidate(
+                        name = "../bad",
+                        displayName = "Bad",
+                        kind = CandidateKind.Sdk,
+                        installedVersions = listOf(CandidateVersion("1.0", true, true, RemoteAvailability.Available)),
+                        defaultVersion = "1.0",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "gradle",
+                        displayName = "Gradle",
+                        kind = CandidateKind.Sdk,
+                        installedVersions = listOf(CandidateVersion("8.14", true, false, RemoteAvailability.Available)),
+                        defaultVersion = "9.0-dangling",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "kotlin",
+                        displayName = "Kotlin",
+                        kind = CandidateKind.Sdk,
+                        installedVersions = listOf(CandidateVersion("2.1.0.", true, true, RemoteAvailability.Available)),
+                        defaultVersion = "2.1.0.",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "java",
+                        displayName = "Java",
+                        kind = CandidateKind.Jdk,
+                        installedVersions = listOf(CandidateVersion("25.0.5.1+2-tem", true, true, RemoteAvailability.Available)),
+                        defaultVersion = "25.0.5.1+2-tem",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "java",
+                        displayName = "Java duplicate",
+                        kind = CandidateKind.Jdk,
+                        installedVersions = listOf(CandidateVersion("17-tem", true, true, RemoteAvailability.Available)),
+                        defaultVersion = "17-tem",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "ant",
+                        displayName = "Ant",
+                        kind = CandidateKind.Sdk,
+                        installedVersions = listOf(CandidateVersion("1.10.15", true, true, RemoteAvailability.Available)),
+                        defaultVersion = "1.10.15",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                ),
+            )
+        assertEquals(
+            listOf(
+                InstallTarget("ant", "1.10.15"),
+                InstallTarget("java", "25.0.5.1+2-tem"),
+            ),
+            captured,
+        )
+        assertTrue(ToolchainProfile("Captured", captured).isValid)
     }
 }

@@ -16,6 +16,7 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
@@ -180,8 +181,6 @@ internal inline fun writeFileAtomically(
     try {
         if (enforceOwnerOnly) {
             ownerOnly(temporary, directory = false)
-        } else {
-            copyExistingPermissions(from = resolvedDirectory.resolve(fileName), to = temporary)
         }
         FileChannel
             .open(
@@ -195,8 +194,12 @@ internal inline fun writeFileAtomically(
                 channel.force(true)
             }
         beforeMove()
+        val destination = resolvedDirectory.resolve(fileName)
+        if (!enforceOwnerOnly) {
+            copyExistingPermissions(from = destination, to = temporary)
+        }
         // No non-atomic fallback: an unsupported replacement leaves the old document intact.
-        move(temporary, resolvedDirectory.resolve(fileName))
+        move(temporary, destination)
         moved = true
         syncDirectoryBestEffort(resolvedDirectory)
     } catch (failure: Throwable) {
@@ -229,16 +232,17 @@ internal fun copyExistingPermissions(
     from: Path,
     to: Path,
 ) {
-    val permissions =
+    val attributes =
         try {
-            Files.getPosixFilePermissions(from, NOFOLLOW_LINKS)
+            Files.readAttributes(from, PosixFileAttributes::class.java, NOFOLLOW_LINKS)
         } catch (_: NoSuchFileException) {
             return
         } catch (_: UnsupportedOperationException) {
             // Non-POSIX filesystems keep the platform default ACL.
             return
         }
-    Files.setPosixFilePermissions(to, permissions)
+    if (attributes.isSymbolicLink) return
+    Files.setPosixFilePermissions(to, attributes.permissions())
 }
 
 internal fun Preferences.restoreKeyAfterFailure(

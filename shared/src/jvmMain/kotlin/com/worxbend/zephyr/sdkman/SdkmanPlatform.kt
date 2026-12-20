@@ -1,11 +1,14 @@
 package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.logging.ZephyrLogger
+import com.worxbend.zephyr.storage.AtomicDocumentStore
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 
 enum class SdkmanPlatform(
     val apiCode: String,
@@ -97,8 +100,7 @@ enum class SdkmanPlatform(
             osName: String = System.getProperty("os.name").orEmpty(),
             osArch: String = System.getProperty("os.arch").orEmpty(),
         ): SdkmanPlatform {
-            val platformFile = sdkmanHome.resolve("var").resolve("platform")
-            val fromFile = readPlatformOverride(platformFile)
+            val fromFile = readPlatformOverride(sdkmanHome)
             if (fromFile != null) {
                 return if (fromFile == DarwinArm64 && config.rosetta2Compatible) {
                     DarwinX64
@@ -113,17 +115,41 @@ enum class SdkmanPlatform(
             )
         }
 
-        private fun readPlatformOverride(platformFile: Path): SdkmanPlatform? {
-            if (!Files.exists(platformFile, LinkOption.NOFOLLOW_LINKS)) return null
-            if (Files.isSymbolicLink(platformFile) || !Files.isRegularFile(platformFile, LinkOption.NOFOLLOW_LINKS)) {
-                ZephyrLogger.warn("Ignoring unsafe SDKMAN platform file.")
+        private fun readPlatformOverride(sdkmanHome: Path): SdkmanPlatform? {
+            val varDir = sdkmanHome.resolve("var")
+            if (Files.isSymbolicLink(varDir)) {
+                ZephyrLogger.warn("Ignoring unsafe SDKMAN platform override inside symlinked var directory.")
                 return null
             }
+            if (!Files.exists(varDir, LinkOption.NOFOLLOW_LINKS) || !Files.isDirectory(varDir, LinkOption.NOFOLLOW_LINKS)) {
+                return null
+            }
+            val platformFile = varDir.resolve("platform")
             return try {
-                val size = Files.size(platformFile)
-                if (size <= 0L || size > MAX_PLATFORM_FILE_BYTES) return null
-                val raw = Files.readString(platformFile, StandardCharsets.UTF_8)
+                val attrs =
+                    try {
+                        Files.readAttributes(platformFile, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: NoSuchFileException) {
+                        return null
+                    }
+                if (attrs.isSymbolicLink || !attrs.isRegularFile) {
+                    ZephyrLogger.warn("Ignoring unsafe SDKMAN platform file.")
+                    return null
+                }
+                if (attrs.size() <= 0L || attrs.size() > MAX_PLATFORM_FILE_BYTES) {
+                    ZephyrLogger.warn("Ignoring empty or oversized SDKMAN var/platform file.")
+                    return null
+                }
+                val raw = AtomicDocumentStore(platformFile).read() ?: return null
+                val rawBytes = raw.toByteArray(StandardCharsets.UTF_8).size
+                if (rawBytes <= 0 || rawBytes > MAX_PLATFORM_FILE_BYTES) {
+                    ZephyrLogger.warn("Ignoring empty or oversized SDKMAN var/platform file.")
+                    return null
+                }
                 fromCodeOrNull(raw)
+            } catch (exception: IllegalStateException) {
+                ZephyrLogger.warn("Ignoring unsafe SDKMAN var/platform override (${exception.message}).")
+                null
             } catch (exception: IOException) {
                 ZephyrLogger.warn("Unable to read SDKMAN var/platform override.", exception)
                 null

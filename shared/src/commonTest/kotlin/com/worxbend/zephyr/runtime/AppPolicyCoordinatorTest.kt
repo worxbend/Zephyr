@@ -18,6 +18,7 @@ import com.worxbend.zephyr.settings.AppSettingsRepository
 import com.worxbend.zephyr.settings.AppSettingsStore
 import com.worxbend.zephyr.settings.CleanupGracePeriod
 import com.worxbend.zephyr.settings.LocalOnlyObservation
+import com.worxbend.zephyr.settings.MetadataRefreshSchedule
 import com.worxbend.zephyr.settings.OperationNotificationPolicy
 import com.worxbend.zephyr.settings.UpdateNotificationPolicy
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
@@ -26,6 +27,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -354,6 +356,238 @@ class AppPolicyCoordinatorTest {
             } finally {
                 coordinator.close()
                 settings.close()
+            }
+        }
+
+    @Test
+    fun scheduledMetadataRefreshSurvivesThrowingRefreshCallback() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    MemorySettings(AppSettings(metadataRefreshSchedule = MetadataRefreshSchedule.Hourly)),
+                    dispatcher,
+                )
+            val states = MutableStateFlow<ZephyrUiState>(ready())
+            var refreshAttempts = 0
+            val coordinator =
+                AppPolicyCoordinator(
+                    states = states,
+                    settings = settings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ) = true
+                        },
+                    refreshMetadataIfIdle = {
+                        refreshAttempts += 1
+                        if (refreshAttempts == 1) {
+                            throw IllegalStateException("transient refresh error")
+                        }
+                    },
+                    dispatcher = dispatcher,
+                )
+            try {
+                runCurrent()
+                val interval = requireNotNull(MetadataRefreshSchedule.Hourly.intervalMillis)
+                advanceTimeBy(interval)
+                runCurrent()
+                assertEquals(1, refreshAttempts)
+
+                advanceTimeBy(interval)
+                runCurrent()
+                assertEquals(2, refreshAttempts)
+            } finally {
+                assertTrue(coordinator.closeAndJoin())
+                settings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun localOnlyObservationPolicyClampsNegativeClockAndFiltersInvalidIdentifiers() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    MemorySettings(AppSettings(cleanupGracePeriod = CleanupGracePeriod.SevenDays)),
+                    dispatcher,
+                )
+            val validCandidate =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("8.14", isInstalled = true, isDefault = false, isRemoteAvailable = false)),
+                    defaultVersion = null,
+                    hasLocalOnlyVersions = true,
+                    localOnlyVersionCount = 4,
+                    localOnlyVersions = listOf("8.14", "../escape", "current", "   "),
+                    remoteEvidence = RemoteEvidenceState.LiveComplete,
+                )
+            val invalidCandidate =
+                Candidate(
+                    name = "../invalid",
+                    displayName = "Invalid",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = emptyList(),
+                    defaultVersion = null,
+                    hasLocalOnlyVersions = true,
+                    localOnlyVersionCount = 1,
+                    localOnlyVersions = listOf("1.0"),
+                    remoteEvidence = RemoteEvidenceState.LiveComplete,
+                )
+            val states =
+                MutableStateFlow<ZephyrUiState>(
+                    ready(
+                        scan =
+                            LocalOnlyScanProgress(
+                                listOf(
+                                    LocalOnlyCandidateScanProgress("gradle", LocalOnlyCandidateScanStatus.Completed, validCandidate),
+                                    LocalOnlyCandidateScanProgress("../invalid", LocalOnlyCandidateScanStatus.Completed, invalidCandidate),
+                                ),
+                                running = false,
+                            ),
+                    ),
+                )
+            val coordinator =
+                AppPolicyCoordinator(
+                    states = states,
+                    settings = settings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ) = true
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                    clock = { -500L },
+                )
+            try {
+                runCurrent()
+                assertEquals(
+                    listOf(LocalOnlyObservation("gradle", "8.14", 0L)),
+                    settings.state.value.localOnlyObservations,
+                )
+            } finally {
+                assertTrue(coordinator.closeAndJoin())
+                settings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun operationCompletionPolicyAwaitsSettingsHydrationBeforeEvaluatingLiveCompletions() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+
+            // 1. Live completion observed while settings are still loading notifies once AllCompletions hydrates.
+            val enabledGate = CompletableDeferred<Unit>()
+            val enabledSettings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings {
+                            enabledGate.await()
+                            return AppSettings(operationNotificationPolicy = OperationNotificationPolicy.AllCompletions)
+                        }
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    dispatcher,
+                )
+            val enabledStates = MutableStateFlow<ZephyrUiState>(ready(listOf(entry(1))))
+            val enabledNotifications = mutableListOf<String>()
+            val enabledCoordinator =
+                AppPolicyCoordinator(
+                    states = enabledStates,
+                    settings = enabledSettings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ): Boolean {
+                                enabledNotifications += title
+                                return true
+                            }
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                )
+            try {
+                runCurrent()
+                assertTrue(enabledNotifications.isEmpty())
+
+                enabledStates.value = ready(listOf(entry(2), entry(1)))
+                runCurrent()
+                assertTrue(enabledNotifications.isEmpty())
+
+                enabledGate.complete(Unit)
+                runCurrent()
+                assertEquals(1, enabledNotifications.size)
+            } finally {
+                assertTrue(enabledCoordinator.closeAndJoin())
+                enabledSettings.close()
+                runCurrent()
+            }
+
+            // 2. When hydrated policy is Off, the live completion is not notified and is never replayed after toggling on.
+            val disabledGate = CompletableDeferred<Unit>()
+            val disabledSettings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings {
+                            disabledGate.await()
+                            return AppSettings(operationNotificationPolicy = OperationNotificationPolicy.Off)
+                        }
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    dispatcher,
+                )
+            val disabledStates = MutableStateFlow<ZephyrUiState>(ready(listOf(entry(1))))
+            val disabledNotifications = mutableListOf<String>()
+            val disabledCoordinator =
+                AppPolicyCoordinator(
+                    states = disabledStates,
+                    settings = disabledSettings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ): Boolean {
+                                disabledNotifications += title
+                                return true
+                            }
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                )
+            try {
+                runCurrent()
+                disabledStates.value = ready(listOf(entry(2), entry(1)))
+                runCurrent()
+
+                disabledGate.complete(Unit)
+                runCurrent()
+                assertTrue(disabledNotifications.isEmpty())
+
+                disabledSettings.update { it.copy(operationNotificationPolicy = OperationNotificationPolicy.AllCompletions) }
+                runCurrent()
+                assertTrue(disabledNotifications.isEmpty())
+
+                disabledStates.value = ready(listOf(entry(3), entry(2), entry(1)))
+                runCurrent()
+                assertEquals(1, disabledNotifications.size)
+            } finally {
+                assertTrue(disabledCoordinator.closeAndJoin())
+                disabledSettings.close()
+                runCurrent()
             }
         }
 }

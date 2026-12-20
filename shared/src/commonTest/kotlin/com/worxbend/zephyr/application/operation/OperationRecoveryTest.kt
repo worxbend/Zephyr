@@ -438,4 +438,67 @@ class OperationRecoveryTest {
             assertEquals(OperationStatus.Interrupted, reconciledInterrupted.status)
             assertEquals(1_000L, reconciledInterrupted.completedAtEpochMillis)
         }
+
+    @Test
+    fun reconciliationShortCircuitsRunningAndIndeterminateUnverifiableStepsWithoutCallingVerifier() =
+        runTest {
+            listOf(SdkmanTransaction.RefreshMetadata, SdkmanTransaction.SelfUpdate).forEachIndexed { idx, transaction ->
+                var verifierCalls = 0
+                val verifier =
+                    object : SdkmanPostconditionVerifier {
+                        override suspend fun commandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction {
+                            verifierCalls += 1
+                            return CommandSatisfaction.Satisfied
+                        }
+                    }
+                val recovery = OperationRecovery(verifier = verifier, clock = { 500L })
+
+                val runningEntry =
+                    OperationJournalEntry(
+                        id = 100L + idx * 2,
+                        transaction = transaction,
+                        startedAtEpochMillis = 200L,
+                        completedAtEpochMillis = null,
+                        status = OperationStatus.Running,
+                        steps = listOf(OperationStep(0, transaction.commands.single(), OperationStepStatus.Running)),
+                    )
+                val restartedRunning = recovery.reconcileAfterRestart(runningEntry)
+                assertEquals(0, verifierCalls)
+                assertEquals(OperationStatus.Indeterminate, restartedRunning.status)
+                assertEquals(OperationStepStatus.Indeterminate, restartedRunning.steps.single().status)
+                assertEquals("Current SDKMAN state could not verify this step.", restartedRunning.steps.single().outcome)
+
+                val reviewedRunning = recovery.reconcileForReview(runningEntry)
+                assertEquals(0, verifierCalls)
+                assertEquals(OperationStatus.Indeterminate, reviewedRunning.status)
+                assertEquals(OperationStepStatus.Indeterminate, reviewedRunning.steps.single().status)
+
+                val indeterminateEntry =
+                    OperationJournalEntry(
+                        id = 101L + idx * 2,
+                        transaction = transaction,
+                        startedAtEpochMillis = 200L,
+                        completedAtEpochMillis = 260L,
+                        status = OperationStatus.Indeterminate,
+                        outcome = "Metadata check timed out.",
+                        steps =
+                            listOf(
+                                OperationStep(
+                                    index = 0,
+                                    command = transaction.commands.single(),
+                                    status = OperationStepStatus.Indeterminate,
+                                    outcome = "Metadata check timed out.",
+                                    completedAtEpochMillis = 260L,
+                                ),
+                            ),
+                    )
+                val restartedIndeterminate = recovery.reconcileAfterRestart(indeterminateEntry)
+                assertEquals(0, verifierCalls)
+                assertEquals(indeterminateEntry, restartedIndeterminate)
+
+                val reviewedIndeterminate = recovery.reconcileForReview(indeterminateEntry)
+                assertEquals(0, verifierCalls)
+                assertEquals(indeterminateEntry, reviewedIndeterminate)
+            }
+        }
 }

@@ -8,15 +8,66 @@ import kotlin.test.assertTrue
 
 class DomainContractTest {
     @Test
-    fun sdkmanIdentifierValidatorsRejectReservedCurrentAndOversizedCandidateNames() {
-        assertFalse(isValidSdkmanVersion("current"))
-        assertFalse(isValidSdkmanVersion("CURRENT"))
-        assertFalse(isValidSdkmanVersion("Current"))
-        assertTrue(isValidSdkmanVersion("current-1"))
-        assertTrue(isValidSdkmanVersion("21.0.10-tem"))
+    fun sdkmanIdentifierValidatorsAcceptUpstreamFormatsAndRejectTraversalAndReservedNames() {
+        val validVersions =
+            listOf(
+                "25.0.5.1+2-tem",
+                "26.0.2.0+11.1-amzn",
+                "11.0.33.0-fx+10-zulu",
+                "swan-lake-p3",
+                "latest",
+                "current-1",
+                "21.0.10-tem",
+                "1".repeat(256),
+            )
+        validVersions.forEach { version ->
+            assertTrue(isValidSdkmanVersion(version), "Expected valid version: $version")
+        }
 
+        val invalidVersions =
+            listOf(
+                "",
+                "1".repeat(257),
+                "current",
+                "CURRENT",
+                "Current",
+                ".",
+                "..",
+                "../21",
+                "21/../17",
+                "21/17",
+                "21\\17",
+                "a..b",
+                "1.0.",
+                ".hidden",
+                "21\u0000-tem",
+                "21\n-tem",
+                "21\u0085-tem",
+            )
+        invalidVersions.forEach { version ->
+            assertFalse(isValidSdkmanVersion(version), "Expected invalid version: $version")
+        }
+
+        assertTrue(isValidSdkmanCandidateName("java"))
+        assertTrue(isValidSdkmanCandidateName("spring-boot"))
         assertTrue(isValidSdkmanCandidateName("a".repeat(128)))
-        assertFalse(isValidSdkmanCandidateName("a".repeat(129)))
+        val invalidCandidates =
+            listOf(
+                "",
+                "a".repeat(129),
+                "Java",
+                "-java",
+                "../java",
+                "java/21",
+                "java\\21",
+                "java_1",
+                "java.21",
+                "java\n",
+            )
+        invalidCandidates.forEach { candidate ->
+            assertFalse(isValidSdkmanCandidateName(candidate), "Expected invalid candidate: $candidate")
+        }
+
         assertFailsWith<IllegalArgumentException> {
             PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "current")
         }
@@ -24,8 +75,32 @@ class DomainContractTest {
             PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "CURRENT")
         }
         assertFailsWith<IllegalArgumentException> {
+            PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "a..b")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "1.0.")
+        }
+        assertFailsWith<IllegalArgumentException> {
             PlannedSdkmanCommand(SdkmanCommandAction.Install, "a".repeat(129), "1.0.0")
         }
+    }
+
+    @Test
+    fun javaFeatureVersionAndProviderCodeHandlePlusBuildMetadataAndDotlessIdentifiers() {
+        assertEquals("25", javaFeatureVersion("25+36-tem"))
+        assertEquals("tem", javaProviderCode("25+36-tem"))
+
+        assertEquals("25", javaFeatureVersion("25.0.5.1+2-tem"))
+        assertEquals("tem", javaProviderCode("25.0.5.1+2-tem"))
+
+        assertEquals("26", javaFeatureVersion("26.0.2.0+11.1-amzn"))
+        assertEquals("amzn", javaProviderCode("26.0.2.0+11.1-amzn"))
+
+        assertEquals("11", javaFeatureVersion("11.0.33.0-fx+10-zulu"))
+        assertEquals("zulu", javaProviderCode("11.0.33.0-fx+10-zulu"))
+
+        assertFalse(SdkmanSelfUpdateStatus.Failed("Offline").indeterminate)
+        assertTrue(SdkmanSelfUpdateStatus.Failed("Timed out", indeterminate = true).indeterminate)
     }
 
     @Test

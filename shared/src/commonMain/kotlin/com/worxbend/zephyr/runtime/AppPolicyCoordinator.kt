@@ -4,8 +4,11 @@ import com.worxbend.zephyr.data.DesktopNotificationService
 import com.worxbend.zephyr.data.currentEpochMillis
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
+import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.settings.AppSettingsStore
+import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.reconcileLocalOnlyObservations
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlinx.coroutines.CancellationException
@@ -21,6 +24,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -50,7 +54,13 @@ class AppPolicyCoordinator(
                 // This is the user's opt-in schedule, not lifecycle/status polling.
                 while (true) {
                     delay(interval)
-                    refreshMetadataIfIdle()
+                    try {
+                        refreshMetadataIfIdle()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        ZephyrLogger.warn("Scheduled metadata refresh failed.", failure)
+                    }
                 }
             }
         }
@@ -64,7 +74,10 @@ class AppPolicyCoordinator(
                 .filterNotNull()
                 .distinctUntilChanged()
                 .collect { journal ->
-                    for (entry in tracker.observe(journal)) {
+                    val completed = tracker.observe(journal)
+                    if (completed.isEmpty()) return@collect
+                    settings.saveStatus.first { it !is SettingsSaveStatus.Loading }
+                    for (entry in completed) {
                         operationNotification(settings.state.value.operationNotificationPolicy, entry)?.let {
                             show(it.title, it.message)
                         }
@@ -81,13 +94,16 @@ class AppPolicyCoordinator(
                     .distinctUntilChanged(),
                 settings.state.map { it.cleanupGracePeriod }.distinctUntilChanged(),
             ) { findings, _ -> findings }.collect { findings ->
-                val verified = findings.mapTo(linkedSetOf(), Candidate::name)
+                val validFindings = findings.filter { isValidSdkmanCandidateName(it.name) }
+                val verified = validFindings.mapTo(linkedSetOf(), Candidate::name)
                 val targets =
-                    findings
+                    validFindings
                         .flatMap { candidate ->
-                            candidate.localOnlyVersions.map { ProtectedVersion(candidate.name, it) }
+                            candidate.localOnlyVersions
+                                .filter(::isValidSdkmanVersion)
+                                .map { ProtectedVersion(candidate.name, it) }
                         }.toSet()
-                settings.update { it.reconcileLocalOnlyObservations(targets, clock(), verified) }
+                settings.update { it.reconcileLocalOnlyObservations(targets, clock().coerceAtLeast(0L), verified) }
             }
         }
     }

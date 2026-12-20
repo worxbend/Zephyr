@@ -272,7 +272,9 @@ sealed interface SdkmanTransaction {
 
     data object SelfUpdate : SdkmanTransaction {
         override val title = "Check for SDKMAN updates?"
-        override val description = "SDKMAN may replace its own CLI files when a newer version is available."
+        override val description =
+            "Zephyr will verify \$SDKMAN_DIR and refresh SDKMAN API v2 metadata with its built-in pure-Kotlin core " +
+                "without modifying external CLI files or executing remote shell scripts."
         override val confirmationLabel = "Check for updates"
         override val destructive = false
         override val commands = listOf(PlannedSdkmanCommand(SdkmanCommandAction.SelfUpdate))

@@ -27,7 +27,7 @@ internal fun Candidate.comparisonRows(
         .groupBy(CandidateVersion::version)
         .map { (version, entries) ->
             val installed = entries.any(CandidateVersion::isInstalled)
-            val localOnly = entries.any(CandidateVersion::isConfirmedLocalOnly)
+            val localOnly = entries.any { it.isInstalled && it.isConfirmedLocalOnly }
             VersionComparisonRow(
                 version = version,
                 vendor =
@@ -37,7 +37,7 @@ internal fun Candidate.comparisonRows(
                         "—"
                     },
                 installed = installed,
-                default = entries.any(CandidateVersion::isDefault) || (installed && defaultVersion == version),
+                default = installed && (entries.any { it.isInstalled && it.isDefault } || defaultVersion == version),
                 available = !localOnly && entries.any(CandidateVersion::isRemoteAvailable),
                 localOnly = localOnly,
                 protected = protectedVersions.containsTarget(name, version),

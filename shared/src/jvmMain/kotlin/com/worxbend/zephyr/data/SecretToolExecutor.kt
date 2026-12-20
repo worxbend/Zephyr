@@ -11,8 +11,11 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.TimeUnit
@@ -80,6 +83,7 @@ internal class SecretToolExecutor(
                 }
             }
             val descendants = mutableMapOf<Long, ProcessHandle>()
+            var cleanCompletion = false
             try {
                 // Launch may block in the OS. Caller cancellation/deadline never waits on that worker.
                 while (!started.isDone) {
@@ -121,13 +125,22 @@ internal class SecretToolExecutor(
                     if (overflow.get() || System.nanoTime() >= deadline) return@withContext SecretToolResult.Failed
                     delay(10)
                 }
+                process.descendants().use { handles -> handles.forEach { descendants[it.pid()] = it } }
                 currentCoroutineContext().ensureActive()
                 rethrowIfError(stdin)
                 rethrowIfError(stdout)
                 rethrowIfError(stderr)
-                if (overflow.get() || System.nanoTime() >= deadline || !stdin.get() ||
-                    stdout.isCompletedExceptionally || stderr.isCompletedExceptionally
-                ) {
+                val timedOut = System.nanoTime() >= deadline
+                cleanCompletion =
+                    !timedOut &&
+                    !process.isAlive &&
+                    descendants.isEmpty() &&
+                    stdout.isDone &&
+                    stderr.isDone &&
+                    stdin.isDone &&
+                    !overflow.get() &&
+                    !hasLiveSessionMembers(process.pid())
+                if (overflow.get() || timedOut || stderr.isCompletedExceptionally) {
                     return@withContext SecretToolResult.Failed
                 }
                 val error = String(stderr.get(), StandardCharsets.UTF_8)
@@ -136,6 +149,22 @@ internal class SecretToolExecutor(
                     error.contains("Cannot autolaunch D-Bus", ignoreCase = true) ||
                         error.contains("org.freedesktop.secrets was not provided", ignoreCase = true) ||
                         error.contains("could not connect", ignoreCase = true)
+                if (!stdin.get()) {
+                    return@withContext if (unavailable) {
+                        val output = if (stdout.isCompletedExceptionally) "" else String(stdout.get(), StandardCharsets.UTF_8)
+                        SecretToolResult.Completed(
+                            process.exitValue(),
+                            output,
+                            error.isNotEmpty(),
+                            backendUnavailable = true,
+                        )
+                    } else {
+                        SecretToolResult.Failed
+                    }
+                }
+                if (stdout.isCompletedExceptionally) {
+                    return@withContext SecretToolResult.Failed
+                }
                 SecretToolResult.Completed(
                     process.exitValue(),
                     String(stdout.get(), StandardCharsets.UTF_8),
@@ -144,7 +173,9 @@ internal class SecretToolExecutor(
                 )
             } finally {
                 launch.abandon()?.let { process ->
-                    withContext(NonCancellable) { stop(process, descendants.values.toList(), isolated) }
+                    withContext(NonCancellable) {
+                        stop(process, descendants.values.toList(), isolated, cleanCompletion = cleanCompletion)
+                    }
                 }
             }
         }
@@ -203,8 +234,15 @@ internal class SecretToolExecutor(
         process: Process,
         known: List<ProcessHandle>,
         isolated: Boolean,
+        cleanCompletion: Boolean = false,
     ) {
         val handles = (known + process.descendants().use { it.toList() }).distinctBy { it.pid() }
+        if (cleanCompletion && !process.isAlive && handles.isEmpty()) {
+            closeStream("stdin", process.outputStream)
+            closeStream("stdout", process.inputStream)
+            closeStream("stderr", process.errorStream)
+            return
+        }
         val deadline = System.nanoTime() + cleanupMillis * 1_000_000
         val gracefulDeadline = System.nanoTime() + cleanupMillis * 500_000
         if (isolated) signalGroup(process.pid(), "TERM", deadline)
@@ -248,6 +286,7 @@ internal class SecretToolExecutor(
             killer =
                 signalLauncher(
                     ProcessBuilder("/bin/kill", "-$signal", "--", "-$pid")
+                        .redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
                         .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                         .redirectError(ProcessBuilder.Redirect.DISCARD),
                 )
@@ -285,6 +324,43 @@ internal class SecretToolExecutor(
         ZephyrLogger.warn("Secret tool $operation failed ($exceptionType).")
     }
 
+    private fun hasLiveSessionMembers(leaderPid: Long): Boolean {
+        if (leaderPid <= 1L || !Files.isDirectory(PROC_ROOT)) return false
+        return try {
+            Files.list(PROC_ROOT).use { entries ->
+                entries.anyMatch { entry ->
+                    val name = entry.fileName?.toString() ?: return@anyMatch false
+                    if (name.isEmpty() || !name.all { it in '0'..'9' }) return@anyMatch false
+                    val entryPid = name.toLongOrNull() ?: return@anyMatch false
+                    if (entryPid == leaderPid || entryPid <= 1L) return@anyMatch false
+                    isLiveMemberOfGroupOrSession(entry.resolve("stat"), leaderPid)
+                }
+            }
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    private fun isLiveMemberOfGroupOrSession(
+        statFile: Path,
+        leaderPid: Long,
+    ): Boolean {
+        val stat =
+            try {
+                Files.readString(statFile, StandardCharsets.UTF_8)
+            } catch (_: IOException) {
+                return false
+            }
+        val closeParen = stat.lastIndexOf(')')
+        if (closeParen < 0 || closeParen + 2 >= stat.length) return false
+        val fields = stat.substring(closeParen + 2).split(' ')
+        if (fields.size < 4) return false
+        if (fields[0] == "Z") return false
+        val pgrp = fields[2].toLongOrNull()
+        val session = fields[3].toLongOrNull()
+        return pgrp == leaderPid || session == leaderPid
+    }
+
     private fun daemon(
         name: String,
         action: () -> Unit,
@@ -295,6 +371,8 @@ internal class SecretToolExecutor(
         }
     }
 }
+
+private val PROC_ROOT: Path = Path.of("/proc")
 
 internal class SecretToolProxyStore(
     private val executable: File = File("/usr/bin/secret-tool"),

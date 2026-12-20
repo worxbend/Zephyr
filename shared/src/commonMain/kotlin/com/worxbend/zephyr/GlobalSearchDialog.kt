@@ -183,12 +183,7 @@ internal fun GlobalSearchDialog(
                 }
                 SearchField(
                     value = query,
-                    onValueChange = { next ->
-                        query = next
-                        if (next.isEmpty() && clearSearchFocused) {
-                            focusRequester.requestFocus()
-                        }
-                    },
+                    onValueChange = { query = it },
                     placeholder =
                         if (mode == SearchOverlayMode.CommandPalette) {
                             "Search commands and destinations"

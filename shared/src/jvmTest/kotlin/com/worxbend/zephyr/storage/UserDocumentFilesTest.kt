@@ -93,6 +93,28 @@ class UserDocumentFilesTest {
         }
 
     @Test
+    fun overwriteSucceedsForReadOnlyFilesAndPreservesPosixPermissions() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-selected-readonly-")
+            try {
+                val document = root.resolve(".sdkmanrc")
+                Files.writeString(document, "initial")
+                for (mode in listOf("r--r--r--", "r--------")) {
+                    val permissions = PosixFilePermissions.fromString(mode)
+                    Files.setPosixFilePermissions(document, permissions)
+
+                    assertTrue(UserDocumentFiles().write(document, "updated $mode") { true })
+
+                    assertEquals("updated $mode", Files.readString(document))
+                    assertEquals(permissions, Files.getPosixFilePermissions(document), "Overwrite changed read-only mode $mode")
+                }
+                Files.list(root).use { assertEquals(listOf(document), it.toList()) }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
     fun newExportGetsTheDefaultPermissionsOfAnOrdinaryFile() =
         runBlocking {
             val root = operationTestDirectory("zephyr-selected-new-permissions-")

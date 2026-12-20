@@ -10,10 +10,9 @@ finish-args:
   - --socket=fallback-x11
   - --socket=wayland
   - --device=dri
-  # SDKMAN data lives in the user's home. Keep the host-spawn permission, but
-  # permission alone does not make the current JVM backend execute on the host.
+  # SDKMAN data lives in the user's home. The native pure-Kotlin SDKMAN core
+  # uses --filesystem=home and --share=network directly without host command spawning.
   - --filesystem=home
-  - --talk-name=org.freedesktop.Flatpak
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.secrets
 modules:

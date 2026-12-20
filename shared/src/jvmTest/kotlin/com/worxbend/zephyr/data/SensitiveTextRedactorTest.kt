@@ -317,4 +317,95 @@ class SensitiveTextRedactorTest {
             kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
         }
     }
+
+    @Test
+    fun redactsEscapedDoubleQuotedPathsAndWindowsTrailingBackslashPathsIdempotently() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val cases =
+            listOf(
+                """{"path": "/srv/customer-\"private\"/build", "ok": true}""" to
+                    """{"path": "<redacted-path>", "ok": true}""",
+                """{"path": "/srv/customer-\\\"private\\\"/build", "ok": true}""" to
+                    """{"path": "<redacted-path>", "ok": true}""",
+                """{"path": "/srv/customer-private\\", "ok": true}""" to
+                    """{"path": "<redacted-path>", "ok": true}""",
+                """{"path": "C:\\Users\\alice\\\"secret\\\"\\build", "ok": true}""" to
+                    """{"path": "<redacted-path>", "ok": true}""",
+                """Error at "C:\Users\alice\secret\"; retry.""" to
+                    """Error at "<redacted-path>"; retry.""",
+                """Error at "\\server\share\secret\"; retry.""" to
+                    """Error at "<redacted-path>"; retry.""",
+                """Error at "C:\Users\alice\secret\\"; retry.""" to
+                    """Error at "<redacted-path>"; retry.""",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
+
+    @Test
+    fun redactsQuotedAndJsonAuthorizationHeadersIdempotently() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val cases =
+            listOf(
+                """{"Authorization": "Bearer eyJ.secret", "Host": "proxy.example.com"}""" to
+                    """{"Authorization": "<redacted-credentials>", "Host": "proxy.example.com"}""",
+                """{"Proxy-Authorization":"Basic dXNlcjpwYXNz","Authorization":"Bearer tok\"en"}""" to
+                    """{"Proxy-Authorization":"<redacted-credentials>","Authorization":"<redacted-credentials>"}""",
+                """{'Authorization': 'Bearer secret-token', 'Proxy-Authorization': 'Basic dXNlcjpwYXNz', 'Host': 'proxy.example.com'}""" to
+                    """{'Authorization': '<redacted-credentials>', 'Proxy-Authorization': '<redacted-credentials>', 'Host': 'proxy.example.com'}""",
+                """{"Authorization": token123, "Host": "proxy.example.com"}""" to
+                    """{"Authorization": <redacted-credentials>, "Host": "proxy.example.com"}""",
+                """Authorization="Bearer secret-token", Host="proxy.example.com"""" to
+                    """Authorization="<redacted-credentials>", Host="proxy.example.com"""",
+                """{Authorization=Bearer secret-token, Host=proxy.example.com}""" to
+                    """{Authorization=<redacted-credentials>, Host=proxy.example.com}""",
+                """Authorization: Digest username="Mufasa", realm="testrealm", response="secret-hash"""" to
+                    """Authorization: <redacted-credentials>""",
+                """{"Authorization": "Bearer truncated-secret""" to
+                    """{"Authorization": "<redacted-credentials>""",
+                """{"X-Authorization": "visible-non-auth-header"}""" to
+                    """{"X-Authorization": "visible-non-auth-header"}""",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
+
+    @Test
+    fun normalizesTrailingSlashesAndDropsDegenerateRootSensitivePaths() {
+        val trailingSlashRedactor =
+            SensitiveTextRedactor(
+                listOf(
+                    "synthetic-worktree/",
+                    "another-worktree///",
+                    "win-worktree\\",
+                ),
+            )
+        val trailingCases =
+            listOf(
+                "Failure at synthetic-worktree; retry." to "Failure at <redacted-path>; retry.",
+                "Failure at synthetic-worktree/sub/file; retry." to "Failure at <redacted-path>; retry.",
+                "Failure at another-worktree; retry." to "Failure at <redacted-path>; retry.",
+                "Failure at win-worktree; retry." to "Failure at <redacted-path>; retry.",
+                """Failure at win-worktree\sub\file; retry.""" to "Failure at <redacted-path>; retry.",
+            )
+        trailingCases.forEach { (input, expected) ->
+            val actual = trailingSlashRedactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            kotlin.test.assertEquals(actual, trailingSlashRedactor.redact(actual), "idempotency failed for $input")
+        }
+
+        val degenerateRootRedactor =
+            SensitiveTextRedactor(
+                listOf("/", "///", "\\", "\\\\", "C:", "C:\\", "C:/", "d:/"),
+            )
+        val preservedText = "See https://example.test/downloads/java; success 1/2; drive label ok."
+        kotlin.test.assertEquals(preservedText, degenerateRootRedactor.redact(preservedText))
+        kotlin.test.assertEquals(preservedText, degenerateRootRedactor.redact(degenerateRootRedactor.redact(preservedText)))
+    }
 }

@@ -182,12 +182,13 @@ fun SdkmanTransaction.recoveryGuidance(): RecoveryGuidance =
 
         SdkmanTransaction.SelfUpdate -> {
             RecoveryGuidance(
-                title = "SDKMAN was not updated",
+                title = "SDKMAN home verification and metadata refresh did not complete",
                 steps =
                     listOf(
-                        "Check network access and write permissions for the SDKMAN installation.",
-                        "Inspect Diagnostics before changing the installation manually.",
-                        "Retry the self-update transaction after resolving the reported failure.",
+                        "Zephyr verifies \$SDKMAN_DIR and refreshes SDKMAN API v2 metadata with its built-in " +
+                            "pure-Kotlin core without modifying external CLI files or executing remote shell scripts.",
+                        "Check network access, proxy settings, and read/write permissions for \$SDKMAN_DIR.",
+                        "Inspect Diagnostics and retry after resolving the reported connectivity or filesystem issue.",
                     ),
                 actions =
                     listOf(

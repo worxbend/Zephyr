@@ -10,6 +10,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.zip.CRC32
+import java.util.zip.GZIPOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -113,6 +114,7 @@ class SdkmanArchiveAndHooksSecurityTest {
                 val jmcLink = normalizedJmc.resolve("bin/jmc")
                 assertTrue(Files.isSymbolicLink(jmcLink))
                 assertEquals(Path.of("../Azul Mission Control/zmc"), Files.readSymbolicLink(jmcLink))
+                assertTrue(Files.isExecutable(normalizedJmc.resolve("Azul Mission Control/zmc")))
             } finally {
                 root.toFile().deleteRecursively()
             }
@@ -194,6 +196,759 @@ class SdkmanArchiveAndHooksSecurityTest {
         }
 
     @Test
+    fun rejectsForwardReverseAndCyclicChainedSymlinksInTarAndZip(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-symlink-chains-")
+            try {
+                val extractor = SdkmanArchiveExtractor()
+
+                // 1. Forward chained symlink escape in TAR:
+                // a/b/c/link1 -> ../.. (resolves to a, inside root)
+                // a/b/c/link2 -> link1/../.. (lexicographically a/b, but OS follows link1 -> a -> .. -> root -> .. -> ESCAPE!)
+                val forwardTar = root.resolve("forward-chain.tar.gz")
+                Files.write(
+                    forwardTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("a/b/c/link1", typeFlag = '2'.code.toByte(), linkName = "../.."),
+                            TarTestEntry("a/b/c/link2", typeFlag = '2'.code.toByte(), linkName = "link1/../.."),
+                        ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(forwardTar, SdkmanArchiveType.TarGz, root.resolve("out-forward-tar"))
+                }
+
+                // 2. Reverse-order chained symlink escape in TAR (link2 extracted BEFORE link1 exists)
+                val reverseTar = root.resolve("reverse-chain.tar.gz")
+                Files.write(
+                    reverseTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("a/b/c/link2", typeFlag = '2'.code.toByte(), linkName = "link1/../.."),
+                            TarTestEntry("a/b/c/link1", typeFlag = '2'.code.toByte(), linkName = "../.."),
+                        ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(reverseTar, SdkmanArchiveType.TarGz, root.resolve("out-reverse-tar"))
+                }
+
+                // 3. Reverse-order chained symlink escape in ZIP
+                val reverseZip = root.resolve("reverse-chain.zip")
+                Files.write(
+                    reverseZip,
+                    createRawZip(
+                        listOf(
+                            RawZipEntry(
+                                name = "a/b/c/link2",
+                                data = "link1/../..".toByteArray(StandardCharsets.UTF_8),
+                                hostOs = 3,
+                                unixMode = 0xA1FF,
+                            ),
+                            RawZipEntry(
+                                name = "a/b/c/link1",
+                                data = "../..".toByteArray(StandardCharsets.UTF_8),
+                                hostOs = 3,
+                                unixMode = 0xA1FF,
+                            ),
+                        ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(reverseZip, SdkmanArchiveType.Zip, root.resolve("out-reverse-zip"))
+                }
+
+                // 4. Cyclic symlinks rejected by hop limit
+                val cyclicTar = root.resolve("cyclic.tar.gz")
+                Files.write(
+                    cyclicTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("pkg/a", typeFlag = '2'.code.toByte(), linkName = "b"),
+                            TarTestEntry("pkg/b", typeFlag = '2'.code.toByte(), linkName = "a"),
+                        ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(cyclicTar, SdkmanArchiveType.TarGz, root.resolve("out-cyclic-tar"))
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun enforcesTarHardlinkSafetyAndAllowsValidInternalHardlinks(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-hardlink-")
+            try {
+                val extractor = SdkmanArchiveExtractor()
+
+                // 1. Valid TAR hardlink to previously extracted regular file inside root
+                val validTar = root.resolve("valid-hardlink.tar.gz")
+                Files.write(
+                    validTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("pkg/bin/tool", "binary-payload".toByteArray(), mode = 0b111_101_101),
+                            TarTestEntry("pkg/bin/tool-alias", typeFlag = '1'.code.toByte(), linkName = "pkg/bin/tool"),
+                        ),
+                    ),
+                )
+                val validOut = root.resolve("out-valid")
+                extractor.extract(validTar, SdkmanArchiveType.TarGz, validOut)
+                assertEquals("binary-payload", Files.readString(validOut.resolve("pkg/bin/tool-alias")))
+                assertTrue(Files.isSameFile(validOut.resolve("pkg/bin/tool"), validOut.resolve("pkg/bin/tool-alias")))
+
+                // 2. Reject TAR hardlink through symlink parent
+                val throughSymlinkTar = root.resolve("hardlink-through-symlink.tar.gz")
+                Files.write(
+                    throughSymlinkTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("pkg/real/secret.txt", "secret".toByteArray()),
+                            TarTestEntry("pkg/linkdir", typeFlag = '2'.code.toByte(), linkName = "real"),
+                            TarTestEntry("pkg/stolen.txt", typeFlag = '1'.code.toByte(), linkName = "pkg/linkdir/secret.txt"),
+                        ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(throughSymlinkTar, SdkmanArchiveType.TarGz, root.resolve("out-through-symlink"))
+                }
+
+                // 3. Reject TAR hardlink targeting a directory
+                val dirHardlinkTar = root.resolve("hardlink-dir.tar.gz")
+                Files.write(
+                    dirHardlinkTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("pkg/dir/", typeFlag = '5'.code.toByte()),
+                            TarTestEntry("pkg/dirlink", typeFlag = '1'.code.toByte(), linkName = "pkg/dir"),
+                        ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(dirHardlinkTar, SdkmanArchiveType.TarGz, root.resolve("out-dir-hardlink"))
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun rejectsRootDotNonDirectoryEntriesAndNulBytePathsInZipAndTar(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-dot-nul-")
+            try {
+                val extractor = SdkmanArchiveExtractor()
+
+                // 1. TAR symlink entry named "." and "./."
+                for (dotName in listOf(".", "./", "./.")) {
+                    val dotSymlinkTar = root.resolve("dot-symlink-${dotName.hashCode()}.tar.gz")
+                    Files.write(
+                        dotSymlinkTar,
+                        createTarGzArchive(
+                            listOf(
+                                TarTestEntry(dotName, typeFlag = '2'.code.toByte(), linkName = "sub"),
+                                TarTestEntry("sub/file.txt", "ok".toByteArray()),
+                            ),
+                        ),
+                    )
+                    assertFailsWith<SdkmanArchiveException> {
+                        extractor.extract(dotSymlinkTar, SdkmanArchiveType.TarGz, root.resolve("out-tar-dot-${dotName.hashCode()}"))
+                    }
+                }
+
+                // 2. ZIP symlink entry named "." and "./."
+                for (dotName in listOf(".", "./.")) {
+                    val dotSymlinkZip = root.resolve("dot-symlink-${dotName.hashCode()}.zip")
+                    Files.write(
+                        dotSymlinkZip,
+                        createRawZip(
+                            listOf(
+                                RawZipEntry(
+                                    name = dotName,
+                                    data = "sub".toByteArray(StandardCharsets.UTF_8),
+                                    hostOs = 3,
+                                    unixMode = 0xA1FF,
+                                ),
+                                RawZipEntry(
+                                    name = "sub/file.txt",
+                                    data = "ok".toByteArray(StandardCharsets.UTF_8),
+                                    hostOs = 3,
+                                    unixMode = 0x81A4,
+                                ),
+                            ),
+                        ),
+                    )
+                    assertFailsWith<SdkmanArchiveException> {
+                        extractor.extract(dotSymlinkZip, SdkmanArchiveType.Zip, root.resolve("out-zip-dot-${dotName.hashCode()}"))
+                    }
+                }
+
+                // 3. Valid directory entry named "./" in TAR and ZIP is skipped cleanly
+                val validDotDirTar = root.resolve("valid-dot-dir.tar.gz")
+                Files.write(
+                    validDotDirTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("./", typeFlag = '5'.code.toByte()),
+                            TarTestEntry("pkg/ok.txt", "ok".toByteArray()),
+                        ),
+                    ),
+                )
+                val validDotOut = root.resolve("out-valid-dot-tar")
+                extractor.extract(validDotDirTar, SdkmanArchiveType.TarGz, validDotOut)
+                assertEquals("ok", Files.readString(validDotOut.resolve("pkg/ok.txt")))
+
+                // 4. NUL byte in ZIP entry path
+                val nulZip = root.resolve("nul.zip")
+                Files.write(
+                    nulZip,
+                    createRawZip(
+                        listOf(
+                            RawZipEntry(
+                                nameBytes = "pkg/evil\u0000.txt".toByteArray(StandardCharsets.UTF_8),
+                                data = "boom".toByteArray(StandardCharsets.UTF_8),
+                                hostOs = 3,
+                                unixMode = 0x81A4,
+                            ),
+                        ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(nulZip, SdkmanArchiveType.Zip, root.resolve("out-nul-zip"))
+                }
+
+                // 5. NUL byte in TAR PAX path
+                val nulTar = root.resolve("nul.tar.gz")
+                Files.write(
+                    nulTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry(
+                                name = "placeholder",
+                                content = "boom".toByteArray(),
+                                paxHeaders = mapOf("path" to "pkg/evil\u0000.txt"),
+                            ),
+                        ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(nulTar, SdkmanArchiveType.TarGz, root.resolve("out-nul-tar"))
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun rejectsPostUnwrapContentsHomeSymlinkEscapeAndSymlinkedContentsDir(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-macos-bundle-sec-")
+            try {
+                val extractor = SdkmanArchiveExtractor()
+
+                // 1. Post-unwrap Contents/Home symlink escape:
+                // Valid inside extractDir (resolves to extractDir/jdk-25.jdk/secret),
+                // but ESCAPES promoted root jdk-25.jdk/Contents/Home!
+                val escapeAfterUnwrapTar = root.resolve("post-unwrap-escape.tar.gz")
+                Files.write(
+                    escapeAfterUnwrapTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("jdk-25.jdk/secret", "outside-home".toByteArray()),
+                            TarTestEntry("jdk-25.jdk/Contents/Home/bin/java", "#!/bin/sh\n".toByteArray()),
+                            TarTestEntry(
+                                name = "jdk-25.jdk/Contents/Home/lib/escape",
+                                typeFlag = '2'.code.toByte(),
+                                linkName = "../../../secret",
+                            ),
+                        ),
+                    ),
+                )
+                val extractDir = root.resolve("post-unwrap-extract")
+                extractor.extract(escapeAfterUnwrapTar, SdkmanArchiveType.TarGz, extractDir)
+                assertFailsWith<SdkmanArchiveException> {
+                    SdkmanHookNormalizer.normalize("java", "25-tem", SdkmanPlatform.DarwinArm64, extractDir)
+                }
+
+                // 2. Symlinked Contents directory inside *.jdk/Contents/Home pointing outside staging root
+                val outside = root.resolve("outside-bundle")
+                Files.createDirectories(outside.resolve("Home/bin"))
+                Files.writeString(outside.resolve("Home/bin/java"), "#!/bin/sh\n")
+
+                val symlinkContentsRoot = root.resolve("symlink-contents-extract")
+                val jdkDir = symlinkContentsRoot.resolve("evil.jdk")
+                Files.createDirectories(jdkDir)
+                Files.createSymbolicLink(jdkDir.resolve("Contents"), outside)
+                assertFailsWith<SdkmanArchiveException> {
+                    SdkmanHookNormalizer.normalize("java", "25-tem", SdkmanPlatform.DarwinArm64, symlinkContentsRoot)
+                }
+
+                // 3. Symlinked Contents directory pointing to an internal sibling inside evil.jdk is NOT unwrapped
+                val internalContentsRoot = root.resolve("internal-symlink-contents-extract")
+                val internalJdk = internalContentsRoot.resolve("fake.jdk")
+                Files.createDirectories(internalJdk.resolve("real_contents/Home/bin"))
+                Files.writeString(internalJdk.resolve("real_contents/Home/bin/java"), "#!/bin/sh\n")
+                Files.createSymbolicLink(internalJdk.resolve("Contents"), Path.of("real_contents"))
+                val normalizedInternal =
+                    SdkmanHookNormalizer.normalize("java", "25-tem", SdkmanPlatform.DarwinArm64, internalContentsRoot)
+                assertEquals(internalJdk.toRealPath(), normalizedInternal)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun rejectsTarMetadataAndUnknownTypeFlagBombsAndBase256Overflow(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-tar-bombs-")
+            try {
+                // 1. Metadata header ('x') bomb exceeds bounded total header limit
+                val metaBombTar = root.resolve("meta-bomb.tar.gz")
+                Files.write(
+                    metaBombTar,
+                    createRawTarGz { gzip ->
+                        val paxPayload = buildRawPaxRecord("comment", "x".toByteArray())
+                        repeat(25) { idx ->
+                            gzip.write(
+                                buildRawTarHeader(name = "PaxHeaders/$idx", size = paxPayload.size.toLong(), typeFlag = 'x'.code.toByte()),
+                            )
+                            gzip.write(paxPayload)
+                            writeRawTarPadding(gzip, paxPayload.size.toLong())
+                        }
+                        gzip.write(buildRawTarHeader(name = "pkg/a.txt", size = 1L, typeFlag = '0'.code.toByte()))
+                        gzip.write(byteArrayOf('a'.code.toByte()))
+                        writeRawTarPadding(gzip, 1L)
+                    },
+                )
+                val tightHeaderExtractor = SdkmanArchiveExtractor(ExtractionLimits(maxEntries = 5, maxUncompressedBytes = 1024 * 1024))
+                assertFailsWith<SdkmanArchiveException> {
+                    tightHeaderExtractor.extract(metaBombTar, SdkmanArchiveType.TarGz, root.resolve("out-meta-bomb"))
+                }
+
+                // 2. Unknown typeFlag ('V') large payload bomb charged against maxUncompressedBytes
+                val unknownBombTar = root.resolve("unknown-bomb.tar.gz")
+                Files.write(
+                    unknownBombTar,
+                    createRawTarGz { gzip ->
+                        val skippedPayload = ByteArray(4096) { 0x55 }
+                        gzip.write(buildRawTarHeader(name = "VOL", size = skippedPayload.size.toLong(), typeFlag = 'V'.code.toByte()))
+                        gzip.write(skippedPayload)
+                        gzip.write(buildRawTarHeader(name = "pkg/a.txt", size = 1L, typeFlag = '0'.code.toByte()))
+                        gzip.write(byteArrayOf('a'.code.toByte()))
+                        writeRawTarPadding(gzip, 1L)
+                    },
+                )
+                val tightBytesExtractor = SdkmanArchiveExtractor(ExtractionLimits(maxEntries = 100, maxUncompressedBytes = 2048))
+                assertFailsWith<SdkmanArchiveException> {
+                    tightBytesExtractor.extract(unknownBombTar, SdkmanArchiveType.TarGz, root.resolve("out-unknown-bomb"))
+                }
+
+                // 3. Global PAX key count cap
+                val globalPaxBombTar = root.resolve("global-pax-bomb.tar.gz")
+                Files.write(
+                    globalPaxBombTar,
+                    createRawTarGz { gzip ->
+                        val payloadOut = ByteArrayOutputStream()
+                        for (i in 0 until 300) {
+                            payloadOut.write(buildRawPaxRecord("custom.key.$i", "v".toByteArray()))
+                        }
+                        val payload = payloadOut.toByteArray()
+                        gzip.write(
+                            buildRawTarHeader(name = "pax_global_header", size = payload.size.toLong(), typeFlag = 'g'.code.toByte()),
+                        )
+                        gzip.write(payload)
+                        writeRawTarPadding(gzip, payload.size.toLong())
+                        gzip.write(buildRawTarHeader(name = "pkg/a.txt", size = 1L, typeFlag = '0'.code.toByte()))
+                        gzip.write(byteArrayOf('a'.code.toByte()))
+                        writeRawTarPadding(gzip, 1L)
+                    },
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    SdkmanArchiveExtractor().extract(globalPaxBombTar, SdkmanArchiveType.TarGz, root.resolve("out-global-pax-bomb"))
+                }
+
+                // 4. Malformed PAX size value is rejected (not silently ignored)
+                val malformedPaxSizeTar = root.resolve("bad-pax-size.tar.gz")
+                Files.write(
+                    malformedPaxSizeTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry(
+                                name = "pkg/file.txt",
+                                content = "abc".toByteArray(),
+                                paxHeaders = mapOf("size" to "not-a-number"),
+                            ),
+                        ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    SdkmanArchiveExtractor().extract(malformedPaxSizeTar, SdkmanArchiveType.TarGz, root.resolve("out-bad-pax-size"))
+                }
+
+                // 5. 12-byte GNU base-256 size overflowing signed 64-bit Long (2^64 + 4) is rejected
+                val base256OverflowTar = root.resolve("base256-overflow.tar.gz")
+                Files.write(
+                    base256OverflowTar,
+                    createRawTarGz { gzip ->
+                        val overflowSizeBytes =
+                            byteArrayOf(
+                                0x80.toByte(),
+                                0x00,
+                                0x00,
+                                0x01,
+                                0x00,
+                                0x00,
+                                0x00,
+                                0x00,
+                                0x00,
+                                0x00,
+                                0x00,
+                                0x04,
+                            )
+                        gzip.write(
+                            buildRawTarHeader(
+                                name = "pkg/overflow.bin",
+                                rawSizeField = overflowSizeBytes,
+                                typeFlag = '0'.code.toByte(),
+                            ),
+                        )
+                        gzip.write("1234".toByteArray())
+                        writeRawTarPadding(gzip, 4L)
+                    },
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    SdkmanArchiveExtractor().extract(base256OverflowTar, SdkmanArchiveType.TarGz, root.resolve("out-base256-overflow"))
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun parsesBinaryXattrPaxGlobalPaxSizeWithXAndGnuOldGnuHeaders(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-tar-compat-")
+            try {
+                val extractor = SdkmanArchiveExtractor()
+
+                // 1. Binary xattr PAX record (invalid UTF-8 bytes) preceding `path` record
+                val binaryXattrTar = root.resolve("binary-xattr.tar.gz")
+                Files.write(
+                    binaryXattrTar,
+                    createRawTarGz { gzip ->
+                        val paxOut = ByteArrayOutputStream()
+                        paxOut.write(
+                            buildRawPaxRecord(
+                                "LIBARCHIVE.xattr.com.apple.quarantine",
+                                byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x80.toByte(), 0xC0.toByte(), 0x01, 0x02),
+                            ),
+                        )
+                        paxOut.write(buildRawPaxRecord("path", "pkg/bin/real-name.txt".toByteArray(StandardCharsets.UTF_8)))
+                        val paxPayload = paxOut.toByteArray()
+                        gzip.write(
+                            buildRawTarHeader(name = "PaxHeaders/entry", size = paxPayload.size.toLong(), typeFlag = 'x'.code.toByte()),
+                        )
+                        gzip.write(paxPayload)
+                        writeRawTarPadding(gzip, paxPayload.size.toLong())
+
+                        val content = "binary-xattr-ok".toByteArray(StandardCharsets.UTF_8)
+                        gzip.write(buildRawTarHeader(name = "placeholder", size = content.size.toLong(), typeFlag = '0'.code.toByte()))
+                        gzip.write(content)
+                        writeRawTarPadding(gzip, content.size.toLong())
+                    },
+                )
+                val xattrOut = root.resolve("out-binary-xattr")
+                extractor.extract(binaryXattrTar, SdkmanArchiveType.TarGz, xattrOut)
+                assertEquals("binary-xattr-ok", Files.readString(xattrOut.resolve("pkg/bin/real-name.txt")))
+                assertFalse(Files.exists(xattrOut.resolve("placeholder")))
+
+                // 2. Global PAX `size` followed by per-entry `'x'` header (must read `'x'` using rawSize, NOT global PAX `size`,
+                //    and honor empty `size=\n` deletion in `'x'`)
+                val globalSizeTar = root.resolve("global-pax-size.tar.gz")
+                Files.write(
+                    globalSizeTar,
+                    createRawTarGz { gzip ->
+                        val globalPayload = buildRawPaxRecord("size", "99999".toByteArray(StandardCharsets.US_ASCII))
+                        gzip.write(
+                            buildRawTarHeader(name = "pax_global_header", size = globalPayload.size.toLong(), typeFlag = 'g'.code.toByte()),
+                        )
+                        gzip.write(globalPayload)
+                        writeRawTarPadding(gzip, globalPayload.size.toLong())
+
+                        val xOut = ByteArrayOutputStream()
+                        xOut.write(buildRawPaxRecord("size", ByteArray(0))) // deletion: fall back to rawSize
+                        xOut.write(buildRawPaxRecord("path", "pkg/after-global-size.txt".toByteArray(StandardCharsets.UTF_8)))
+                        val xPayload = xOut.toByteArray()
+                        gzip.write(buildRawTarHeader(name = "PaxHeaders/f", size = xPayload.size.toLong(), typeFlag = 'x'.code.toByte()))
+                        gzip.write(xPayload)
+                        writeRawTarPadding(gzip, xPayload.size.toLong())
+
+                        val content = "hello-global-pax".toByteArray(StandardCharsets.UTF_8)
+                        gzip.write(buildRawTarHeader(name = "ignored", size = content.size.toLong(), typeFlag = '0'.code.toByte()))
+                        gzip.write(content)
+                        writeRawTarPadding(gzip, content.size.toLong())
+                    },
+                )
+                val globalOut = root.resolve("out-global-pax-size")
+                extractor.extract(globalSizeTar, SdkmanArchiveType.TarGz, globalOut)
+                assertEquals("hello-global-pax", Files.readString(globalOut.resolve("pkg/after-global-size.txt")))
+
+                // 3. GNU oldgnu header (`magic = "ustar "`) with atime/ctime bytes at offset 345..499
+                //    must NOT prepend offset 345..499 as a USTAR prefix
+                val oldGnuTar = root.resolve("oldgnu.tar.gz")
+                Files.write(
+                    oldGnuTar,
+                    createRawTarGz { gzip ->
+                        val content = "oldgnu-content".toByteArray(StandardCharsets.UTF_8)
+                        gzip.write(
+                            buildRawTarHeader(
+                                name = "pkg/oldgnu-file.txt",
+                                size = content.size.toLong(),
+                                typeFlag = '0'.code.toByte(),
+                                magic = "ustar ",
+                                version = " \u0000",
+                                prefixField = "14521000000",
+                            ),
+                        )
+                        gzip.write(content)
+                        writeRawTarPadding(gzip, content.size.toLong())
+                    },
+                )
+                val oldGnuOut = root.resolve("out-oldgnu")
+                extractor.extract(oldGnuTar, SdkmanArchiveType.TarGz, oldGnuOut)
+                assertEquals("oldgnu-content", Files.readString(oldGnuOut.resolve("pkg/oldgnu-file.txt")))
+                assertFalse(Files.exists(oldGnuOut.resolve("14521000000")))
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun extractsZip64WithUnixModesEocdCommentSignatureHostOs19AndRejectsDuplicatePaths(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-zip64-cd-")
+            try {
+                val extractor = SdkmanArchiveExtractor()
+
+                // 1. ZIP64 archive with Unix executable (0100755) + internal symlink (0120777)
+                val zip64File = root.resolve("archive64.zip")
+                Files.write(
+                    zip64File,
+                    createRawZip(
+                        entries =
+                            listOf(
+                                RawZipEntry(
+                                    name = "tool-1.0/run-me",
+                                    data = "#!/bin/sh\necho hi\n".toByteArray(StandardCharsets.UTF_8),
+                                    hostOs = 3,
+                                    unixMode = 0x81ED, // 0100755
+                                ),
+                                RawZipEntry(
+                                    name = "tool-1.0/run-link",
+                                    data = "run-me".toByteArray(StandardCharsets.UTF_8),
+                                    hostOs = 3,
+                                    unixMode = 0xA1FF, // 0120777
+                                ),
+                            ),
+                        useZip64 = true,
+                    ),
+                )
+                val zip64Out = root.resolve("out-zip64")
+                extractor.extract(zip64File, SdkmanArchiveType.Zip, zip64Out)
+                assertTrue(Files.isExecutable(zip64Out.resolve("tool-1.0/run-me")))
+                assertTrue(Files.isSymbolicLink(zip64Out.resolve("tool-1.0/run-link")))
+                assertEquals(Path.of("run-me"), Files.readSymbolicLink(zip64Out.resolve("tool-1.0/run-link")))
+
+                // 2. ZIP with EOCD comment containing a fake PK\x05\x06 signature
+                val fakeSignatureComment =
+                    ByteArrayOutputStream()
+                        .apply {
+                            write("prefix-".toByteArray(StandardCharsets.US_ASCII))
+                            write(byteArrayOf(0x50, 0x4B, 0x05, 0x06))
+                            write(ByteArray(24) { 0x41 }) // length bytes won't match remaining comment length
+                        }.toByteArray()
+                val commentZip = root.resolve("eocd-comment.zip")
+                Files.write(
+                    commentZip,
+                    createRawZip(
+                        entries =
+                            listOf(
+                                RawZipEntry(
+                                    name = "pkg/exec-tool",
+                                    data = "#!/bin/sh\n".toByteArray(StandardCharsets.UTF_8),
+                                    hostOs = 3,
+                                    unixMode = 0x81ED,
+                                ),
+                            ),
+                        eocdComment = fakeSignatureComment,
+                    ),
+                )
+                val commentOut = root.resolve("out-eocd-comment")
+                extractor.extract(commentZip, SdkmanArchiveType.Zip, commentOut)
+                assertTrue(Files.isExecutable(commentOut.resolve("pkg/exec-tool")))
+
+                // 3. ZIP with hostOs == 19 (macOS/Darwin) preserves executable & symlink modes
+                val darwinZip = root.resolve("darwin-hostos19.zip")
+                Files.write(
+                    darwinZip,
+                    createRawZip(
+                        entries =
+                            listOf(
+                                RawZipEntry(
+                                    name = "app/cli",
+                                    data = "#!/bin/sh\n".toByteArray(StandardCharsets.UTF_8),
+                                    hostOs = 19,
+                                    unixMode = 0x81ED,
+                                ),
+                                RawZipEntry(
+                                    name = "app/cli-link",
+                                    data = "cli".toByteArray(StandardCharsets.UTF_8),
+                                    hostOs = 19,
+                                    unixMode = 0xA1FF,
+                                ),
+                            ),
+                    ),
+                )
+                val darwinOut = root.resolve("out-darwin19")
+                extractor.extract(darwinZip, SdkmanArchiveType.Zip, darwinOut)
+                assertTrue(Files.isExecutable(darwinOut.resolve("app/cli")))
+                assertTrue(Files.isSymbolicLink(darwinOut.resolve("app/cli-link")))
+                assertEquals(Path.of("cli"), Files.readSymbolicLink(darwinOut.resolve("app/cli-link")))
+
+                // 4. Reject duplicate normalized ZIP entry paths ("pkg/a.txt" and "./pkg/a.txt")
+                val dupZip = root.resolve("dup-paths.zip")
+                Files.write(
+                    dupZip,
+                    createRawZip(
+                        entries =
+                            listOf(
+                                RawZipEntry("pkg/a.txt", "first".toByteArray(), hostOs = 3, unixMode = 0x81A4),
+                                RawZipEntry("./pkg/a.txt", "second".toByteArray(), hostOs = 3, unixMode = 0x81A4),
+                            ),
+                    ),
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(dupZip, SdkmanArchiveType.Zip, root.resolve("out-dup"))
+                }
+
+                // 5. Reject structurally corrupt Central Directory instead of silently ignoring Unix metadata
+                val corruptCdBytes =
+                    createRawZip(
+                        listOf(RawZipEntry("pkg/ok.txt", "ok".toByteArray(), hostOs = 3, unixMode = 0x81ED)),
+                    )
+                // Flip a byte inside the CEN signature (0x50 0x4B 0x01 0x02) near the end of the archive
+                val cenOffset = corruptCdBytes.size - 22 - (46 + "pkg/ok.txt".length)
+                corruptCdBytes[cenOffset] = 0x00
+                val corruptCdZip = root.resolve("corrupt-cd.zip")
+                Files.write(corruptCdZip, corruptCdBytes)
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(corruptCdZip, SdkmanArchiveType.Zip, root.resolve("out-corrupt-cd"))
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun normalizesNonZuluLinuxMacOsAndZipJmcBundlesAndRejectsCollisions(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-jmc-norm-")
+            try {
+                val extractor = SdkmanArchiveExtractor()
+
+                // 1. Non-Zulu Linux JMC tarball whose single top-level directory IS "JDK Mission Control"
+                val linuxJmcTar = root.resolve("jmc-linux.tar.gz")
+                Files.write(
+                    linuxJmcTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("JDK Mission Control/jmc", "#!/bin/sh\n".toByteArray(), mode = 0b110_100_100),
+                            TarTestEntry("JDK Mission Control/jmc.ini", "-vmargs\n".toByteArray(), mode = 0b110_100_100),
+                        ),
+                    ),
+                )
+                val linuxOut = root.resolve("jmc-linux-out")
+                extractor.extract(linuxJmcTar, SdkmanArchiveType.TarGz, linuxOut)
+                val normLinux = SdkmanHookNormalizer.normalize("jmc", "9.1.0-tem", SdkmanPlatform.LinuxX64, linuxOut)
+                assertEquals(linuxOut.toRealPath(), normLinux)
+                assertEquals(Path.of("../JDK Mission Control/jmc"), Files.readSymbolicLink(normLinux.resolve("bin/jmc")))
+                assertTrue(Files.isExecutable(normLinux.resolve("JDK Mission Control/jmc")))
+
+                // 2. Non-Zulu macOS JMC tarball whose single top-level directory IS "JDK Mission Control.app"
+                val macJmcTar = root.resolve("jmc-mac.tar.gz")
+                Files.write(
+                    macJmcTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("JDK Mission Control.app/Contents/MacOS/jmc", "#!/bin/sh\n".toByteArray(), mode = 0b110_100_100),
+                            TarTestEntry("JDK Mission Control.app/Contents/Info.plist", "<plist/>".toByteArray(), mode = 0b110_100_100),
+                        ),
+                    ),
+                )
+                val macOut = root.resolve("jmc-mac-out")
+                extractor.extract(macJmcTar, SdkmanArchiveType.TarGz, macOut)
+                val normMac = SdkmanHookNormalizer.normalize("jmc", "9.1.0-tem", SdkmanPlatform.DarwinArm64, macOut)
+                assertEquals(macOut.toRealPath(), normMac)
+                assertEquals(
+                    Path.of("../JDK Mission Control.app/Contents/MacOS/jmc"),
+                    Files.readSymbolicLink(normMac.resolve("bin/jmc")),
+                )
+                assertTrue(Files.isExecutable(normMac.resolve("JDK Mission Control.app/Contents/MacOS/jmc")))
+
+                // 3. Non-Zulu Linux JMC ZIP (no Unix exec bits in ZIP!) ensures executable POSIX bits & bin/jmc
+                val zipJmc = root.resolve("jmc-linux.zip")
+                Files.write(
+                    zipJmc,
+                    createZipArchive(
+                        mapOf(
+                            "JDK Mission Control/jmc" to "#!/bin/sh\necho jmc\n".toByteArray(),
+                            "JDK Mission Control/configuration/config.ini" to "ok=true\n".toByteArray(),
+                        ),
+                    ),
+                )
+                val zipJmcOut = root.resolve("jmc-zip-out")
+                extractor.extract(zipJmc, SdkmanArchiveType.Zip, zipJmcOut)
+                val normZipJmc = SdkmanHookNormalizer.normalize("jmc", "9.1.0-tem", SdkmanPlatform.LinuxX64, zipJmcOut)
+                assertEquals(zipJmcOut.toRealPath(), normZipJmc)
+                assertEquals(Path.of("../JDK Mission Control/jmc"), Files.readSymbolicLink(normZipJmc.resolve("bin/jmc")))
+                assertTrue(Files.isExecutable(normZipJmc.resolve("JDK Mission Control/jmc")))
+
+                // 4. Reject non-directory `bin` file collision in JMC archive
+                val binCollisionRoot = root.resolve("jmc-bin-collision")
+                Files.createDirectories(binCollisionRoot.resolve("JDK Mission Control"))
+                Files.writeString(binCollisionRoot.resolve("JDK Mission Control/jmc"), "#!/bin/sh\n")
+                Files.writeString(binCollisionRoot.resolve("bin"), "not-a-dir")
+                assertFailsWith<SdkmanArchiveException> {
+                    SdkmanHookNormalizer.normalize("jmc", "9.1.0-tem", SdkmanPlatform.LinuxX64, binCollisionRoot)
+                }
+
+                // 5. Reject symlinked JMC executable
+                val symlinkExecRoot = root.resolve("jmc-symlink-exec")
+                Files.createDirectories(symlinkExecRoot.resolve("JDK Mission Control"))
+                Files.writeString(symlinkExecRoot.resolve("JDK Mission Control/real-jmc"), "#!/bin/sh\n")
+                Files.createSymbolicLink(symlinkExecRoot.resolve("JDK Mission Control/jmc"), Path.of("real-jmc"))
+                assertFailsWith<SdkmanArchiveException> {
+                    SdkmanHookNormalizer.normalize("jmc", "9.1.0-tem", SdkmanPlatform.LinuxX64, symlinkExecRoot)
+                }
+
+                // 6. Reject symlinked JMC bundle ancestor directory
+                val symlinkAncestorRoot = root.resolve("jmc-symlink-ancestor")
+                Files.createDirectories(symlinkAncestorRoot.resolve("real-bundle"))
+                Files.writeString(symlinkAncestorRoot.resolve("real-bundle/jmc"), "#!/bin/sh\n")
+                Files.createSymbolicLink(symlinkAncestorRoot.resolve("JDK Mission Control"), Path.of("real-bundle"))
+                assertFailsWith<SdkmanArchiveException> {
+                    SdkmanHookNormalizer.normalize("jmc", "9.1.0-tem", SdkmanPlatform.LinuxX64, symlinkAncestorRoot)
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
     fun verifiesChecksumsAcrossAlgorithmsAndFailsClosedOnMismatchOrMalformed() {
         runBlocking {
             val root = sdkmanTestDirectory("sdkman-checksum-")
@@ -265,74 +1020,239 @@ class SdkmanArchiveAndHooksSecurityTest {
     private fun createSingleUnixSymlinkZip(
         entryName: String,
         linkTarget: String,
+    ): ByteArray =
+        createRawZip(
+            listOf(
+                RawZipEntry(
+                    name = entryName,
+                    data = linkTarget.toByteArray(StandardCharsets.UTF_8),
+                    hostOs = 3,
+                    unixMode = 0xA1FF,
+                ),
+            ),
+        )
+
+    private data class RawZipEntry(
+        val nameBytes: ByteArray,
+        val data: ByteArray,
+        val hostOs: Int = 3,
+        val unixMode: Int = 0,
+    ) {
+        constructor(
+            name: String,
+            data: ByteArray,
+            hostOs: Int = 3,
+            unixMode: Int = 0,
+        ) : this(name.toByteArray(StandardCharsets.UTF_8), data, hostOs, unixMode)
+    }
+
+    private fun createRawZip(
+        entries: List<RawZipEntry>,
+        useZip64: Boolean = false,
+        eocdComment: ByteArray = ByteArray(0),
     ): ByteArray {
-        val nameBytes = entryName.toByteArray(StandardCharsets.UTF_8)
-        val dataBytes = linkTarget.toByteArray(StandardCharsets.UTF_8)
-        val crc = CRC32().apply { update(dataBytes) }.value.toInt()
+        val versionNeeded = if (useZip64) 45 else 20
         val out = ByteArrayOutputStream()
+        val offsets = IntArray(entries.size)
+        val crcs = IntArray(entries.size)
 
-        // Local file header
-        val lfh =
-            ByteBuffer
-                .allocate(30 + nameBytes.size)
-                .order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(0x04034B50)
-                .putShort(20)
-                .putShort(0)
-                .putShort(0) // stored
-                .putShort(0)
-                .putShort(0)
-                .putInt(crc)
-                .putInt(dataBytes.size)
-                .putInt(dataBytes.size)
-                .putShort(nameBytes.size.toShort())
-                .putShort(0)
-                .put(nameBytes)
-        out.write(lfh.array())
-        out.write(dataBytes)
+        entries.forEachIndexed { idx, entry ->
+            offsets[idx] = out.size()
+            val crc = CRC32().apply { update(entry.data) }.value.toInt()
+            crcs[idx] = crc
+            val lfh =
+                ByteBuffer
+                    .allocate(30 + entry.nameBytes.size)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(0x04034B50)
+                    .putShort(versionNeeded.toShort())
+                    .putShort(0x0800)
+                    .putShort(0) // stored
+                    .putShort(0)
+                    .putShort(0)
+                    .putInt(crc)
+                    .putInt(entry.data.size)
+                    .putInt(entry.data.size)
+                    .putShort(entry.nameBytes.size.toShort())
+                    .putShort(0)
+                    .put(entry.nameBytes)
+            out.write(lfh.array())
+            out.write(entry.data)
+        }
+
         val cdOffset = out.size()
+        entries.forEachIndexed { idx, entry ->
+            val cen =
+                ByteBuffer
+                    .allocate(46 + entry.nameBytes.size)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(0x02014B50)
+                    .putShort(((entry.hostOs shl 8) or versionNeeded).toShort())
+                    .putShort(versionNeeded.toShort())
+                    .putShort(0x0800)
+                    .putShort(0)
+                    .putShort(0)
+                    .putShort(0)
+                    .putInt(crcs[idx])
+                    .putInt(entry.data.size)
+                    .putInt(entry.data.size)
+                    .putShort(entry.nameBytes.size.toShort())
+                    .putShort(0)
+                    .putShort(0)
+                    .putShort(0)
+                    .putShort(0)
+                    .putInt(entry.unixMode shl 16)
+                    .putInt(offsets[idx])
+                    .put(entry.nameBytes)
+            out.write(cen.array())
+        }
+        val cdSize = out.size() - cdOffset
 
-        // Central directory header with host OS = 3 (Unix) and external attr = (0120777 << 16)
-        val unixSymlinkMode = 0xA1FF
-        val cen =
-            ByteBuffer
-                .allocate(46 + nameBytes.size)
-                .order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(0x02014B50)
-                .putShort(((3 shl 8) or 20).toShort())
-                .putShort(20)
-                .putShort(0)
-                .putShort(0)
-                .putShort(0)
-                .putShort(0)
-                .putInt(crc)
-                .putInt(dataBytes.size)
-                .putInt(dataBytes.size)
-                .putShort(nameBytes.size.toShort())
-                .putShort(0)
-                .putShort(0)
-                .putShort(0)
-                .putShort(0)
-                .putInt(unixSymlinkMode shl 16)
-                .putInt(0)
-                .put(nameBytes)
-        out.write(cen.array())
-        val cdSize = cen.capacity()
+        if (useZip64) {
+            val zip64EocdOffset = out.size().toLong()
+            val z64Eocd =
+                ByteBuffer
+                    .allocate(56)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(0x06064B50)
+                    .putLong(44L)
+                    .putShort(((3 shl 8) or 45).toShort())
+                    .putShort(45)
+                    .putInt(0)
+                    .putInt(0)
+                    .putLong(entries.size.toLong())
+                    .putLong(entries.size.toLong())
+                    .putLong(cdSize.toLong())
+                    .putLong(cdOffset.toLong())
+            out.write(z64Eocd.array())
 
-        // EOCD
+            val z64Locator =
+                ByteBuffer
+                    .allocate(20)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(0x07064B50)
+                    .putInt(0)
+                    .putLong(zip64EocdOffset)
+                    .putInt(1)
+            out.write(z64Locator.array())
+        }
+
         val eocd =
             ByteBuffer
-                .allocate(22)
+                .allocate(22 + eocdComment.size)
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .putInt(0x06054B50)
                 .putShort(0)
                 .putShort(0)
-                .putShort(1)
-                .putShort(1)
-                .putInt(cdSize)
-                .putInt(cdOffset)
-                .putShort(0)
+                .putShort(if (useZip64) 0xFFFF.toShort() else entries.size.toShort())
+                .putShort(if (useZip64) 0xFFFF.toShort() else entries.size.toShort())
+                .putInt(if (useZip64) -1 else cdSize)
+                .putInt(if (useZip64) -1 else cdOffset)
+                .putShort(eocdComment.size.toShort())
+                .put(eocdComment)
         out.write(eocd.array())
         return out.toByteArray()
+    }
+
+    private fun createRawTarGz(writeBlocks: (GZIPOutputStream) -> Unit): ByteArray {
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { gzip ->
+            writeBlocks(gzip)
+            gzip.write(ByteArray(1024))
+        }
+        return baos.toByteArray()
+    }
+
+    private fun buildRawPaxRecord(
+        key: String,
+        value: ByteArray,
+    ): ByteArray {
+        val keyBytes = key.toByteArray(StandardCharsets.UTF_8)
+        val suffixLen = 1 + keyBytes.size + 1 + value.size + 1 // ' ' + key + '=' + value + '\n'
+        var totalLen = suffixLen + 1
+        while (true) {
+            val lenStr = totalLen.toString().toByteArray(StandardCharsets.US_ASCII)
+            if (lenStr.size + suffixLen == totalLen) {
+                return ByteArrayOutputStream(totalLen)
+                    .apply {
+                        write(lenStr)
+                        write(' '.code)
+                        write(keyBytes)
+                        write('='.code)
+                        write(value)
+                        write('\n'.code)
+                    }.toByteArray()
+            }
+            totalLen = lenStr.size + suffixLen
+        }
+    }
+
+    private fun buildRawTarHeader(
+        name: String,
+        size: Long = 0L,
+        rawSizeField: ByteArray? = null,
+        typeFlag: Byte = '0'.code.toByte(),
+        linkName: String = "",
+        mode: Int = 0b111_101_101,
+        magic: String = "ustar\u0000",
+        version: String = "00",
+        prefixField: String = "",
+    ): ByteArray {
+        val header = ByteArray(512)
+        putRawBytes(header, 0, 100, name.toByteArray(StandardCharsets.UTF_8))
+        putRawOctal(header, 100, 8, mode.toLong())
+        putRawOctal(header, 108, 8, 0L)
+        putRawOctal(header, 116, 8, 0L)
+        if (rawSizeField != null) {
+            System.arraycopy(rawSizeField, 0, header, 124, minOf(rawSizeField.size, 12))
+        } else {
+            putRawOctal(header, 124, 12, size)
+        }
+        putRawOctal(header, 136, 12, 1_700_000_000L)
+        for (i in 148 until 156) header[i] = ' '.code.toByte()
+        header[156] = typeFlag
+        putRawBytes(header, 157, 100, linkName.toByteArray(StandardCharsets.UTF_8))
+        putRawBytes(header, 257, 6, magic.toByteArray(StandardCharsets.US_ASCII))
+        putRawBytes(header, 263, 2, version.toByteArray(StandardCharsets.US_ASCII))
+        if (prefixField.isNotEmpty()) {
+            putRawBytes(header, 345, 155, prefixField.toByteArray(StandardCharsets.UTF_8))
+        }
+        var checksum = 0L
+        for (b in header) checksum += (b.toInt() and 0xFF)
+        val oct = checksum.toString(8).padStart(6, '0')
+        putRawBytes(header, 148, 6, oct.toByteArray(StandardCharsets.US_ASCII))
+        header[154] = 0
+        header[155] = ' '.code.toByte()
+        return header
+    }
+
+    private fun putRawBytes(
+        buf: ByteArray,
+        offset: Int,
+        maxLen: Int,
+        bytes: ByteArray,
+    ) {
+        System.arraycopy(bytes, 0, buf, offset, minOf(bytes.size, maxLen))
+    }
+
+    private fun putRawOctal(
+        buf: ByteArray,
+        offset: Int,
+        fieldLen: Int,
+        value: Long,
+    ) {
+        val str = value.toString(8).padStart(fieldLen - 1, '0').toByteArray(StandardCharsets.US_ASCII)
+        putRawBytes(buf, offset, fieldLen - 1, str)
+        buf[offset + fieldLen - 1] = 0
+    }
+
+    private fun writeRawTarPadding(
+        out: GZIPOutputStream,
+        size: Long,
+    ) {
+        val rem = (size % 512L).toInt()
+        if (rem != 0) {
+            out.write(ByteArray(512 - rem))
+        }
     }
 }

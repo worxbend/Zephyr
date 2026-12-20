@@ -178,6 +178,87 @@ class EnvironmentSnapshotServiceTest {
         assertEquals(commands, SdkmanTransaction.SnapshotRestore(commands).commands)
     }
 
+    @Test
+    fun restorePlanFailsClosedForInvalidSchemaTimestampAndIdentifiersWithoutThrowing() {
+        val current = listOf(candidate("java", "17-tem", "17-tem"))
+        val invalidSnapshots =
+            listOf(
+                EnvironmentSnapshot(
+                    schemaVersion = 99,
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("java", "21-tem", listOf("21-tem"))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = -1,
+                    candidates = listOf(SnapshotCandidate("java", "21-tem", listOf("21-tem"))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("../java", "21-tem", listOf("21-tem"))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("java", "current", listOf("21-tem"))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("java", "a..b", listOf("21-tem"))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates = listOf(SnapshotCandidate("java", null, listOf("21-tem", "1.0."))),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates =
+                        listOf(
+                            SnapshotCandidate("../bad", null, emptyList()),
+                            SnapshotCandidate("java", "21-tem", listOf("21-tem")),
+                        ),
+                ),
+                EnvironmentSnapshot(
+                    capturedAtEpochMillis = 1,
+                    candidates =
+                        listOf(
+                            SnapshotCandidate("java", "21-tem", listOf("21-tem")),
+                            SnapshotCandidate("java", null, listOf("17;bad")),
+                        ),
+                ),
+            )
+
+        invalidSnapshots.forEach { snapshot ->
+            assertEquals(emptyList(), planSnapshotRestore(snapshot, current), "Expected fail-closed plan for $snapshot")
+        }
+    }
+
+    @Test
+    fun restorePlanSanitizesDanglingSnapshotDefaultsAndFiltersEmptyEntriesBeforeDeduplicating() {
+        val snapshot =
+            EnvironmentSnapshot(
+                capturedAtEpochMillis = 42,
+                candidates =
+                    listOf(
+                        SnapshotCandidate("java", null, emptyList()),
+                        SnapshotCandidate("java", "99-dangling", listOf("21-tem")),
+                        SnapshotCandidate("gradle", null, emptyList()),
+                        SnapshotCandidate("gradle", "8.14", listOf("8.14")),
+                    ),
+            )
+        val current = listOf(candidate("java", "17-tem", "17-tem"))
+
+        val commands = planSnapshotRestore(snapshot, current)
+
+        assertEquals(
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.Install, "gradle", "8.14"),
+                PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "gradle", "8.14"),
+            ),
+            commands,
+        )
+        assertEquals(commands, SdkmanTransaction.SnapshotRestore(commands).commands)
+    }
+
     private fun candidate(
         name: String,
         default: String?,

@@ -14,6 +14,19 @@ import yaml
 APP_ID = "com.worxbend.zephyr"
 APP_PATH = Path("desktopApp/build/compose/binaries/main/app") / APP_ID
 ELF_MACHINES = {"amd64": 62, "arm64": 183}
+REQUIRED_RUNTIME_MODULES = frozenset({"java.net.http", "java.prefs", "java.desktop", "jdk.crypto.ec"})
+
+
+def check_runtime_modules(path: Path) -> None:
+    if not path.is_file():
+        raise ValueError(f"Bundled runtime release file is missing: {path}")
+    matches = re.findall(r'^MODULES="([^"\n]*)"$', path.read_text(), re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError(f"Expected one MODULES entry in {path}")
+    modules = set(matches[0].split())
+    missing = sorted(REQUIRED_RUNTIME_MODULES - modules)
+    if missing:
+        raise ValueError(f"Bundled runtime is missing required modules: {', '.join(missing)}")
 
 
 def check_elf(path: Path, arch: str) -> None:
@@ -33,6 +46,7 @@ def prepare(root: Path, destination: Path, arch: str) -> str:
         raise ValueError("Build :desktopApp:createDistributable first using Corretto 21 on the native Linux architecture")
     check_elf(image / "bin" / APP_ID, arch)
     check_elf(image / "lib/runtime/lib/server/libjvm.so", arch)
+    check_runtime_modules(image / "lib/runtime/release")
     state = ET.parse(image / "lib/app/.jpackage.xml").getroot()
     if state.attrib.get("platform") != "linux" or state.findtext("app-version") != version:
         raise ValueError("Prebuilt application version/platform does not match gradle.properties/Linux")
@@ -75,6 +89,7 @@ def validate(artifact: Path, version: str, arch: str) -> None:
         image = root / "usr/lib/zephyr"
         for relative in (f"bin/{APP_ID}", "lib/runtime/lib/server/libjvm.so", "lib/runtime/lib/libawt_xawt.so"):
             check_elf(image / relative, arch)
+        check_runtime_modules(image / "lib/runtime/release")
         if not os.access(image / "bin" / APP_ID, os.X_OK):
             raise ValueError("Snap launcher is not executable")
         if not list((image / "lib/app").glob("desktopApp-*.jar")):

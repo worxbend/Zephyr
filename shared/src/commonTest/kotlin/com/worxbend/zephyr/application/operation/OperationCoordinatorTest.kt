@@ -25,10 +25,12 @@ import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.UpdateActivationTarget
+import com.worxbend.zephyr.domain.resumeTransaction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
@@ -239,25 +241,63 @@ class OperationCoordinatorTest {
         }
 
     @Test
-    fun timedOutSelfUpdateMapsToIndeterminateWhileRegularFailureStaysFailed() =
+    fun typedSelfUpdateStatusMapsIndeterminateFailedBlankFallbackAndNativeUpToDateMessage() =
         runTest {
-            val timedOutEntry =
+            val indeterminateEntry =
                 runSingleSelfUpdate(
-                    status = SdkmanSelfUpdateStatus.Failed("Command timed out after 2m."),
+                    status = SdkmanSelfUpdateStatus.Failed("Metadata refresh interrupted.", indeterminate = true),
                     scheduler = testScheduler,
                 )
-            assertEquals(OperationStatus.Indeterminate, timedOutEntry.status)
-            assertEquals(OperationStepStatus.Indeterminate, timedOutEntry.steps.single().status)
-            assertEquals("Command timed out after 2m.", timedOutEntry.outcome)
+            assertEquals(OperationStatus.Indeterminate, indeterminateEntry.status)
+            assertEquals(OperationStepStatus.Indeterminate, indeterminateEntry.steps.single().status)
+            assertEquals("Metadata refresh interrupted.", indeterminateEntry.outcome)
 
-            val failedEntry =
+            val definiteTimedOutMessageEntry =
                 runSingleSelfUpdate(
-                    status = SdkmanSelfUpdateStatus.Failed("SDKMAN mirror returned 503."),
+                    status = SdkmanSelfUpdateStatus.Failed("Command timed out after 2m.", indeterminate = false),
                     scheduler = testScheduler,
                 )
-            assertEquals(OperationStatus.Failed, failedEntry.status)
-            assertEquals(OperationStepStatus.Failed, failedEntry.steps.single().status)
-            assertEquals("SDKMAN mirror returned 503.", failedEntry.outcome)
+            assertEquals(OperationStatus.Failed, definiteTimedOutMessageEntry.status)
+            assertEquals(OperationStepStatus.Failed, definiteTimedOutMessageEntry.steps.single().status)
+            assertEquals("Command timed out after 2m.", definiteTimedOutMessageEntry.outcome)
+            assertEquals(SdkmanTransaction.SelfUpdate, definiteTimedOutMessageEntry.resumeTransaction())
+
+            val definiteTruncatedMessageEntry =
+                runSingleSelfUpdate(
+                    status = SdkmanSelfUpdateStatus.Failed("Command output was truncated.", indeterminate = false),
+                    scheduler = testScheduler,
+                )
+            assertEquals(OperationStatus.Failed, definiteTruncatedMessageEntry.status)
+            assertEquals(OperationStepStatus.Failed, definiteTruncatedMessageEntry.steps.single().status)
+            assertEquals("Command output was truncated.", definiteTruncatedMessageEntry.outcome)
+
+            val blankFailedEntry =
+                runSingleSelfUpdate(
+                    status = SdkmanSelfUpdateStatus.Failed("   ", indeterminate = false),
+                    scheduler = testScheduler,
+                )
+            assertEquals(OperationStatus.Failed, blankFailedEntry.status)
+            assertEquals(OperationStepStatus.Failed, blankFailedEntry.steps.single().status)
+            assertTrue(blankFailedEntry.outcome?.isNotBlank() == true)
+            assertEquals(SdkmanTransaction.SelfUpdate, blankFailedEntry.resumeTransaction())
+
+            val blankIndeterminateEntry =
+                runSingleSelfUpdate(
+                    status = SdkmanSelfUpdateStatus.Failed(" \t ", indeterminate = true),
+                    scheduler = testScheduler,
+                )
+            assertEquals(OperationStatus.Indeterminate, blankIndeterminateEntry.status)
+            assertEquals(OperationStepStatus.Indeterminate, blankIndeterminateEntry.steps.single().status)
+            assertTrue(blankIndeterminateEntry.outcome?.isNotBlank() == true)
+
+            val upToDateEntry =
+                runSingleSelfUpdate(
+                    status = SdkmanSelfUpdateStatus.UpToDate,
+                    scheduler = testScheduler,
+                )
+            assertEquals(OperationStatus.Succeeded, upToDateEntry.status)
+            assertTrue(upToDateEntry.outcome.orEmpty().contains("pure-Kotlin core"))
+            assertTrue(upToDateEntry.outcome.orEmpty().contains("candidate metadata"))
 
             val updatedEntry =
                 runSingleSelfUpdate(
@@ -266,28 +306,6 @@ class OperationCoordinatorTest {
                 )
             assertEquals(OperationStatus.Succeeded, updatedEntry.status)
             assertEquals(SDKMAN_UPDATED_OUTCOME, updatedEntry.outcome)
-        }
-
-    @Test
-    fun truncatedOrIncompleteExitZeroSelfUpdateMapsToIndeterminate() =
-        runTest {
-            val incompleteEntry =
-                runSingleSelfUpdate(
-                    status = SdkmanSelfUpdateStatus.Failed("SDKMAN self-update returned incomplete output."),
-                    scheduler = testScheduler,
-                )
-            assertEquals(OperationStatus.Indeterminate, incompleteEntry.status)
-            assertEquals(OperationStepStatus.Indeterminate, incompleteEntry.steps.single().status)
-            assertEquals("SDKMAN self-update returned incomplete output.", incompleteEntry.outcome)
-
-            val truncatedEntry =
-                runSingleSelfUpdate(
-                    status = SdkmanSelfUpdateStatus.Failed("Command output was truncated."),
-                    scheduler = testScheduler,
-                )
-            assertEquals(OperationStatus.Indeterminate, truncatedEntry.status)
-            assertEquals(OperationStepStatus.Indeterminate, truncatedEntry.steps.single().status)
-            assertEquals("Command output was truncated.", truncatedEntry.outcome)
         }
 
     @Test
@@ -1368,10 +1386,24 @@ class OperationCoordinatorTest {
                 coordinator.state.value.liveOperationIds
                     .isEmpty(),
             )
+            assertEquals(
+                OperationStatus.Interrupted,
+                coordinator.state.value.entries
+                    .single()
+                    .status,
+            )
+            assertNotNull(coordinator.state.value.ledgerFailure)
+            assertTrue(coordinator.state.value.ledgerReadable)
+
+            val blockedAdmission = coordinator.submit(SdkmanTransaction.Install("kotlin", "2.2.0"))
+            runCurrent()
+            assertIs<OperationAdmission.Rejected>(blockedAdmission.await())
+
             assertFalse(coordinator.shutdownAndJoin())
 
             crashOnSave = false
             assertTrue(coordinator.retryPersistence())
+            assertNull(coordinator.state.value.ledgerFailure)
             assertTrue(coordinator.shutdownAndJoin())
         }
 
@@ -1411,14 +1443,140 @@ class OperationCoordinatorTest {
             assertIs<AssertionError>(suppressed)
             assertEquals("cleanup clock crash", suppressed.message)
             assertTrue(suppressed === cleanupCrash || suppressed.cause === cleanupCrash)
+            val state = coordinator.state.value
+            assertTrue(state.liveOperationIds.isEmpty())
+            val entry = state.entries.single()
+            assertEquals(OperationStatus.Interrupted, entry.status)
+            assertEquals(200L, entry.completedAtEpochMillis)
+            assertEquals(OperationStepStatus.Indeterminate, entry.steps.single().status)
+            assertNotNull(state.ledgerFailure)
+            assertTrue(state.ledgerReadable)
+
+            val blockedAdmission = coordinator.submit(SdkmanTransaction.Install("kotlin", "2.2.0"))
+            runCurrent()
+            assertIs<OperationAdmission.Rejected>(blockedAdmission.await())
+            assertFalse(coordinator.shutdownAndJoin())
+
+            assertTrue(coordinator.retryPersistence())
+            assertNull(coordinator.state.value.ledgerFailure)
+            assertEquals(OperationStatus.Interrupted, store.entries.single().status)
+            assertTrue(coordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun exceptionCleanupFailureTransitionsOutOfRunningSetsLedgerFailureAndBlocksNewSubmissions() =
+        runTest {
+            val uncaught = mutableListOf<Throwable>()
+            var failClock = false
+            val store = MemoryOperationStore()
+            val coordinator =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store = store,
+                    dispatcher = CapturingTestDispatcher(StandardTestDispatcher(testScheduler)) { uncaught += it },
+                    clock = {
+                        if (failClock) throw IllegalStateException("clock unavailable")
+                        300L
+                    },
+                )
+            coordinator.initialize()
+
+            val admission =
+                coordinator.submit(SdkmanTransaction.Install("gradle", "8.14")) {
+                    failClock = true
+                    throw IllegalStateException("admitted callback boom")
+                }
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(admission.await())
+
+            assertTrue(uncaught.isEmpty())
+            val state = coordinator.state.value
+            assertTrue(state.liveOperationIds.isEmpty())
+            val entry = state.entries.single()
+            assertEquals(OperationStatus.Interrupted, entry.status)
+            assertEquals(300L, entry.completedAtEpochMillis)
+            assertNotNull(state.ledgerFailure)
+            assertTrue(state.ledgerReadable)
+
+            val blocked = coordinator.submit(SdkmanTransaction.Install("kotlin", "2.2.0"))
+            runCurrent()
+            assertIs<OperationAdmission.Rejected>(blocked.await())
+            assertFalse(coordinator.shutdownAndJoin())
+
+            assertTrue(coordinator.retryPersistence())
+            assertNull(coordinator.state.value.ledgerFailure)
+            assertEquals(OperationStatus.Interrupted, store.entries.single().status)
+            assertTrue(coordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun onCompletionRunsAfterLifecycleLockReleasesAndIsolatesCallbackFailures() =
+        runTest {
+            val uncaught = mutableListOf<Throwable>()
+            var reviewDuringCallback: OperationReview? = null
+            var callbackCompletedSynchronously = false
+            lateinit var coordinator: OperationCoordinator
+            coordinator =
+                OperationCoordinator(
+                    repository = StubOperationRepository(),
+                    store = MemoryOperationStore(),
+                    dispatcher = CapturingTestDispatcher(StandardTestDispatcher(testScheduler)) { uncaught += it },
+                    clock = { 100L },
+                    onCompletion = { entry ->
+                        val probe =
+                            CoroutineScope(UnconfinedTestDispatcher(testScheduler)).launch {
+                                reviewDuringCallback = coordinator.reviewRemaining(entry.id)
+                            }
+                        callbackCompletedSynchronously = probe.isCompleted
+                        throw IllegalStateException("non-fatal listener crash")
+                    },
+                )
+            coordinator.initialize()
+
+            val firstAdmission = coordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(firstAdmission.await())
+
+            assertTrue(callbackCompletedSynchronously)
+            assertIs<OperationReview.Reviewed>(reviewDuringCallback)
+            assertTrue(uncaught.isEmpty())
             assertTrue(
                 coordinator.state.value.liveOperationIds
                     .isEmpty(),
             )
-            assertFalse(coordinator.shutdownAndJoin())
-
-            assertTrue(coordinator.retryPersistence())
+            assertEquals(
+                OperationStatus.Succeeded,
+                coordinator.state.value.entries
+                    .single()
+                    .status,
+            )
             assertTrue(coordinator.shutdownAndJoin())
+
+            // When an abort Throwable is already in flight, callback failures attach via addSuppressed instead of replacing it.
+            val primaryError = AssertionError("primary fatal error")
+            val callbackError = IllegalStateException("callback blew up")
+            val abortUncaught = mutableListOf<Throwable>()
+            val abortCoordinator =
+                OperationCoordinator(
+                    repository =
+                        StubOperationRepository(
+                            installHandler = { _, _ -> throw primaryError },
+                        ),
+                    store = MemoryOperationStore(),
+                    dispatcher = CapturingTestDispatcher(StandardTestDispatcher(testScheduler)) { abortUncaught += it },
+                    clock = { 200L },
+                    onCompletion = { throw callbackError },
+                )
+            abortCoordinator.initialize()
+
+            val abortAdmission = abortCoordinator.submit(SdkmanTransaction.Install("kotlin", "2.2.0"))
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(abortAdmission.await())
+
+            assertEquals(1, abortUncaught.size)
+            assertSame(primaryError, abortUncaught.single())
+            assertTrue(primaryError.suppressedExceptions.any { it === callbackError })
+            assertTrue(abortCoordinator.shutdownAndJoin())
         }
 
     @Test

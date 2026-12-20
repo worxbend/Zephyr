@@ -109,24 +109,39 @@ val dependencyInventory by tasks.registering {
     outputs.upToDateWhen { false }
     doLast {
         val rows = sortedSetOf<String>()
+        val settingsRows =
+            rootProject.extensions.extraProperties
+                .takeIf { it.has("settingsBuildscriptInventory") }
+                ?.get("settingsBuildscriptInventory") as? List<*>
+        settingsRows?.forEach { entry ->
+            if (entry is String) rows += entry
+        }
+        val names =
+            setOf(
+                "jvmCompileClasspath",
+                "jvmRuntimeClasspath",
+                "jvmTestCompileClasspath",
+                "jvmTestRuntimeClasspath",
+                "compileClasspath",
+                "runtimeClasspath",
+                "testCompileClasspath",
+                "testRuntimeClasspath",
+                "jacocoAgent",
+                "jacocoAnt",
+                "ktlint",
+                "kotlinCompilerClasspath",
+                "kotlinBuildToolsApiClasspath",
+                "kotlinKlibCommonizerClasspath",
+            )
         allprojects.forEach { owner ->
-            val names =
-                setOf(
-                    "jvmCompileClasspath",
-                    "jvmRuntimeClasspath",
-                    "jvmTestCompileClasspath",
-                    "jvmTestRuntimeClasspath",
-                    "compileClasspath",
-                    "runtimeClasspath",
-                    "testCompileClasspath",
-                    "testRuntimeClasspath",
-                    "jacocoAgent",
-                    "jacocoAnt",
-                    "ktlint",
-                )
             val selected =
-                owner.configurations.filter { it.isCanBeResolved && it.name in names } +
-                    owner.buildscript.configurations.filter { it.isCanBeResolved && it.name == "classpath" }
+                owner.configurations.filter { configuration ->
+                    configuration.isCanBeResolved &&
+                        (
+                            configuration.name in names ||
+                                configuration.name.startsWith("kotlinCompilerPluginClasspath")
+                        )
+                } + owner.buildscript.configurations.filter { it.isCanBeResolved && it.name == "classpath" }
             selected.forEach { configuration ->
                 configuration.incoming.resolutionResult.allComponents.forEach { component ->
                     val id = component.id as? ModuleComponentIdentifier

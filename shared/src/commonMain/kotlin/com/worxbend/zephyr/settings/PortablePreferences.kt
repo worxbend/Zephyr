@@ -112,18 +112,8 @@ private fun validatePortablePreferences(value: PortablePreferences) {
     }
     val seenProfileNames = linkedSetOf<String>()
     value.toolchainProfiles.forEach { profile ->
-        require(profile.name.isNotBlank()) { "Profile name must not be blank." }
-        require(!profile.name.containsControlCharacters()) { "Profile name cannot contain control characters." }
+        profile.validationError()?.let { error -> throw IllegalArgumentException(error) }
         require(seenProfileNames.add(profile.name)) { "Duplicate profile name '${profile.name}'." }
-        require(profile.targets.isNotEmpty()) { "Profile '${profile.name}' must have at least one target." }
-        val seenCandidates = linkedSetOf<String>()
-        profile.targets.forEach { target ->
-            require(isValidSdkmanCandidateName(target.candidate)) { "Invalid profile candidate name." }
-            require(isValidSdkmanVersion(target.version)) { "Invalid profile version identifier." }
-            require(seenCandidates.add(target.candidate)) {
-                "Duplicate candidate '${target.candidate}' in profile '${profile.name}'."
-            }
-        }
     }
     value.savedJdkFilters.forEach { filter ->
         require(filter.name.isNotBlank()) { "Saved filter name must not be blank." }
@@ -220,7 +210,12 @@ fun parsePortablePreferences(content: String): PortablePreferences {
     }
 
     fun scalar(key: String) = requireNotNull(scalars[key]) { "Missing $key preference." }
-    val profiles = profileTargets.map { (name, targets) -> ToolchainProfile(name, targets.toList()) }
+    val profiles =
+        profileTargets.map { (name, targets) ->
+            ToolchainProfile(name, targets.toList()).also { profile ->
+                profile.validationError()?.let { error -> throw IllegalArgumentException(error) }
+            }
+        }
     return PortablePreferences(
         enumValueOf(scalar("theme")),
         enumValueOf(scalar("density")),

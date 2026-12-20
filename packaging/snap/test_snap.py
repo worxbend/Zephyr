@@ -110,6 +110,108 @@ class SnapInputsTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         snap_support.check_metadata(bad, "1.1.0", arch)
 
+    @staticmethod
+    def _write_elf(path: Path, machine: int, executable: bool = False) -> None:
+        import struct
+        path.parent.mkdir(parents=True, exist_ok=True)
+        header = bytearray(64)
+        header[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<H", header, 18, machine)
+        path.write_bytes(header)
+        if executable:
+            path.chmod(0o755)
+
+    def _populate_unpacked_snap(self, root: Path, version: str = "1.2.4", arch: str = "amd64") -> None:
+        import yaml
+        machine = 62 if arch == "amd64" else 183
+        skiko_arch = "x64" if arch == "amd64" else "arm64"
+        (root / "meta").mkdir(parents=True, exist_ok=True)
+        metadata = {
+            "name": "zephyr",
+            "version": version,
+            "base": "core24",
+            "grade": "stable",
+            "confinement": "classic",
+            "architectures": [arch],
+            "apps": {
+                "zephyr": {
+                    "command": f"usr/lib/zephyr/bin/{ 'com.worxbend.zephyr' }",
+                    "common-id": "com.worxbend.zephyr",
+                }
+            },
+        }
+        (root / "meta/snap.yaml").write_text(yaml.safe_dump(metadata))
+        image = root / "usr/lib/zephyr"
+        self._write_elf(image / "bin/com.worxbend.zephyr", machine, executable=True)
+        self._write_elf(image / "lib/runtime/lib/server/libjvm.so", machine)
+        self._write_elf(image / "lib/runtime/lib/libawt_xawt.so", machine)
+        (image / "lib/runtime/release").write_text(
+            'JAVA_VERSION="21.0.11"\n'
+            'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
+        )
+        (image / "lib/app").mkdir(parents=True, exist_ok=True)
+        (image / "lib/app/desktopApp-1.jar").write_bytes(b"jar")
+        self._write_elf(image / f"lib/app/libskiko-linux-{skiko_arch}.so", machine)
+        for relative, content in (
+            ("usr/share/applications/com.worxbend.zephyr.desktop", "[Desktop Entry]\nName=Zephyr\n"),
+            ("usr/share/icons/hicolor/scalable/apps/com.worxbend.zephyr.svg", "<svg/>"),
+            ("usr/share/metainfo/com.worxbend.zephyr.metainfo.xml", "<component/>"),
+            ("meta/gui/icon.png", "png"),
+            ("snap/snapcraft.yaml", "name: zephyr\n"),
+            ("etc/fonts/fonts.conf", '<fontconfig><dir prefix="relative">../../usr/share/fonts</dir></fontconfig>'),
+            ("usr/share/fonts/DejaVuSans.ttf", "ttf"),
+        ):
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        manifest = {"parts": {"runtime-dependencies": {"stage-packages": ["libx11-6=2:1.8.7-1build1"]}}}
+        (root / "snap/manifest.yaml").write_text(yaml.safe_dump(manifest))
+        for library in ("libasound.so.2", "libfontconfig.so.1", "libfreetype.so.6", "libGL.so.1", "libX11.so.6"):
+            lib_path = root / "usr/lib/x86_64-linux-gnu" / library
+            lib_path.parent.mkdir(parents=True, exist_ok=True)
+            lib_path.write_bytes(b"so")
+
+    def test_validate_rejects_missing_http_module_missing_desktop_and_wrong_skiko_arch(self):
+        import os
+        from unittest.mock import patch
+        import snap_support
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            artifact = tmp / "Zephyr-1.2.4-linux-amd64.snap"
+            artifact.write_bytes(b"fixture")
+
+            def run_with_mutation(mutate):
+                def fake_unsquashfs(cmd, check=True):
+                    self.assertEqual(cmd[0], "unsquashfs")
+                    unpacked = Path(cmd[cmd.index("-d") + 1])
+                    self._populate_unpacked_snap(unpacked, "1.2.4", "amd64")
+                    if mutate is not None:
+                        mutate(unpacked)
+                with patch.dict(os.environ, {"TMPDIR": str(tmp)}), \
+                        patch.object(snap_support.subprocess, "run", side_effect=fake_unsquashfs):
+                    snap_support.validate(artifact, "1.2.4", "amd64")
+
+            run_with_mutation(None)
+
+            def drop_http(unpacked: Path) -> None:
+                (unpacked / "usr/lib/zephyr/lib/runtime/release").write_text(
+                    'JAVA_VERSION="21.0.11"\n'
+                    'MODULES="java.base java.desktop java.prefs jdk.crypto.ec"\n'
+                )
+            with self.assertRaisesRegex(ValueError, "java.net.http"):
+                run_with_mutation(drop_http)
+
+            def drop_desktop(unpacked: Path) -> None:
+                (unpacked / "usr/share/applications/com.worxbend.zephyr.desktop").unlink()
+            with self.assertRaisesRegex(ValueError, "com.worxbend.zephyr.desktop"):
+                run_with_mutation(drop_desktop)
+
+            def wrong_skiko(unpacked: Path) -> None:
+                self._write_elf(unpacked / "usr/lib/zephyr/lib/app/libskiko-linux-x64.so", 183)
+            with self.assertRaisesRegex(ValueError, "architecture mismatch"):
+                run_with_mutation(wrong_skiko)
+
 
 if __name__ == "__main__":
     unittest.main()

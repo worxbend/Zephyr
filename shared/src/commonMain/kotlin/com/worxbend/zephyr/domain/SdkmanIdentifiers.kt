@@ -11,6 +11,8 @@ internal fun isValidSdkmanCandidateName(value: String): Boolean =
 internal fun isValidSdkmanVersion(value: String): Boolean =
     value.length <= MAX_VERSION_LENGTH &&
         !value.equals("current", ignoreCase = true) &&
+        ".." !in value &&
+        !value.endsWith('.') &&
         value.matches(VERSION_PATTERN)
 
 internal fun Char.isControlCharacter(): Boolean = code < 0x20 || code == 0x7F || code in 0x80..0x9F

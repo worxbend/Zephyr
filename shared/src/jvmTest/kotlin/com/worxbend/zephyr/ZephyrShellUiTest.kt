@@ -1031,6 +1031,7 @@ class ZephyrShellUiTest {
             waitForIdle()
             assertNull(selected, "Pressing Enter on Clear search must not activate a search result")
             onNodeWithContentDescription("Clear search").assertDoesNotExist()
+            onNode(hasSetTextAction()).assertIsFocused()
             onNodeWithText("Quick access").assertExists()
 
             runOnIdle { mode = SearchOverlayMode.CommandPalette }
@@ -1456,6 +1457,196 @@ class ZephyrShellUiTest {
             waitForIdle()
             onNodeWithText("Required scripts").assertExists()
             onNode(hasText("Passed") and hasContentDescription("Success: Passed")).assertExists()
+        }
+
+    @Test
+    fun sdkmanMissingScreenScrollsAt200PercentTextScaleWithAccessibleNativeCoreCopy() =
+        runDesktopComposeUiTest(width = 800, height = 600) {
+            var retries = 0
+            setContent {
+                ZephyrTheme(darkTheme = false, textScale = TextScale.Percent200, reducedMotion = true) {
+                    Surface(Modifier.fillMaxSize()) {
+                        SdkmanMissingScreen(
+                            message = "SDKMAN home candidates/ directory was not found.",
+                            onRetry = { retries++ },
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+
+            onNode(
+                hasText("SDKMAN Directory Required") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading),
+            ).assertExists()
+            onNode(
+                hasText("SDKMAN home candidates/ directory was not found.") and
+                    SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite),
+            ).assertExists()
+            onNodeWithText("pure-Kotlin SDKMAN core", substring = true).assertExists()
+            onNodeWithText("curl", substring = true).assertDoesNotExist()
+            onNodeWithText("get.sdkman.io", substring = true).assertDoesNotExist()
+            onNodeWithText("GUI wrapper", substring = true).assertDoesNotExist()
+
+            onNodeWithText("Retry").performScrollTo().assertIsDisplayed().performClick()
+            runOnIdle { assertEquals(1, retries) }
+        }
+
+    @Test
+    fun focusedMessageOverlaySupportsCtrlKAndEscapeDismissalRestoresShellShortcuts() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val viewModel = readyViewModel()
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+                runOnIdle { viewModel.refreshIntegrity() }
+                waitForIdle()
+
+                val dismiss = onNodeWithText("Dismiss")
+                dismiss.performSemanticsAction(SemanticsActions.RequestFocus)
+                waitForIdle()
+                dismiss.assertIsFocused()
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+
+                onNode(hasSetTextAction()).performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertDoesNotExist()
+
+                dismiss.performSemanticsAction(SemanticsActions.RequestFocus)
+                waitForIdle()
+                dismiss.assertIsFocused()
+
+                onRoot().performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+                onNodeWithText("Dismiss").assertDoesNotExist()
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun keyboardSearchFieldClearKeepsFocusOnInput() =
+        runDesktopComposeUiTest(width = 800, height = 300) {
+            var query by mutableStateOf("kotlin")
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    SearchField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = "Filter candidates",
+                    )
+                }
+            }
+            waitForIdle()
+
+            val clearButton = onNodeWithContentDescription("Clear search")
+            clearButton.performSemanticsAction(SemanticsActions.RequestFocus)
+            waitForIdle()
+            clearButton.assertIsFocused()
+
+            clearButton.performKeyInput { pressKey(Key.Enter) }
+            waitForIdle()
+
+            runOnIdle { assertEquals("", query) }
+            onNodeWithContentDescription("Clear search").assertDoesNotExist()
+            onNode(hasSetTextAction()).assertIsFocused()
+        }
+
+    @Test
+    fun keyboardToolbarBackAndInPageNavigationPreserveGlobalCtrlKShortcut() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val viewModel = readyViewModel()
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                val openDiagnostics = onNodeWithText("Open diagnostics")
+                openDiagnostics.performScrollTo()
+                openDiagnostics.performSemanticsAction(SemanticsActions.RequestFocus)
+                waitForIdle()
+                openDiagnostics.assertIsFocused()
+                openDiagnostics.performKeyInput { pressKey(Key.Enter) }
+                waitForIdle()
+                assertEquals(ZephyrRoute.Diagnostics, (viewModel.state.value as ZephyrUiState.Ready).route)
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+                onNode(hasSetTextAction()).performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertDoesNotExist()
+
+                runOnIdle { viewModel.navigate(ZephyrRoute.SdkDetail("gradle")) }
+                waitForIdle()
+                val backButton = onNodeWithContentDescription("Back")
+                backButton.performSemanticsAction(SemanticsActions.RequestFocus)
+                waitForIdle()
+                backButton.assertIsFocused()
+                backButton.performKeyInput { pressKey(Key.Enter) }
+                waitForIdle()
+                assertEquals(ZephyrRoute.Diagnostics, (viewModel.state.value as ZephyrUiState.Ready).route)
+                onNodeWithContentDescription("Back").assertDoesNotExist()
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+            } finally {
+                viewModel.close()
+            }
         }
 
     private fun readyViewModel(): ZephyrViewModel {

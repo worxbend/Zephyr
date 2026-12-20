@@ -148,6 +148,7 @@ internal class SdkmanConfigStore {
         sdkmanHome: Path,
         updates: Map<String, String>,
     ) {
+        val normalizedUpdates = validateUpdates(updates)
         val etcDir = sdkmanHome.resolve("etc")
         if (Files.isSymbolicLink(etcDir)) {
             throw IOException("Refusing to write SDKMAN config inside symlinked etc directory.")
@@ -163,31 +164,57 @@ internal class SdkmanConfigStore {
             } catch (exception: IllegalStateException) {
                 throw IOException("Unsafe SDKMAN etc/config: ${exception.message}", exception)
             }
-        val remaining = updates.toMutableMap()
-        val rewritten =
-            existingLines
-                .dropLastWhile { it.isEmpty() }
-                .map { rawLine ->
-                    val trimmed = rawLine.trim()
-                    if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                        rawLine
-                    } else {
-                        val eq = rawLine.indexOf('=')
-                        if (eq <= 0) {
-                            rawLine
-                        } else {
-                            val key = rawLine.substring(0, eq).trim()
-                            val replacement = remaining.remove(key)
-                            if (replacement != null) "$key=$replacement" else rawLine
-                        }
-                    }
-                }.toMutableList()
+        val updatedKeys = normalizedUpdates.keys
+        val remaining = normalizedUpdates.toMutableMap()
+        val rewritten = mutableListOf<String>()
+        for (rawLine in existingLines.dropLastWhile { it.isEmpty() }) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                rewritten += rawLine
+                continue
+            }
+            val eq = rawLine.indexOf('=')
+            if (eq <= 0) {
+                rewritten += rawLine
+                continue
+            }
+            val key = rawLine.substring(0, eq).trim()
+            if (key in updatedKeys) {
+                val replacement = remaining.remove(key)
+                if (replacement != null) {
+                    rewritten += "$key=$replacement"
+                }
+            } else {
+                rewritten += rawLine
+            }
+        }
         remaining.forEach { (key, value) -> rewritten += "$key=$value" }
-        val payload = rewritten.joinToString("\n", postfix = "\n")
+        val payload = if (rewritten.isEmpty()) "" else rewritten.joinToString("\n", postfix = "\n")
         try {
             store.replace(payload)
         } catch (exception: IllegalStateException) {
             throw IOException("Unable to write SDKMAN etc/config: ${exception.message}", exception)
         }
+    }
+
+    private fun validateUpdates(updates: Map<String, String>): Map<String, String> {
+        val normalized = linkedMapOf<String, String>()
+        updates.forEach { (rawKey, value) ->
+            require('\r' !in rawKey && '\n' !in rawKey && '\u0000' !in rawKey) {
+                "SDKMAN config key must not contain line breaks or NUL characters."
+            }
+            require('=' !in rawKey) {
+                "SDKMAN config key must not contain '='."
+            }
+            val key = rawKey.trim()
+            require(key.isNotEmpty() && !key.startsWith("#")) {
+                "SDKMAN config key must not be blank or start with '#'."
+            }
+            require('\r' !in value && '\n' !in value && '\u0000' !in value) {
+                "SDKMAN config value must not contain line breaks or NUL characters."
+            }
+            normalized[key] = value
+        }
+        return normalized
     }
 }

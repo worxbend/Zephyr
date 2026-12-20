@@ -10,13 +10,18 @@ import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermission
+import java.util.EnumSet
 import java.util.UUID
 
-internal class SdkmanFilesystemManager {
+internal class SdkmanFilesystemManager(
+    private val readSymbolicLink: (Path) -> Path = Files::readSymbolicLink,
+) {
     /**
      * Ensures [sdkmanHome] has the canonical SDKMAN directory layout (`candidates/`, `etc/`, `var/`,
      * `var/metadata/`, `tmp/`, `ext/`) without touching any existing CLI files or user extensions.
@@ -35,7 +40,10 @@ internal class SdkmanFilesystemManager {
             throw IOException("SDKMAN home path exists and is not a directory.")
         }
         Files.createDirectories(normalizedHome)
-        val canonicalHome = normalizedHome.toRealPath(LinkOption.NOFOLLOW_LINKS)
+        if (Files.isSymbolicLink(normalizedHome)) {
+            throw IOException("Refusing to initialize symlinked SDKMAN home directory.")
+        }
+        val canonicalHome = normalizedHome.toRealPath()
         for (dirName in listOf("candidates", "etc", "ext", "tmp", "var")) {
             ensureSafeSubdirectory(canonicalHome, dirName)
         }
@@ -118,7 +126,7 @@ internal class SdkmanFilesystemManager {
         val canonicalHome = requireCanonicalHome(sdkmanHome)
         val tmpDir = ensureSafeSubdirectory(canonicalHome, "tmp")
         val stageRoot = ensureSafeSubdirectory(tmpDir, "stage")
-        val opDir = stageRoot.resolve("op-$operationId")
+        val opDir = stageRoot.resolve("$OP_STAGE_PREFIX$operationId")
         Files.createDirectories(opDir)
         return opDir
     }
@@ -138,9 +146,24 @@ internal class SdkmanFilesystemManager {
         if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(destination)) {
             throw IOException("Target version directory already exists: $candidate/$version")
         }
-        val canonicalSource = normalizedSource.toRealPath(LinkOption.NOFOLLOW_LINKS)
-        if (!canonicalSource.startsWith(canonicalHome)) {
+        val normalizedSourcePath = normalizedSource.toAbsolutePath().normalize()
+        if (!normalizedSourcePath.startsWith(canonicalHome) || normalizedSourcePath == canonicalHome) {
             throw IOException("Staged source directory escaped SDKMAN home trust boundary.")
+        }
+        val relativeSource = canonicalHome.relativize(normalizedSourcePath)
+        var current = canonicalHome
+        for (component in relativeSource) {
+            current = current.resolve(component)
+            if (Files.isSymbolicLink(current)) {
+                throw IOException("Staged source directory traverses a symbolic link.")
+            }
+        }
+        val canonicalSource = normalizedSourcePath.toRealPath()
+        if (!canonicalSource.startsWith(canonicalHome) || canonicalSource == canonicalHome) {
+            throw IOException("Staged source directory escaped SDKMAN home trust boundary.")
+        }
+        if (!Files.isDirectory(canonicalSource, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("Staged source path is not a directory.")
         }
         try {
             Files.move(canonicalSource, destination, StandardCopyOption.ATOMIC_MOVE)
@@ -172,7 +195,7 @@ internal class SdkmanFilesystemManager {
         if (Files.exists(currentLink, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(currentLink)) {
             throw IOException("SDKMAN current entry for $candidate is not a symbolic link.")
         }
-        val tempLink = candidateDir.resolve(".current.${UUID.randomUUID()}.tmp")
+        val tempLink = candidateDir.resolve("$CURRENT_TEMP_LINK_PREFIX${UUID.randomUUID()}$CURRENT_TEMP_LINK_SUFFIX")
         try {
             Files.createSymbolicLink(tempLink, Path.of(version))
             try {
@@ -215,19 +238,103 @@ internal class SdkmanFilesystemManager {
         }
         val currentLink = candidateDir.resolve("current")
         if (Files.isSymbolicLink(currentLink)) {
-            val targetName =
-                runCatching { Files.readSymbolicLink(currentLink) }
-                    .getOrNull()
-                    ?.fileName
-                    ?.toString()
-            if (targetName == version) {
+            val rawTarget = readSymbolicLink(currentLink)
+            if (linkTargetsVersionDir(candidateDir, versionDir, rawTarget)) {
                 if (!removeCurrentIfPointingToVersion) {
                     throw IOException("Refusing to uninstall active default version $candidate $version.")
                 }
                 Files.deleteIfExists(currentLink)
             }
+        } else if (Files.exists(currentLink, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("SDKMAN current entry for $candidate is not a symbolic link.")
         }
-        deleteDirectoryNoFollow(versionDir)
+        val tmpDir = ensureSafeSubdirectory(canonicalHome, "tmp")
+        val stageRoot = ensureSafeSubdirectory(tmpDir, "stage")
+        val stagedUninstallDir = stageRoot.resolve("$UNINSTALL_STAGE_PREFIX${UUID.randomUUID()}")
+        ensureOwnerDirectoryWritable(versionDir)
+        try {
+            Files.move(versionDir, stagedUninstallDir, StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(versionDir, stagedUninstallDir)
+        }
+        deleteDirectoryNoFollow(stagedUninstallDir)
+    }
+
+    /**
+     * Safely removes abandoned per-operation staging directories (`tmp/stage/op-*`,
+     * `tmp/stage/uninstall-*`) and stale temporary default symlinks
+     * (`candidates/<candidate>/.current.*.tmp`) without following any symbolic links.
+     *
+     * Callers must invoke this only under single-operation ownership so active staging directories
+     * or in-flight `.current.*.tmp` symlinks are never removed.
+     */
+    fun recoverAbandonedArtifacts(sdkmanHome: Path): Int {
+        val canonicalHome = requireCanonicalHome(sdkmanHome)
+        var removedCount = 0
+
+        val tmpDir = canonicalHome.resolve("tmp")
+        if (!Files.isSymbolicLink(tmpDir) && Files.isDirectory(tmpDir, LinkOption.NOFOLLOW_LINKS)) {
+            val stageRoot = tmpDir.resolve("stage")
+            if (!Files.isSymbolicLink(stageRoot) && Files.isDirectory(stageRoot, LinkOption.NOFOLLOW_LINKS)) {
+                val stageEntries =
+                    try {
+                        Files.list(stageRoot).use { stream -> stream.toList() }
+                    } catch (exception: IOException) {
+                        ZephyrLogger.warn("Unable to list SDKMAN staging directory during recovery sweep.", exception)
+                        emptyList()
+                    }
+                for (entry in stageEntries) {
+                    val name = entry.fileName?.toString() ?: continue
+                    if (!name.startsWith(OP_STAGE_PREFIX) && !name.startsWith(UNINSTALL_STAGE_PREFIX)) continue
+                    try {
+                        deleteDirectoryNoFollow(entry)
+                        removedCount += 1
+                    } catch (exception: IOException) {
+                        ZephyrLogger.warn("Unable to clean abandoned SDKMAN staging entry '$name'.", exception)
+                    }
+                }
+            }
+        }
+
+        val candidatesDir = canonicalHome.resolve("candidates")
+        if (!Files.isSymbolicLink(candidatesDir) && Files.isDirectory(candidatesDir, LinkOption.NOFOLLOW_LINKS)) {
+            val candidateEntries =
+                try {
+                    Files.list(candidatesDir).use { stream -> stream.toList() }
+                } catch (exception: IOException) {
+                    ZephyrLogger.warn("Unable to list SDKMAN candidates directory during recovery sweep.", exception)
+                    emptyList()
+                }
+            for (candidateDir in candidateEntries) {
+                if (Files.isSymbolicLink(candidateDir) || !Files.isDirectory(candidateDir, LinkOption.NOFOLLOW_LINKS)) {
+                    continue
+                }
+                val entries =
+                    try {
+                        Files.list(candidateDir).use { stream -> stream.toList() }
+                    } catch (exception: IOException) {
+                        ZephyrLogger.warn(
+                            "Unable to list SDKMAN candidate directory '${candidateDir.fileName}' during recovery sweep.",
+                            exception,
+                        )
+                        continue
+                    }
+                for (entry in entries) {
+                    val name = entry.fileName?.toString() ?: continue
+                    if (isStaleCurrentTempLinkName(name) && Files.isSymbolicLink(entry)) {
+                        try {
+                            if (Files.deleteIfExists(entry)) {
+                                removedCount += 1
+                            }
+                        } catch (exception: IOException) {
+                            ZephyrLogger.warn("Unable to clean stale temporary default link '$name'.", exception)
+                        }
+                    }
+                }
+            }
+        }
+
+        return removedCount
     }
 
     fun deleteDirectoryNoFollow(root: Path) {
@@ -236,6 +343,7 @@ internal class SdkmanFilesystemManager {
             Files.deleteIfExists(root)
             return
         }
+        ensureOwnerDirectoryWritable(root)
         Files.walkFileTree(
             root,
             object : SimpleFileVisitor<Path>() {
@@ -243,10 +351,11 @@ internal class SdkmanFilesystemManager {
                     dir: Path,
                     attrs: BasicFileAttributes,
                 ): FileVisitResult {
-                    if (attrs.isSymbolicLink) {
+                    if (attrs.isSymbolicLink || Files.isSymbolicLink(dir)) {
                         Files.deleteIfExists(dir)
                         return FileVisitResult.SKIP_SUBTREE
                     }
+                    ensureOwnerDirectoryWritable(dir)
                     return FileVisitResult.CONTINUE
                 }
 
@@ -270,11 +379,77 @@ internal class SdkmanFilesystemManager {
         )
     }
 
+    private fun linkTargetsVersionDir(
+        candidateDir: Path,
+        versionDir: Path,
+        rawTarget: Path,
+    ): Boolean {
+        val resolved =
+            if (rawTarget.isAbsolute) {
+                rawTarget.normalize()
+            } else {
+                candidateDir.resolve(rawTarget).normalize()
+            }
+        if (resolved == versionDir) {
+            return true
+        }
+        if (resolved.fileName == versionDir.fileName && Files.exists(resolved)) {
+            val canonicalTarget =
+                try {
+                    resolved.toRealPath()
+                } catch (_: NoSuchFileException) {
+                    return false
+                }
+            return canonicalTarget == versionDir
+        }
+        return false
+    }
+
+    private fun ensureOwnerDirectoryWritable(dir: Path) {
+        if (Files.isSymbolicLink(dir)) return
+        val existing =
+            try {
+                Files.getPosixFilePermissions(dir, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: UnsupportedOperationException) {
+                return
+            } catch (_: IOException) {
+                return
+            }
+        val updated = EnumSet.noneOf(PosixFilePermission::class.java)
+        updated.addAll(existing)
+        val required =
+            EnumSet.of(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.OWNER_EXECUTE,
+            )
+        if (updated.addAll(required) && !Files.isSymbolicLink(dir)) {
+            try {
+                Files.setPosixFilePermissions(dir, updated)
+            } catch (_: UnsupportedOperationException) {
+                // Non-POSIX filesystem
+            } catch (_: IOException) {
+                // Defer genuine permission errors to subsequent directory listing or deletion.
+            }
+        }
+    }
+
+    private fun isStaleCurrentTempLinkName(name: String): Boolean =
+        name.startsWith(CURRENT_TEMP_LINK_PREFIX) &&
+            name.endsWith(CURRENT_TEMP_LINK_SUFFIX) &&
+            name.length > CURRENT_TEMP_LINK_PREFIX.length + CURRENT_TEMP_LINK_SUFFIX.length
+
     private fun requireCanonicalHome(sdkmanHome: Path): Path {
         val normalized = sdkmanHome.toAbsolutePath().normalize()
-        val canonical = normalized.toRealPath(LinkOption.NOFOLLOW_LINKS)
+        if (Files.isSymbolicLink(normalized)) {
+            throw IOException("SDKMAN home path must not be a symbolic link.")
+        }
+        val canonical = normalized.toRealPath()
         if (canonical != normalized) {
             throw IOException("SDKMAN home path resolves through a symbolic link.")
+        }
+        if (!Files.isDirectory(canonical, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("SDKMAN home path is not a directory.")
         }
         return canonical
     }
@@ -311,8 +486,11 @@ internal class SdkmanFilesystemManager {
     }
 
     private companion object {
-        const val MAX_VERSION_FILE_BYTES = 1024
         const val MAX_VERSION_STRING_LENGTH = 64
+        const val OP_STAGE_PREFIX = "op-"
+        const val UNINSTALL_STAGE_PREFIX = "uninstall-"
+        const val CURRENT_TEMP_LINK_PREFIX = ".current."
+        const val CURRENT_TEMP_LINK_SUFFIX = ".tmp"
     }
 }
 

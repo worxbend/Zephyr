@@ -34,6 +34,7 @@ internal class OperationRecovery(
         mode: ReconciliationMode,
     ): OperationStep {
         if (shouldPreserveUnchecked(step, mode)) return step
+        if (!step.command.action.isPostconditionVerifiable()) return reconcileIndeterminateStep(step)
 
         return when (safeCommandSatisfaction(step.command)) {
             CommandSatisfaction.Satisfied -> {

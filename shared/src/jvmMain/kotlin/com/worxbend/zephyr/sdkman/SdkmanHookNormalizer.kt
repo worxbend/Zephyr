@@ -4,18 +4,28 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
 
 /**
  * Native Kotlin implementation of upstream `sdkman-hooks` post-install layout normalization.
  * Never downloads or executes remote shell scripts.
  */
 internal object SdkmanHookNormalizer {
+    private val JMC_VENDOR_BUNDLE_DIRS =
+        setOf(
+            "JDK Mission Control",
+            "JDK Mission Control.app",
+            "Azul Mission Control",
+            "Azul Mission Control.app",
+        )
+
     /**
      * Resolves the normalized candidate root directory inside [extractedRoot] and applies any
      * candidate/platform-specific structural normalization (such as macOS `.jdk/Contents/Home`
      * unwrapping or JMC `bin/jmc` relative symlink creation).
      *
-     * Always returns a verified non-empty directory strictly contained within [extractedRoot].
+     * Always returns a verified non-empty directory strictly contained within [extractedRoot]
+     * whose entire symlink tree resolves within the returned root.
      */
     fun normalize(
         candidate: String,
@@ -23,13 +33,29 @@ internal object SdkmanHookNormalizer {
         platform: SdkmanPlatform,
         extractedRoot: Path,
     ): Path {
-        val canonicalRoot = extractedRoot.toRealPath(LinkOption.NOFOLLOW_LINKS)
+        val canonicalRoot =
+            try {
+                extractedRoot.toRealPath()
+            } catch (exception: IOException) {
+                throw SdkmanArchiveException(
+                    "Unable to canonicalize extraction root for $candidate $version.",
+                    exception,
+                )
+            }
+        if (!Files.isDirectory(canonicalRoot)) {
+            throw SdkmanArchiveException("Extraction root for $candidate $version is not a directory.")
+        }
         val topEntries = listEntries(canonicalRoot)
         if (topEntries.isEmpty()) {
             throw SdkmanArchiveException("Extracted archive for $candidate $version is empty.")
         }
 
-        val unwrapped = unwrapSingleTopDirectory(canonicalRoot, topEntries)
+        val unwrapped =
+            if (candidate == "jmc") {
+                unwrapJmcTopDirectory(canonicalRoot, topEntries, version, platform)
+            } else {
+                unwrapSingleTopDirectory(canonicalRoot, topEntries)
+            }
         val normalized =
             when {
                 candidate == "java" && platform.isMacOs -> normalizeMacOsJdkBundle(canonicalRoot, unwrapped)
@@ -37,28 +63,59 @@ internal object SdkmanHookNormalizer {
                 else -> unwrapped
             }
 
-        val verified = normalized.toRealPath(LinkOption.NOFOLLOW_LINKS)
-        if (!verified.startsWith(canonicalRoot) || !Files.isDirectory(verified, LinkOption.NOFOLLOW_LINKS)) {
-            throw SdkmanArchiveException("Normalized candidate root escaped staging boundary for $candidate $version.")
+        val verified = verifyContainedNoSymlinkPath(canonicalRoot, normalized)
+        if (!Files.isDirectory(verified, LinkOption.NOFOLLOW_LINKS)) {
+            throw SdkmanArchiveException("Normalized candidate root is not a directory for $candidate $version.")
         }
         if (listEntries(verified).isEmpty()) {
             throw SdkmanArchiveException("Normalized candidate directory for $candidate $version is empty.")
         }
+        verifySymlinkTreeContained(verified)
         return verified
     }
+
+    private fun meaningfulTopEntries(topEntries: List<Path>): List<Path> =
+        topEntries.filterNot { entry ->
+            val name = entry.fileName?.toString().orEmpty()
+            name == "__MACOSX" || name == ".DS_Store"
+        }
 
     private fun unwrapSingleTopDirectory(
         canonicalRoot: Path,
         topEntries: List<Path>,
     ): Path {
         // Ignore macOS AppleDouble/metadata clutter if present alongside a single real directory.
-        val meaningful =
-            topEntries.filterNot { entry ->
-                val name = entry.fileName?.toString().orEmpty()
-                name == "__MACOSX" || name == ".DS_Store"
-            }
+        val meaningful = meaningfulTopEntries(topEntries)
         if (meaningful.size == 1) {
             val single = meaningful.single()
+            if (!Files.isSymbolicLink(single) && Files.isDirectory(single, LinkOption.NOFOLLOW_LINKS)) {
+                return single
+            }
+        }
+        return canonicalRoot
+    }
+
+    private fun unwrapJmcTopDirectory(
+        canonicalRoot: Path,
+        topEntries: List<Path>,
+        version: String,
+        platform: SdkmanPlatform,
+    ): Path {
+        val vendor = version.substringAfterLast('-', missingDelimiterValue = "").lowercase()
+        val executableRelativePath = jmcExecutableRelativePath(vendor, platform)
+        val directBinary = canonicalRoot.resolve(executableRelativePath).normalize()
+        if (directBinary.startsWith(canonicalRoot) &&
+            (Files.exists(directBinary, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(directBinary))
+        ) {
+            return canonicalRoot
+        }
+        val meaningful = meaningfulTopEntries(topEntries)
+        if (meaningful.size == 1) {
+            val single = meaningful.single()
+            val singleName = single.fileName?.toString().orEmpty()
+            if (singleName in JMC_VENDOR_BUNDLE_DIRS) {
+                return canonicalRoot
+            }
             if (!Files.isSymbolicLink(single) && Files.isDirectory(single, LinkOption.NOFOLLOW_LINKS)) {
                 return single
             }
@@ -94,20 +151,55 @@ internal object SdkmanHookNormalizer {
         platform: SdkmanPlatform,
     ): Path {
         // Matches upstream `jmc_post_unix_tarball` / `jmc_post_win_zip` / `jmc_relocate_*`.
+        val verifiedCandidateRoot = verifyContainedNoSymlinkPath(canonicalRoot, candidateRoot)
         val vendor = version.substringAfterLast('-', missingDelimiterValue = "").lowercase()
         val executableRelativePath = jmcExecutableRelativePath(vendor, platform)
-        val expectedBinary = candidateRoot.resolve(executableRelativePath).normalize()
-        if (!expectedBinary.startsWith(canonicalRoot) ||
-            !Files.exists(expectedBinary, LinkOption.NOFOLLOW_LINKS)
-        ) {
-            // If an archive already ships bin/jmc (or uses a different layout), leave it intact without fabricating a broken link.
-            return candidateRoot
+        val expectedBinary = verifiedCandidateRoot.resolve(executableRelativePath).normalize()
+        if (!expectedBinary.startsWith(verifiedCandidateRoot) || !expectedBinary.startsWith(canonicalRoot)) {
+            throw SdkmanArchiveException("JMC executable path escaped candidate root: $executableRelativePath")
         }
-        val binDir = candidateRoot.resolve("bin")
+
+        // Verify every ancestor component inside candidateRoot is a non-symlink directory, and that
+        // expectedBinary itself is a regular non-symlink file.
+        val relative = verifiedCandidateRoot.relativize(expectedBinary)
+        val nameCount = relative.nameCount
+        var current = verifiedCandidateRoot
+        for (index in 0 until nameCount) {
+            current = current.resolve(relative.getName(index))
+            val isFinal = index == nameCount - 1
+            if (Files.isSymbolicLink(current)) {
+                throw SdkmanArchiveException("JMC executable path traverses symbolic link: $executableRelativePath")
+            }
+            if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+                // If an archive already ships bin/jmc (or uses a different layout), leave it intact without fabricating a broken link.
+                return verifiedCandidateRoot
+            }
+            if (isFinal) {
+                if (!Files.isRegularFile(current, LinkOption.NOFOLLOW_LINKS)) {
+                    throw SdkmanArchiveException("JMC executable is not a regular file: $executableRelativePath")
+                }
+            } else if (!Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)) {
+                return verifiedCandidateRoot
+            }
+        }
+
+        val realBinary = verifyContainedNoSymlinkPath(verifiedCandidateRoot, expectedBinary)
+        if (!realBinary.startsWith(canonicalRoot)) {
+            throw SdkmanArchiveException("JMC executable escaped staging root: $executableRelativePath")
+        }
+        if (!platform.isWindows) {
+            ensureExecutablePosixPermissions(realBinary)
+        }
+
+        val binDir = verifiedCandidateRoot.resolve("bin")
         if (Files.isSymbolicLink(binDir)) {
             throw SdkmanArchiveException("JMC archive contains an unsafe symlinked bin directory.")
         }
-        if (!Files.exists(binDir, LinkOption.NOFOLLOW_LINKS)) {
+        if (Files.exists(binDir, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isDirectory(binDir, LinkOption.NOFOLLOW_LINKS)) {
+                throw SdkmanArchiveException("JMC archive contains a non-directory entry at 'bin'.")
+            }
+        } else {
             Files.createDirectory(binDir)
         }
         val jmcLink = binDir.resolve("jmc")
@@ -115,7 +207,22 @@ internal object SdkmanHookNormalizer {
             val relativeTarget = Path.of("..").resolve(executableRelativePath)
             Files.createSymbolicLink(jmcLink, relativeTarget)
         }
-        return candidateRoot
+        return verifiedCandidateRoot
+    }
+
+    private fun ensureExecutablePosixPermissions(binary: Path) {
+        runCatching {
+            val perms = Files.getPosixFilePermissions(binary, LinkOption.NOFOLLOW_LINKS).toMutableSet()
+            perms += PosixFilePermission.OWNER_READ
+            perms += PosixFilePermission.OWNER_EXECUTE
+            if (PosixFilePermission.GROUP_READ in perms) {
+                perms += PosixFilePermission.GROUP_EXECUTE
+            }
+            if (PosixFilePermission.OTHERS_READ in perms) {
+                perms += PosixFilePermission.OTHERS_EXECUTE
+            }
+            Files.setPosixFilePermissions(binary, perms)
+        }
     }
 
     internal fun jmcExecutableRelativePath(
@@ -135,12 +242,26 @@ internal object SdkmanHookNormalizer {
         canonicalRoot: Path,
         candidate: Path,
     ): Boolean {
-        if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(candidate)) {
+        val normalized = candidate.toAbsolutePath().normalize()
+        if (!normalized.startsWith(canonicalRoot)) {
             return false
         }
-        if (!Files.isDirectory(candidate, LinkOption.NOFOLLOW_LINKS)) return false
+        if (normalized != canonicalRoot) {
+            val relative = canonicalRoot.relativize(normalized)
+            var current = canonicalRoot
+            for (part in relative) {
+                current = current.resolve(part)
+                if (Files.isSymbolicLink(current) || !Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+                    return false
+                }
+            }
+        }
+        if (!Files.isDirectory(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            return false
+        }
         return try {
-            candidate.toRealPath(LinkOption.NOFOLLOW_LINKS).startsWith(canonicalRoot)
+            val real = normalized.toRealPath()
+            real.startsWith(canonicalRoot) && real == normalized
         } catch (_: IOException) {
             false
         }

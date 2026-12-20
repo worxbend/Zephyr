@@ -6,9 +6,11 @@ import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
+import com.worxbend.zephyr.settings.ToolchainProfile
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ToolchainActivationTest {
@@ -138,6 +140,52 @@ class ToolchainActivationTest {
                 PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "17-tem"),
             ),
             plan,
+        )
+    }
+
+    @Test
+    fun duplicateCandidateTargetsAndHardenedInvalidIdentifiersFailClosedInPlanningAndDesiredState() {
+        val current = listOf(candidate("java", default = "17-tem", installed = listOf("17-tem")))
+
+        val duplicateDifferentVersions =
+            listOf(
+                InstallTarget("java", "21-tem"),
+                InstallTarget("java", "17-tem"),
+            )
+        val duplicateSameVersion =
+            listOf(
+                InstallTarget("java", "21-tem"),
+                InstallTarget("java", "21-tem"),
+            )
+        assertEquals(emptyList(), planToolchainActivation(duplicateDifferentVersions, current))
+        assertEquals(emptyList(), planToolchainActivation(duplicateSameVersion, current))
+        assertNull(desiredStateFromProfileOrNull(ToolchainProfile("Backend", duplicateDifferentVersions)))
+        assertNull(desiredStateFromProfileOrNull(ToolchainProfile("Backend", duplicateSameVersion)))
+
+        val hardenedInvalidVersions = listOf("a..b", "1.0.", "21/../17", "21/17", "21\\17", ".hidden", "1".repeat(257))
+        hardenedInvalidVersions.forEach { badVersion ->
+            assertEquals(
+                emptyList(),
+                planToolchainActivation(listOf(InstallTarget("java", badVersion)), current),
+                "Expected fail-closed plan for version '$badVersion'",
+            )
+            assertNull(
+                desiredStateFromProfileOrNull(ToolchainProfile("Backend", listOf(InstallTarget("java", badVersion)))),
+                "Expected null desired state for version '$badVersion'",
+            )
+        }
+
+        val upstreamPlan =
+            planToolchainActivation(
+                listOf(InstallTarget("java", "25.0.5.1+2-tem")),
+                current,
+            )
+        assertEquals(
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "25.0.5.1+2-tem"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "25.0.5.1+2-tem"),
+            ),
+            upstreamPlan,
         )
     }
 

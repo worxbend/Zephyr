@@ -12,7 +12,9 @@ import xml.etree.ElementTree as ET
 
 APP_ID = "com.worxbend.zephyr"
 ARCHES = {"amd64": (62, "x86_64"), "arm64": (183, "aarch64")}
+SKIKO_ARCHES = {"amd64": "x64", "arm64": "arm64"}
 FORMATS = ("AppImage", "flatpak", "snap")
+REQUIRED_RUNTIME_MODULES = frozenset({"java.net.http", "java.prefs", "java.desktop", "jdk.crypto.ec"})
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 
 
@@ -63,9 +65,20 @@ def appstream_version(data, version):
     require(release is not None and release.get("version") == version, "Packaged AppStream version mismatch")
 
 
+def runtime_modules(text):
+    matches = re.findall(r'^MODULES="([^"\n]*)"$', text, re.MULTILINE)
+    require(len(matches) == 1, "Expected one MODULES entry in lib/runtime/release")
+    modules = set(matches[0].split())
+    missing = sorted(REQUIRED_RUNTIME_MODULES - modules)
+    require(not missing, f"Bundled runtime is missing required modules: {', '.join(missing)}")
+    return modules
+
+
 def application_image(cat, prefix, version, arch):
     elf_arch(cat(f"{prefix}/bin/{APP_ID}"), arch)
     elf_arch(cat(f"{prefix}/lib/runtime/lib/server/libjvm.so"), arch)
+    elf_arch(cat(f"{prefix}/lib/app/libskiko-linux-{SKIKO_ARCHES[arch]}.so"), arch)
+    runtime_modules(cat(f"{prefix}/lib/runtime/release").decode())
     config = cat(f"{prefix}/lib/app/{APP_ID}.cfg").decode()
     versions = re.findall(r"^java-options=-Djpackage\.app-version=(.+)$", config, re.MULTILINE)
     require(versions == [version], "Bundled application version mismatch")
@@ -107,6 +120,8 @@ def validate_appimage(path, version, arch):
         return output("unsquashfs", "-offset", str(offset), "-cat", str(path), name)
     require(cat("AppRun").startswith(b"#!/"), "Missing AppRun launcher")
     application_image(cat, "usr/lib/zephyr", version, arch)
+    desktop = f"usr/share/applications/{APP_ID}.desktop"
+    require(b"[Desktop Entry]" in cat(desktop), f"Missing AppImage desktop entry {desktop}")
     appstream_version(cat(f"usr/share/metainfo/{APP_ID}.metainfo.xml"), version)
 
 
@@ -125,6 +140,8 @@ def validate_flatpak(path, version, arch):
         require(metadata.get("Application", "name") == APP_ID, "Flatpak application ID mismatch")
         require(metadata.get("Application", "runtime").split("/")[1] == ARCHES[arch][1], "Flatpak runtime architecture mismatch")
         application_image(cat, "/files/lib/zephyr", version, arch)
+        desktop = f"/files/share/applications/{APP_ID}.desktop"
+        require(b"[Desktop Entry]" in cat(desktop), f"Missing Flatpak desktop entry {desktop}")
         appstream_version(cat(f"/files/share/metainfo/{APP_ID}.metainfo.xml"), version)
 
 

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Dependency and package-directory checks for Kotlin production code; no compiler or third-party deps.
+"""Dependency, package-directory, and native-SDKMAN checks for Kotlin production code; no compiler or third-party deps.
 
 This is a lexical guard, not Kotlin name resolution. See ARCHITECTURE.md for
-scope and limitations. Comments/literal text are ignored, template expressions
-are checked, and diagnostic offsets refer to the original source.
+scope and limitations. Comments/literal text are ignored for code tokens (while
+string literal segments are scanned for forbidden remote /hooks/ endpoints in
+the native SDKMAN core), template expressions are checked, and diagnostic
+offsets refer to the original source.
 """
 
 import argparse
@@ -15,6 +17,9 @@ import sys
 
 PACKAGE = "com.worxbend.zephyr"
 COMMON = Path("shared/src/commonMain/kotlin")
+SDKMAN_CORE = Path("shared/src/jvmMain/kotlin/com/worxbend/zephyr/sdkman")
+SDKMAN_NATIVE_FORBIDDEN_NAMES = {"ProcessBuilder", "Process", "ProcessHandle", "Runtime"}
+SDKMAN_NATIVE_FORBIDDEN_PREFIXES = ("org.apache.commons.exec",)
 # Stable platform factories, supplemented by expect declarations found in source.
 FACTORIES = {
     "create" + name
@@ -60,13 +65,15 @@ SYSTEM_MEMBERS = {
     "arraycopy", "identityHashCode", "lineSeparator",
 }
 ADAPTER_NAMES = {
-    "ApacheCommonsSdkmanCommandRunner", "SdkmanProcessSession",
     "SdkmanFilesystemInspector", "SdkmanFilesystemManager",
     "JdkHttpSdkmanApiClient", "SdkmanArchiveExtractor",
     "SdkmanHookNormalizer", "SdkmanConfigStore",
     "SdkmanStorageAndIntegrity", "SdkmanChecksumVerifier",
     "SecretToolExecutor", "SecretToolProxyStore",
     "AtomicDocumentStore", "SettingsSnapshotPersistence",
+    "DocumentDialogs", "OperationLedgerCodec",
+    "ProxyCredentialStore", "SensitiveTextRedactor",
+    "AppSettingsCodec", "LegacySettingsCodec",
 }
 MODIFIERS = {"public", "internal", "private", "protected", "suspend", "inline", "expect"}
 
@@ -88,13 +95,14 @@ class Violation:
         return f"{self.path}:{self.line}: {self.rule}: {self.detail}"
 
 
-def tokenize(source):
-    """Lex Kotlin code, including code in ${...} and $name string templates.
+def _lex(source):
+    """Lex Kotlin code into code tokens and string literal segments, preserving offsets.
 
     Support nested block comments, raw/escaped strings, nested interpolated
-    strings, character literals and escaped identifiers. Preserve offsets.
+    strings, character literals and escaped identifiers.
     """
     tokens = []
+    literals = []
     size = len(source)
 
     def code(i, template=False):
@@ -157,32 +165,56 @@ def tokenize(source):
         delimiter = '"""' if source.startswith('"""', i) else '"'
         raw = len(delimiter) == 3
         i += len(delimiter)
+        chunk_start = i
         while i < size:
             if source.startswith(delimiter, i):
                 if raw:
-                    while i < size and source[i] == '"':
-                        i += 1
-                    return i
+                    end = i
+                    while end < size and source[end] == '"':
+                        end += 1
+                    content_end = end - 3
+                    if content_end > chunk_start:
+                        literals.append(Token(source[chunk_start:content_end], chunk_start))
+                    return end
+                if i > chunk_start:
+                    literals.append(Token(source[chunk_start:i], chunk_start))
                 return i + len(delimiter)
             if not raw and source[i] == "\\":
                 i += 2
             elif source.startswith("${", i):
+                if i > chunk_start:
+                    literals.append(Token(source[chunk_start:i], chunk_start))
                 # Separators prevent literal-adjacent tokens forming a fake name.
                 tokens.append(Token("{", i))
                 i = code(i + 2, template=True)
                 tokens.append(Token("}", i - 1))
+                chunk_start = i
             elif source[i] == "$" and i + 1 < size and (source[i + 1].isalpha() or source[i + 1] == "_"):
+                if i > chunk_start:
+                    literals.append(Token(source[chunk_start:i], chunk_start))
                 start = i + 1
                 i = start + 1
                 while i < size and (source[i].isalnum() or source[i] == "_"):
                     i += 1
                 tokens.append(Token(source[start:i], start))
+                chunk_start = i
             else:
                 i += 1
+        if i > chunk_start:
+            literals.append(Token(source[chunk_start:i], chunk_start))
         return i
 
     code(0)
-    return tokens
+    return tokens, literals
+
+
+def tokenize(source):
+    """Lex Kotlin code, including code in ${...} and $name string templates.
+
+    Support nested block comments, raw/escaped strings, nested interpolated
+    strings, character literals and escaped identifiers. Preserve offsets.
+    """
+    return _lex(source)[0]
 
 
 def qualified(tokens, start):
@@ -230,11 +262,73 @@ def _is_import_directive(tokens, index, brace_depth):
 
 
 def check_source(path, source, factories=None):
-    """Return violations for one commonMain file, using path AND package scopes."""
+    """Return violations for one commonMain or sdkman core file, using path AND package scopes."""
     path = Path(path)
+    if SDKMAN_CORE in path.parents:
+        tokens, literals = _lex(source)
+        return _check_sdkman_core_native(path, source, tokens, literals)
     if COMMON not in path.parents:
         return []
     return _check_tokens(path, source, tokenize(source), factories)
+
+
+def _check_sdkman_core_native(path, source, tokens, literals):
+    path = Path(path)
+    if SDKMAN_CORE not in path.parents:
+        return []
+    violations = set()
+    imports = set()
+    aliases = set()
+
+    def report(offset, detail):
+        violations.add(
+            Violation(path.as_posix(), source.count("\n", 0, offset) + 1, "SDKMAN_CORE_NATIVE", detail)
+        )
+
+    brace_depth = 0
+    for i, token in enumerate(tokens):
+        if token.text == "{":
+            brace_depth += 1
+            continue
+        if token.text == "}":
+            brace_depth = max(0, brace_depth - 1)
+            continue
+        if not _is_import_directive(tokens, i, brace_depth):
+            continue
+        name, end = qualified(tokens, i + 1)
+        imports.update(range(i, end))
+        imported = name.rsplit(".", 1)[-1]
+        alias = None
+        if end + 1 < len(tokens) and tokens[end].text == "as":
+            alias = tokens[end + 1].text
+            imports.update((end, end + 1))
+        if imported in SDKMAN_NATIVE_FORBIDDEN_NAMES:
+            if alias:
+                aliases.add(alias)
+            report(token.offset, f"process/runtime import {name} violates native SDKMAN core")
+        if any(inside(name, prefix) for prefix in SDKMAN_NATIVE_FORBIDDEN_PREFIXES):
+            if alias:
+                aliases.add(alias)
+            report(token.offset, f"external process library import {name} violates native SDKMAN core")
+
+    for i, token in enumerate(tokens):
+        if i in imports:
+            continue
+        name = token.text
+        full, _ = qualified(tokens, i)
+        if name in SDKMAN_NATIVE_FORBIDDEN_NAMES or name in aliases:
+            report(token.offset, f"process/runtime reference {name} violates native SDKMAN core")
+        if any(inside(full, prefix) for prefix in SDKMAN_NATIVE_FORBIDDEN_PREFIXES):
+            report(token.offset, f"external process library reference {full} violates native SDKMAN core")
+
+    for literal in literals:
+        lower = literal.text.lower()
+        pos = lower.find("/hooks/")
+        while pos != -1:
+            report(literal.offset + pos, "remote /hooks/ endpoint reference violates native SDKMAN core")
+            pos = lower.find("/hooks/", pos + 7)
+
+    return sorted(violations)
 
 
 def _check_tokens(path, source, tokens, factories=None):
@@ -388,8 +482,18 @@ def check_repository(root):
     for _, tokens in tokenized.values():
         factories.update(token.text for i, token in enumerate(tokens)
                          if re.fullmatch(r"create[A-Z]\w*", token.text) and expect_factory(tokens, i))
-    return sorted({violation for path, (source, tokens) in tokenized.items()
-                   for violation in _check_tokens(path, source, tokens, factories)}), len(tokenized)
+    violations = {
+        violation
+        for path, (source, tokens) in tokenized.items()
+        for violation in _check_tokens(path, source, tokens, factories)
+    }
+    sdkman_dir = root / SDKMAN_CORE
+    if sdkman_dir.is_dir():
+        for path in sorted(sdkman_dir.rglob("*.kt")):
+            source = path.read_text(encoding="utf-8")
+            tokens, literals = _lex(source)
+            violations.update(_check_sdkman_core_native(path.relative_to(root), source, tokens, literals))
+    return sorted(violations), len(tokenized)
 
 
 def main(argv=None):

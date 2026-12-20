@@ -33,24 +33,30 @@ object SdkmanApiResponseParser {
     private val structuralBoundary = Regex("""^[-=]{10,}$""")
     private val numericPrefix = Regex("""^(\d+)""")
 
-    fun parseCandidateIdsCsv(raw: String): List<String> {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty() || looksLikeHtml(trimmed)) return emptyList()
-        return trimmed
-            .split(',')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && isValidSdkmanCandidateName(it) }
-            .distinct()
-    }
+    fun parseCandidateIdsCsv(raw: String): List<String> = parseCandidateIdsCsvStrict(raw).orEmpty()
 
-    fun parseVersionsCsv(raw: String): List<String> {
+    fun parseVersionsCsv(raw: String): List<String> = parseVersionsCsvStrict(raw).orEmpty()
+
+    internal fun parseCandidateIdsCsvStrict(raw: String): List<String>? = parseStrictCsv(raw, ::isValidSdkmanCandidateName)
+
+    internal fun parseVersionsCsvStrict(raw: String): List<String>? = parseStrictCsv(raw, ::isValidSdkmanVersion)
+
+    private fun parseStrictCsv(
+        raw: String,
+        validator: (String) -> Boolean,
+    ): List<String>? {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty() || looksLikeHtml(trimmed)) return emptyList()
-        return trimmed
-            .split(',')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && isValidSdkmanVersion(it) }
-            .distinct()
+        if (trimmed.isEmpty()) return emptyList()
+        if ('\n' in trimmed || '\r' in trimmed || looksLikeHtml(trimmed)) return null
+        val valid = mutableListOf<String>()
+        for (rawToken in trimmed.split(',')) {
+            val token = rawToken.trim()
+            if (token.isEmpty()) continue
+            if (!validator(token)) return null
+            valid += token
+        }
+        if (valid.isEmpty()) return null
+        return valid.distinct()
     }
 
     fun parseCatalog(
@@ -350,7 +356,7 @@ object SdkmanApiResponseParser {
 
     private fun looksLikeHtml(text: String): Boolean {
         val lower = text.lowercase()
-        return "<html" in lower || "<!doctype html" in lower
+        return "<html" in lower || "<!doctype html" in lower || "<body" in lower
     }
 
     private data class ParsedCandidateHeader(

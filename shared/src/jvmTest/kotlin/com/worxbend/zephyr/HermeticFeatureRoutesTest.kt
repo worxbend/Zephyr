@@ -2420,6 +2420,92 @@ class HermeticFeatureRoutesTest {
             onNodeWithText("default 3.9.9 → none • removed 3.9.9").assertExists()
         }
 
+    @Test
+    fun nativeCoreCopyAppearsAcrossSettingsOverviewDiagnosticsAndAboutRoutes() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            var route by mutableStateOf("settings")
+            var cliVersion by mutableStateOf<String?>("Zephyr Native Core (SDKMAN API v2; CLI 5.19.0)")
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        val ready =
+                            memoryReady().copy(
+                                sdkmanStatus =
+                                    SdkmanStatus(
+                                        isInstalled = true,
+                                        home = "memory-home",
+                                        cliVersion = cliVersion,
+                                    ),
+                            )
+                        when (route) {
+                            "settings" -> {
+                                SettingsScreen(
+                                    settings = AppSettings(),
+                                    onSettingsChange = {},
+                                )
+                            }
+
+                            "overview" -> {
+                                OverviewScreen(
+                                    state = ready,
+                                    viewModel = viewModel,
+                                    settings = AppSettings(),
+                                    onSettingsChange = {},
+                                )
+                            }
+
+                            "diagnostics" -> {
+                                DiagnosticsScreen(
+                                    state = ready,
+                                    onRunConnectionDiagnostics = {},
+                                    onRefreshIntegrity = {},
+                                    onExportDiagnostics = {},
+                                )
+                            }
+
+                            else -> {
+                                AboutScreen(state = ready)
+                            }
+                        }
+                    }
+                }
+
+                onNodeWithText(
+                    "Any real, non-symlink directory containing candidates/ is accepted; " +
+                        "bin/sdkman-init.sh is optional and validated safely when present.",
+                ).performScrollTo().assertExists()
+                onNodeWithText("Selection is accepted only when bin/sdkman-init.sh and candidates/ are present.")
+                    .assertDoesNotExist()
+
+                runOnIdle { route = "overview" }
+                onNodeWithText("SDKMAN engine ready").performScrollTo().assertExists()
+                onNodeWithText("CLI version available").assertDoesNotExist()
+                onNodeWithText("Zephyr Native Core (SDKMAN API v2; CLI 5.19.0)").performScrollTo().assertExists()
+
+                runOnIdle { cliVersion = null }
+                onNodeWithText("Zephyr Native Core (version unavailable)").performScrollTo().assertExists()
+                onNodeWithText("SDKMAN version unknown").assertDoesNotExist()
+
+                runOnIdle {
+                    cliVersion = "Zephyr Native Core (SDKMAN API v2; CLI 5.19.0)"
+                    route = "diagnostics"
+                }
+                onNodeWithText("SDKMAN engine").assertExists()
+                onNodeWithContentDescription("Copy SDKMAN engine").assertExists()
+                onNodeWithText("CLI version").assertDoesNotExist()
+                onNodeWithText("Zephyr Native Core (SDKMAN API v2; CLI 5.19.0)").assertExists()
+
+                runOnIdle { route = "about" }
+                onNodeWithText("native Kotlin SDKMAN API v2 core", substring = true).performScrollTo().assertExists()
+                onNodeWithText("\$SDKMAN_DIR interoperability", substring = true).assertExists()
+                onNodeWithText("delegates package management to SDKMAN", substring = true).assertDoesNotExist()
+            } finally {
+                viewModel.close()
+            }
+        }
+
     private fun idleViewModel(): ZephyrViewModel {
         val repository =
             repositoryCalls.repository { method, _ ->

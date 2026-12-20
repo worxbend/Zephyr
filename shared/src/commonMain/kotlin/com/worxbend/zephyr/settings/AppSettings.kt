@@ -1,9 +1,12 @@
 package com.worxbend.zephyr.settings
 
+import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.containsControlCharacters
+import com.worxbend.zephyr.domain.isActiveDefault
+import com.worxbend.zephyr.domain.isControlCharacter
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 
@@ -103,6 +106,96 @@ data class ToolchainProfile(
     val name: String,
     val targets: List<InstallTarget>,
 )
+
+enum class ToolchainProfileValidationIssue {
+    BlankName,
+    ControlCharactersInName,
+    EmptyTargets,
+    InvalidCandidateName,
+    InvalidVersion,
+    DuplicateCandidate,
+}
+
+internal data class ToolchainTargetsValidationResult(
+    val issue: ToolchainProfileValidationIssue,
+    val detail: String,
+)
+
+internal fun List<InstallTarget>.validateToolchainTargets(profileName: String? = null): ToolchainTargetsValidationResult? {
+    if (isEmpty()) {
+        val detail =
+            if (profileName != null) {
+                "Profile '$profileName' must have at least one target."
+            } else {
+                "A toolchain profile must have at least one target."
+            }
+        return ToolchainTargetsValidationResult(ToolchainProfileValidationIssue.EmptyTargets, detail)
+    }
+    val seenCandidates = linkedSetOf<String>()
+    for (target in this) {
+        if (!isValidSdkmanCandidateName(target.candidate)) {
+            return ToolchainTargetsValidationResult(
+                ToolchainProfileValidationIssue.InvalidCandidateName,
+                "Invalid profile candidate name.",
+            )
+        }
+        if (!isValidSdkmanVersion(target.version)) {
+            return ToolchainTargetsValidationResult(
+                ToolchainProfileValidationIssue.InvalidVersion,
+                "Invalid profile version identifier.",
+            )
+        }
+        if (!seenCandidates.add(target.candidate)) {
+            val detail =
+                if (profileName != null) {
+                    "Duplicate candidate '${target.candidate}' in profile '$profileName'."
+                } else {
+                    "Duplicate candidate '${target.candidate}' in toolchain targets."
+                }
+            return ToolchainTargetsValidationResult(ToolchainProfileValidationIssue.DuplicateCandidate, detail)
+        }
+    }
+    return null
+}
+
+internal fun List<InstallTarget>.hasValidUniqueToolchainTargets(): Boolean = validateToolchainTargets() == null
+
+fun ToolchainProfile.validationIssue(): ToolchainProfileValidationIssue? =
+    when {
+        name.isBlank() -> ToolchainProfileValidationIssue.BlankName
+        name.containsControlCharacters() -> ToolchainProfileValidationIssue.ControlCharactersInName
+        else -> targets.validateToolchainTargets(name)?.issue
+    }
+
+fun ToolchainProfile.validationError(): String? =
+    when {
+        name.isBlank() -> "Profile name must not be blank."
+        name.containsControlCharacters() -> "Profile name cannot contain control characters."
+        else -> targets.validateToolchainTargets(name)?.detail
+    }
+
+val ToolchainProfile.isValid: Boolean
+    get() = validationIssue() == null
+
+fun sanitizeToolchainProfileName(raw: String): String =
+    raw
+        .filterNot(Char::isControlCharacter)
+        .trim()
+
+fun captureActiveDefaultTargets(candidates: List<Candidate>): List<InstallTarget> =
+    candidates
+        .asSequence()
+        .filter { isValidSdkmanCandidateName(it.name) }
+        .mapNotNull { candidate ->
+            val defaultVersion =
+                candidate.defaultVersion
+                    ?.takeIf(::isValidSdkmanVersion)
+                    ?.takeIf { candidate.isActiveDefault(it) }
+                    ?: return@mapNotNull null
+            InstallTarget(candidate.name, defaultVersion)
+        }.distinctBy(InstallTarget::candidate)
+        .sortedBy(InstallTarget::candidate)
+        .toList()
 
 data class ProjectWorkspaceReference(
     val sdkmanRcPath: String,

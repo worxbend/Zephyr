@@ -60,22 +60,30 @@ data class DesiredStateDrift(
                 extraInstalledVersions.isEmpty()
 
     val remediationCommands: List<PlannedSdkmanCommand>
-        get() =
-            missingVersions.map {
-                PlannedSdkmanCommand(SdkmanCommandAction.Install, it.candidate, it.version)
-            } +
-                defaultChanges.map {
-                    PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, it.candidate, it.version)
-                }
+        get() = buildInstallThenDefaultCommands(missingVersions, defaultChanges)
 }
 
-fun calculateDesiredStateDrift(
-    desired: DesiredToolchainState,
-    currentCandidates: List<Candidate>,
-): DesiredStateDrift {
-    val currentByName = currentCandidates.installedStateByName()
-    val desiredByName = desired.candidates.associateBy(DesiredCandidateState::candidate)
-    val sortedDesired = desired.candidates.sortedBy(DesiredCandidateState::candidate)
+private data class InstallAndDefaultPlan(
+    val missingVersions: List<InstallTarget>,
+    val defaultChanges: List<InstallTarget>,
+)
+
+private fun buildInstallThenDefaultCommands(
+    missingVersions: List<InstallTarget>,
+    defaultChanges: List<InstallTarget>,
+): List<PlannedSdkmanCommand> =
+    missingVersions.map {
+        PlannedSdkmanCommand(SdkmanCommandAction.Install, it.candidate, it.version)
+    } +
+        defaultChanges.map {
+            PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, it.candidate, it.version)
+        }
+
+private fun planInstallAndDefaultTargets(
+    desired: List<DesiredCandidateState>,
+    currentByName: Map<String, CandidateInstalledState>,
+): InstallAndDefaultPlan {
+    val sortedDesired = desired.sortedBy(DesiredCandidateState::candidate)
     val missing =
         sortedDesired.flatMap { target ->
             val installed = currentByName[target.candidate]?.installedVersions.orEmpty()
@@ -91,6 +99,31 @@ fun calculateDesiredStateDrift(
                 ?.takeIf { current?.isActiveDefault(it) != true }
                 ?.let { InstallTarget(target.candidate, it) }
         }
+    return InstallAndDefaultPlan(
+        missingVersions = missing,
+        defaultChanges = defaults,
+    )
+}
+
+internal fun planInstallThenDefault(
+    desired: List<DesiredCandidateState>,
+    currentCandidates: List<Candidate>,
+): List<PlannedSdkmanCommand> {
+    require(desired.distinctBy(DesiredCandidateState::candidate).size == desired.size) {
+        "Desired-state candidates must be unique."
+    }
+    val plan = planInstallAndDefaultTargets(desired, currentCandidates.installedStateByName())
+    return buildInstallThenDefaultCommands(plan.missingVersions, plan.defaultChanges)
+}
+
+fun calculateDesiredStateDrift(
+    desired: DesiredToolchainState,
+    currentCandidates: List<Candidate>,
+): DesiredStateDrift {
+    val currentByName = currentCandidates.installedStateByName()
+    val plan = planInstallAndDefaultTargets(desired.candidates, currentByName)
+    val desiredByName = desired.candidates.associateBy(DesiredCandidateState::candidate)
+    val sortedDesired = desired.candidates.sortedBy(DesiredCandidateState::candidate)
     val extras =
         currentByName.values
             .asSequence()
@@ -112,8 +145,8 @@ fun calculateDesiredStateDrift(
                 .map { InstallTarget(target.candidate, it) }
         }
     return DesiredStateDrift(
-        missingVersions = missing,
-        defaultChanges = defaults,
+        missingVersions = plan.missingVersions,
+        defaultChanges = plan.defaultChanges,
         extraInstalledVersions = extras,
         localOnlyDesiredVersions = localOnlyDesired,
     )

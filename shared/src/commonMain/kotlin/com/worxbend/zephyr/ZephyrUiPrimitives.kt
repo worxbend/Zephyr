@@ -40,6 +40,8 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -47,6 +49,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
@@ -153,6 +160,7 @@ internal fun SearchField(
 ) {
     val metrics = LocalZephyrMetrics.current
     val shape = RoundedCornerShape(metrics.cornerRadius)
+    val inputFocusRequester = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
     val latestOnClearFocusChanged by rememberUpdatedState(onClearFocusChanged)
     val borderColor =
@@ -166,6 +174,7 @@ internal fun SearchField(
         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
         modifier =
             modifier
+                .focusRequester(inputFocusRequester)
                 .heightIn(min = metrics.controlHeight)
                 .clip(shape)
                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
@@ -232,8 +241,12 @@ internal fun SearchField(
                                     clearFocused = it.isFocused
                                     latestOnClearFocusChanged(it.isFocused)
                                 }.semantics { contentDescription = "Clear search" }
-                                .clickable(role = Role.Button) { onValueChange("") }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .clickable(role = Role.Button) {
+                                    if (clearFocused) {
+                                        inputFocusRequester.requestFocus()
+                                    }
+                                    onValueChange("")
+                                }.padding(horizontal = 8.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -760,7 +773,15 @@ internal fun MessageOverlay(
         modifier
             .fillMaxSize()
             .padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = metrics.statusBarHeight + 8.dp)
-            .onFocusChanged { hasFocus = it.hasFocus },
+            .onFocusChanged { hasFocus = it.hasFocus }
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && event.key == Key.Escape && hasFocus) {
+                    dismiss(model.eventId)
+                    true
+                } else {
+                    false
+                }
+            },
         contentAlignment = Alignment.BottomEnd,
     ) {
         Column(

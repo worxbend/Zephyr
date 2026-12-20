@@ -160,8 +160,22 @@ class OperationCoordinator(
         }
         val owner =
             scope.launch {
-                lifecycle.withLock {
-                    runSubmittedOperation(transaction, admission, onAdmitted)
+                var completed: OperationJournalEntry? = null
+                var abortFailure: Throwable? = null
+                try {
+                    lifecycle.withLock {
+                        val id = tryAdmitOperation(transaction, admission) ?: return@withLock
+                        try {
+                            executeAdmittedOperation(id, transaction, admission, onAdmitted)
+                        } finally {
+                            completed = finishAdmittedOperation(id)
+                        }
+                    }
+                } catch (failure: Throwable) {
+                    abortFailure = failure
+                    throw failure
+                } finally {
+                    completed?.let { notifyCompletion(it, abortFailure) }
                 }
             }
         owner.invokeOnCompletion {
@@ -170,15 +184,6 @@ class OperationCoordinator(
             }
         }
         return admission
-    }
-
-    private suspend fun runSubmittedOperation(
-        transaction: SdkmanTransaction,
-        admission: CompletableDeferred<OperationAdmission>,
-        onAdmitted: (Long) -> Unit,
-    ) {
-        val id = tryAdmitOperation(transaction, admission) ?: return
-        executeAdmittedOperation(id, transaction, admission, onAdmitted)
     }
 
     private suspend fun tryAdmitOperation(
@@ -230,10 +235,10 @@ class OperationCoordinator(
             throw cancelled
         } catch (failure: Exception) {
             ZephyrLogger.warn("Operation #$id stopped due to an unexpected failure.", failure)
-            interruptAndPersist(
+            interruptForAbort(
                 id = id,
                 message = "Task execution stopped: ${failure.messageOr("unexpected failure")}.",
-                activeStepStatus = activeStepStatusForInterruption(),
+                primary = failure,
             )
         } catch (failure: Throwable) {
             interruptForAbort(
@@ -242,17 +247,23 @@ class OperationCoordinator(
                 primary = failure,
             )
             throw failure
-        } finally {
-            finishAdmittedOperation(id)
         }
     }
 
     private fun readinessRejection(): String? {
         val current = _state.value
-        return if (!current.accepting || !current.initialized || !readable || current.ledgerFailure != null) {
-            current.ledgerFailure ?: "Operation coordinator is not ready."
-        } else {
-            null
+        return when {
+            !current.accepting || !current.initialized || !readable || current.ledgerFailure != null -> {
+                current.ledgerFailure ?: "Operation coordinator is not ready."
+            }
+
+            unpersistedChanges.value -> {
+                "Task ledger has unpersisted changes that must be saved before continuing."
+            }
+
+            else -> {
+                null
+            }
         }
     }
 
@@ -269,6 +280,13 @@ class OperationCoordinator(
             )
         } catch (secondary: Throwable) {
             unpersistedChanges.value = true
+            _state.update {
+                it.copy(
+                    ledgerFailure =
+                        "Task ledger could not record interrupted task #$id: " +
+                            "${secondary.messageOr("storage unavailable")}.",
+                )
+            }
             if (secondary !== primary) {
                 primary.addSuppressed(secondary)
             }
@@ -276,11 +294,28 @@ class OperationCoordinator(
         }
     }
 
-    private fun finishAdmittedOperation(id: Long) {
+    private fun finishAdmittedOperation(id: Long): OperationJournalEntry? {
         externalStepInFlight = false
         _state.update { it.copy(liveOperationIds = emptySet()) }
-        val completed = _state.value.entries.firstOrNull { it.id == id && it.status != OperationStatus.Running }
-        if (completed != null) onCompletion(completed)
+        return _state.value.entries.firstOrNull { it.id == id && it.status != OperationStatus.Running }
+    }
+
+    private fun notifyCompletion(
+        entry: OperationJournalEntry,
+        abortFailure: Throwable?,
+    ) {
+        try {
+            onCompletion(entry)
+        } catch (callbackFailure: Throwable) {
+            ZephyrLogger.warn("Operation #${entry.id} completion callback failed.", callbackFailure)
+            if (abortFailure != null) {
+                if (callbackFailure !== abortFailure) {
+                    abortFailure.addSuppressed(callbackFailure)
+                }
+            } else if (callbackFailure !is Exception || callbackFailure is CancellationException) {
+                throw callbackFailure
+            }
+        }
     }
 
     private suspend fun admitEntry(
@@ -462,7 +497,14 @@ class OperationCoordinator(
         activeStepStatus: OperationStepStatus,
     ) {
         val entry = entry(id)
-        val completedAt = clampedNow(entry)
+        var clockFailure: Throwable? = null
+        val completedAt =
+            try {
+                clampedNow(entry)
+            } catch (failure: Throwable) {
+                clockFailure = failure
+                entry.startedAtEpochMillis
+            }
         replace(
             entry.copy(
                 status = OperationStatus.Interrupted,
@@ -482,6 +524,7 @@ class OperationCoordinator(
                     },
             ),
         )
+        clockFailure?.let { throw it }
     }
 
     private fun markStepRunning(

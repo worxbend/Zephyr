@@ -33,14 +33,19 @@ import com.worxbend.zephyr.ZephyrToolbarButton
 import com.worxbend.zephyr.compareProjectToolchainByState
 import com.worxbend.zephyr.desiredStateFromProfileOrNull
 import com.worxbend.zephyr.domain.DesiredToolchainState
-import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.installedStateByName
+import com.worxbend.zephyr.domain.isControlCharacter
 import com.worxbend.zephyr.planToolchainActivation
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.ToolchainProfile
+import com.worxbend.zephyr.settings.ToolchainProfileValidationIssue
+import com.worxbend.zephyr.settings.captureActiveDefaultTargets
+import com.worxbend.zephyr.settings.isValid
+import com.worxbend.zephyr.settings.sanitizeToolchainProfileName
+import com.worxbend.zephyr.settings.validationIssue
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
@@ -53,24 +58,21 @@ internal fun ToolchainProfilesScreen(
     onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
 ) {
     val metrics = LocalZephyrMetrics.current
-    val currentDefaults =
-        remember(state.candidates) {
-            state.candidates.mapNotNull { candidate ->
-                candidate.defaultVersion?.let { InstallTarget(candidate.name, it) }
-            }
-        }
+    val currentDefaults = remember(state.candidates) { captureActiveDefaultTargets(state.candidates) }
     val installedByName = remember(state.candidates) { state.candidates.installedStateByName() }
     val saveProfile: (String) -> Unit = { name ->
-        val profile = ToolchainProfile(name.trim(), currentDefaults)
-        onSettingsChange {
-            it.copy(
-                toolchainProfiles =
-                    (
-                        it.toolchainProfiles.filterNot { existing ->
-                            existing.name.equals(profile.name, ignoreCase = true)
-                        } + profile
-                    ).sortedBy { saved -> saved.name.lowercase() },
-            )
+        val profile = ToolchainProfile(sanitizeToolchainProfileName(name), currentDefaults)
+        if (profile.isValid) {
+            onSettingsChange {
+                it.copy(
+                    toolchainProfiles =
+                        (
+                            it.toolchainProfiles.filterNot { existing ->
+                                existing.name.equals(profile.name, ignoreCase = true)
+                            } + profile
+                        ).sortedBy { saved -> saved.name.lowercase() },
+                )
+            }
         }
     }
 
@@ -111,14 +113,50 @@ internal fun ToolchainProfilesScreen(
             items(settings.toolchainProfiles, key = ToolchainProfile::name) { profile ->
                 val presentation =
                     remember(profile, state.candidates, installedByName) {
-                        val activationPlan = planToolchainActivation(profile.targets, state.candidates)
-                        val desiredState = desiredStateFromProfileOrNull(profile)
+                        val validationIssue = profile.validationIssue()
+                        val activationPlan =
+                            if (validationIssue == null) {
+                                planToolchainActivation(profile.targets, state.candidates)
+                            } else {
+                                emptyList()
+                            }
+                        val desiredState =
+                            if (validationIssue == null) {
+                                desiredStateFromProfileOrNull(profile)
+                            } else {
+                                null
+                            }
                         val status =
-                            when {
-                                desiredState == null && profile.targets.isEmpty() -> ProfileActivationStatus.Empty
-                                desiredState == null -> ProfileActivationStatus.Invalid
-                                activationPlan.isEmpty() -> ProfileActivationStatus.Active
-                                else -> ProfileActivationStatus.NeedsActivation
+                            when (validationIssue) {
+                                ToolchainProfileValidationIssue.BlankName,
+                                ToolchainProfileValidationIssue.ControlCharactersInName,
+                                -> {
+                                    ProfileActivationStatus.InvalidName
+                                }
+
+                                ToolchainProfileValidationIssue.EmptyTargets -> {
+                                    ProfileActivationStatus.Empty
+                                }
+
+                                ToolchainProfileValidationIssue.InvalidCandidateName,
+                                ToolchainProfileValidationIssue.InvalidVersion,
+                                -> {
+                                    ProfileActivationStatus.InvalidTargets
+                                }
+
+                                ToolchainProfileValidationIssue.DuplicateCandidate -> {
+                                    ProfileActivationStatus.DuplicateTargets
+                                }
+
+                                null -> {
+                                    if (desiredState == null) {
+                                        ProfileActivationStatus.InvalidTargets
+                                    } else if (activationPlan.isEmpty()) {
+                                        ProfileActivationStatus.Active
+                                    } else {
+                                        ProfileActivationStatus.NeedsActivation
+                                    }
+                                }
                             }
                         val missingCount = activationPlan.count { it.action == SdkmanCommandAction.Install }
                         val defaultChangeCount = activationPlan.count { it.action == SdkmanCommandAction.SetDefault }
@@ -157,8 +195,16 @@ internal fun ToolchainProfilesScreen(
                                                 "No targets saved in this profile"
                                             }
 
-                                            ProfileActivationStatus.Invalid -> {
+                                            ProfileActivationStatus.InvalidName -> {
+                                                "Profile name is blank or contains unsupported control characters"
+                                            }
+
+                                            ProfileActivationStatus.InvalidTargets -> {
                                                 "Contains invalid target identifiers and cannot be activated"
+                                            }
+
+                                            ProfileActivationStatus.DuplicateTargets -> {
+                                                "Contains duplicate candidate targets and cannot be activated"
                                             }
 
                                             ProfileActivationStatus.Active -> {
@@ -180,8 +226,16 @@ internal fun ToolchainProfilesScreen(
                                     Badge("No valid targets", BadgeTone.Neutral)
                                 }
 
-                                ProfileActivationStatus.Invalid -> {
+                                ProfileActivationStatus.InvalidName -> {
+                                    Badge("Invalid name", BadgeTone.Warning)
+                                }
+
+                                ProfileActivationStatus.InvalidTargets -> {
                                     Badge("Invalid targets", BadgeTone.Warning)
+                                }
+
+                                ProfileActivationStatus.DuplicateTargets -> {
+                                    Badge("Duplicate targets", BadgeTone.Warning)
                                 }
 
                                 ProfileActivationStatus.Active -> {
@@ -257,7 +311,7 @@ private fun ToolchainProfileCreationPanel(
         ) {
             OutlinedTextField(
                 value = profileName,
-                onValueChange = { profileName = it.take(60) },
+                onValueChange = { profileName = it.filterNot(Char::isControlCharacter).take(60) },
                 modifier = Modifier.width(300.dp),
                 singleLine = true,
                 label = { Text("Profile name") },
@@ -277,7 +331,7 @@ private fun ToolchainProfileCreationPanel(
                     onSaveProfile(profileName)
                     profileName = ""
                 },
-                enabled = profileName.isNotBlank() && currentDefaultCount > 0,
+                enabled = sanitizeToolchainProfileName(profileName).isNotBlank() && currentDefaultCount > 0,
             )
         }
     }
@@ -290,7 +344,9 @@ private data class ProfileTargetBadge(
 
 private enum class ProfileActivationStatus {
     Empty,
-    Invalid,
+    InvalidName,
+    InvalidTargets,
+    DuplicateTargets,
     Active,
     NeedsActivation,
 }

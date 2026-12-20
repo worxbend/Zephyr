@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 import architecture_check
-from architecture_check import COMMON, PACKAGE, check_repository, check_source, tokenize
+from architecture_check import COMMON, PACKAGE, SDKMAN_CORE, check_repository, check_source, tokenize
 
 
 LAYOUT = "PACKAGE_DIRECTORY"
@@ -212,12 +212,31 @@ import {PACKAGE}.data.ProxyConfigurationService
     def test_concrete_adapters_are_not_common_dependencies(self):
         for source in (
             "val service = JvmSdkmanRepository()",
-            "val session = SdkmanProcessSession()",
+            "val client = JdkHttpSdkmanApiClient()",
+            "val manager = SdkmanFilesystemManager()",
+            "val inspector = SdkmanFilesystemInspector()",
+            "val extractor = SdkmanArchiveExtractor()",
+            "val normalizer = SdkmanHookNormalizer()",
+            "val config = SdkmanConfigStore()",
+            "val integrity = SdkmanStorageAndIntegrity()",
+            "val verifier = SdkmanChecksumVerifier()",
             "val secrets = SecretToolProxyStore()",
+            "val dialogs = DocumentDialogs",
+            "val ledger = OperationLedgerCodec",
+            "val store = ProxyCredentialStore()",
+            "val redactor = SensitiveTextRedactor()",
+            "val settingsCodec = AppSettingsCodec",
+            "val legacyCodec = LegacySettingsCodec",
             f"import {PACKAGE}.data.SecretToolProxyStore",
+            f"import {PACKAGE}.data.DocumentDialogs",
+            f"import {PACKAGE}.data.OperationLedgerCodec",
+            f"import {PACKAGE}.data.ProxyCredentialStore",
+            f"import {PACKAGE}.logging.SensitiveTextRedactor",
+            f"import {PACKAGE}.settings.AppSettingsCodec",
+            f"import {PACKAGE}.settings.LegacySettingsCodec",
             f"import {PACKAGE}.sdkman.JvmSdkmanRepository as Repo\nval service = Repo()",
             f"import {PACKAGE}.sdkman.*",
-            f"val runner = {PACKAGE}.sdkman.CommandRunner()",
+            f"val runner = {PACKAGE}.sdkman.JdkHttpSdkmanApiClient()",
         ):
             with self.subTest(source=source):
                 self.assertIn("COMMON_ADAPTER", self.rules(source, "FutureScreen.kt"))
@@ -313,6 +332,71 @@ val quote = '\\''
                 violations = self.check("// no header\nval value = 1", suffix, layout=True)
                 self.assertEqual([(1, LAYOUT)], [(item.line, item.rule) for item in violations])
                 self.assertIn("package <default> does not match directory", violations[0].detail)
+
+    def test_sdkman_core_native_allows_native_kotlin_and_readonly_init_checks(self):
+        source = f"""package {PACKAGE}.sdkman
+import java.net.http.HttpClient
+import java.nio.file.Files
+import okio.FileSystem
+// Never invoke ProcessBuilder, Runtime, or remote /hooks/ endpoints.
+/* Nested /* ProcessHandle org.apache.commons.exec /hooks/post */ comment */
+internal class NativeClient(private val fileSystem: FileSystem) {{
+    fun inspect(sdkmanHome: okio.Path): Boolean {{
+        var processed = 0
+        val initMeta = fileSystem.metadataOrNull(sdkmanHome / "bin" / "sdkman-init.sh")
+        val note = "The selected bin/sdkman-init.sh must not be a symbolic link."
+        val label = "ProcessBuilder"
+        if (initMeta == null) throw RuntimeException(note + label + processed)
+        return Files.exists(java.nio.file.Path.of(sdkmanHome.toString()))
+    }}
+}}
+"""
+        self.assertEqual([], check_source(SDKMAN_CORE / "NativeClient.kt", source))
+
+    def test_sdkman_core_native_rejects_process_runtime_exec_and_hooks(self):
+        cases = (
+            ("process_builder_call", 'fun run() = ProcessBuilder("bash")', [1]),
+            ("process_type", "fun inspect(proc: Process) = proc", [1]),
+            ("process_handle", "fun current() = ProcessHandle.current()", [1]),
+            ("runtime_exec", 'fun run() = Runtime.getRuntime().exec("sh")', [1]),
+            ("process_builder_alias", 'import java.lang.ProcessBuilder as PB\nfun run() = PB("sh")', [1, 2]),
+            ("commons_exec_import", "import org.apache.commons.exec.DefaultExecutor", [1]),
+            ("commons_exec_qualified", 'val cmd = org.apache.commons.exec.CommandLine.parse("sh")', [1]),
+            ("template_process_builder", 'val text = "${ProcessBuilder("bash")}"', [1]),
+            ("hooks_string", 'val url = "https://api.sdkman.io/2/hooks/post/java/21/linuxx64"', [1]),
+            ("hooks_interpolated", 'val url = "$apiBase/hooks/pre/$candidate/$version/$platform"', [1]),
+            ("hooks_raw_multiline", 'val url = """\nhttps://api.sdkman.io/2/hooks/post/java/21/linuxx64\n"""', [2]),
+            ("hooks_uppercase", 'val url = "$apiBase/HOOKS/post/$candidate"', [1]),
+        )
+        for label, source, expected_lines in cases:
+            with self.subTest(case=label):
+                violations = check_source(SDKMAN_CORE / "ViolationFixture.kt", source)
+                self.assertEqual(expected_lines, [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+
+    def test_cli_checks_sdkman_core_native_rule(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            common_dir = root / COMMON / "com/worxbend/zephyr/domain"
+            common_dir.mkdir(parents=True)
+            (common_dir / "Plan.kt").write_text(f"package {PACKAGE}.domain\nval ok = 1\n", encoding="utf-8")
+            sdkman_dir = root / SDKMAN_CORE
+            sdkman_dir.mkdir(parents=True)
+            native_file = sdkman_dir / "ApiClient.kt"
+            native_file.write_text(
+                f'package {PACKAGE}.sdkman\nval endpoint = "$base/hooks/post/$candidate"\n',
+                encoding="utf-8",
+            )
+            command = [sys.executable, str(Path(__file__).with_name("architecture_check.py")), "--root", str(root)]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(1, result.returncode)
+            self.assertIn("shared/src/jvmMain/kotlin/com/worxbend/zephyr/sdkman/ApiClient.kt:2: SDKMAN_CORE_NATIVE", result.stdout)
+            native_file.write_text(
+                f'package {PACKAGE}.sdkman\nval initPath = "bin/sdkman-init.sh"\n',
+                encoding="utf-8",
+            )
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(0, result.returncode, result.stdout)
 
     def test_jvm_desktop_and_tests_are_outside_scope(self):
         for path in ("shared/src/jvmMain/kotlin/Adapter.kt", "desktopApp/src/main/kotlin/main.kt", "shared/src/commonTest/kotlin/PlanTest.kt"):

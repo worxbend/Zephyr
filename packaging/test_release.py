@@ -102,22 +102,151 @@ class ReleaseContractsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.verify_checksum(path, sums)
 
-    def test_bundled_jvm_and_application_version_must_match(self):
+    @staticmethod
+    def elf_header(machine, *, appimage_offset=None):
         header = bytearray(64)
         header[:6] = b"\x7fELF\x02\x01"
-        struct.pack_into("<H", header, 18, 62)
+        struct.pack_into("<H", header, 18, machine)
+        if appimage_offset is not None:
+            header[8:11] = b"AI\x02"
+            struct.pack_into("<Q", header, 40, appimage_offset - 64)
+            struct.pack_into("<HH", header, 58, 64, 1)
+        return bytes(header)
+
+    def test_bundled_jvm_and_application_version_must_match(self):
+        amd64_elf = self.elf_header(62)
+        arm64_elf = self.elf_header(183)
         files = {
-            "app/bin/com.worxbend.zephyr": bytes(header),
-            "app/lib/runtime/lib/server/libjvm.so": bytes(header),
+            "app/bin/com.worxbend.zephyr": amd64_elf,
+            "app/lib/runtime/lib/server/libjvm.so": amd64_elf,
+            "app/lib/app/libskiko-linux-x64.so": amd64_elf,
+            "app/lib/runtime/release": (
+                b'JAVA_VERSION="21.0.11"\n'
+                b'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
+            ),
             "app/lib/app/com.worxbend.zephyr.cfg": b"java-options=-Djpackage.app-version=1.2.3\n",
         }
         release.application_image(files.__getitem__, "app", "1.2.3", "amd64")
         with self.assertRaisesRegex(ValueError, "version mismatch"):
             release.application_image(files.__getitem__, "app", "1.2.4", "amd64")
-        struct.pack_into("<H", header, 18, 183)
-        files["app/lib/runtime/lib/server/libjvm.so"] = bytes(header)
+        bad_jvm = dict(files)
+        bad_jvm["app/lib/runtime/lib/server/libjvm.so"] = arm64_elf
         with self.assertRaisesRegex(ValueError, "ELF architecture"):
-            release.application_image(files.__getitem__, "app", "1.2.3", "amd64")
+            release.application_image(bad_jvm.__getitem__, "app", "1.2.3", "amd64")
+        bad_skiko = dict(files)
+        bad_skiko["app/lib/app/libskiko-linux-x64.so"] = arm64_elf
+        with self.assertRaisesRegex(ValueError, "ELF architecture"):
+            release.application_image(bad_skiko.__getitem__, "app", "1.2.3", "amd64")
+
+    def test_bundled_runtime_release_requires_http_and_core_modules(self):
+        amd64_elf = self.elf_header(62)
+        base_files = {
+            "app/bin/com.worxbend.zephyr": amd64_elf,
+            "app/lib/runtime/lib/server/libjvm.so": amd64_elf,
+            "app/lib/app/libskiko-linux-x64.so": amd64_elf,
+            "app/lib/app/com.worxbend.zephyr.cfg": b"java-options=-Djpackage.app-version=1.2.3\n",
+        }
+        for missing_module in sorted(release.REQUIRED_RUNTIME_MODULES):
+            present = sorted(release.REQUIRED_RUNTIME_MODULES - {missing_module})
+            files = dict(base_files)
+            files["app/lib/runtime/release"] = f'MODULES="java.base {" ".join(present)}"\n'.encode()
+            with self.subTest(missing_module=missing_module):
+                with self.assertRaisesRegex(ValueError, missing_module):
+                    release.application_image(files.__getitem__, "app", "1.2.3", "amd64")
+        for malformed in (b'JAVA_VERSION="21"\n', b'MODULES="java.net.http"\nMODULES="java.prefs"\n'):
+            files = dict(base_files)
+            files["app/lib/runtime/release"] = malformed
+            with self.subTest(malformed=malformed):
+                with self.assertRaisesRegex(ValueError, "Expected one MODULES entry"):
+                    release.application_image(files.__getitem__, "app", "1.2.3", "amd64")
+
+    def test_validate_appimage_checks_desktop_entry_and_skiko_arch(self):
+        amd64_elf = self.elf_header(62)
+        arm64_elf = self.elf_header(183)
+        offset = 128
+        appimage = self.root / "Zephyr-1.2.3-linux-amd64.AppImage"
+        payload = bytearray(offset + 16)
+        payload[:64] = self.elf_header(62, appimage_offset=offset)
+        payload[offset:offset + 4] = b"hsqs"
+        appimage.write_bytes(payload)
+
+        files = {
+            "AppRun": b"#!/bin/sh\nexec app\n",
+            "usr/lib/zephyr/bin/com.worxbend.zephyr": amd64_elf,
+            "usr/lib/zephyr/lib/runtime/lib/server/libjvm.so": amd64_elf,
+            "usr/lib/zephyr/lib/app/libskiko-linux-x64.so": amd64_elf,
+            "usr/lib/zephyr/lib/runtime/release": (
+                b'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
+            ),
+            "usr/lib/zephyr/lib/app/com.worxbend.zephyr.cfg": b"java-options=-Djpackage.app-version=1.2.3\n",
+            f"usr/share/applications/{release.APP_ID}.desktop": b"[Desktop Entry]\nName=Zephyr\n",
+            f"usr/share/metainfo/{release.APP_ID}.metainfo.xml": (
+                f'<component><id>{release.APP_ID}</id><releases><release version="1.2.3"/></releases></component>'.encode()
+            ),
+        }
+
+        def fake_output(*args):
+            self.assertEqual(args[:4], ("unsquashfs", "-offset", str(offset), "-cat"))
+            return files[args[5]]
+
+        with patch.object(release, "output", side_effect=fake_output):
+            release.validate_appimage(appimage, "1.2.3", "amd64")
+
+        files[f"usr/share/applications/{release.APP_ID}.desktop"] = b"not a desktop file\n"
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "Missing AppImage desktop entry"):
+                release.validate_appimage(appimage, "1.2.3", "amd64")
+
+        files[f"usr/share/applications/{release.APP_ID}.desktop"] = b"[Desktop Entry]\nName=Zephyr\n"
+        files["usr/lib/zephyr/lib/app/libskiko-linux-x64.so"] = arm64_elf
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "ELF architecture"):
+                release.validate_appimage(appimage, "1.2.3", "amd64")
+
+    def test_validate_flatpak_checks_desktop_entry_and_skiko_arch(self):
+        arm64_elf = self.elf_header(183)
+        amd64_elf = self.elf_header(62)
+        ref = f"app/{release.APP_ID}/aarch64/master"
+        files = {
+            "/metadata": f"[Application]\nname={release.APP_ID}\nruntime=org.freedesktop.Platform/aarch64/25.08\n".encode(),
+            "/files/lib/zephyr/bin/com.worxbend.zephyr": arm64_elf,
+            "/files/lib/zephyr/lib/runtime/lib/server/libjvm.so": arm64_elf,
+            "/files/lib/zephyr/lib/app/libskiko-linux-arm64.so": arm64_elf,
+            "/files/lib/zephyr/lib/runtime/release": (
+                b'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
+            ),
+            "/files/lib/zephyr/lib/app/com.worxbend.zephyr.cfg": b"java-options=-Djpackage.app-version=1.2.3\n",
+            f"/files/share/applications/{release.APP_ID}.desktop": b"[Desktop Entry]\nName=Zephyr\n",
+            f"/files/share/metainfo/{release.APP_ID}.metainfo.xml": (
+                f'<component><id>{release.APP_ID}</id><releases><release version="1.2.3"/></releases></component>'.encode()
+            ),
+        }
+
+        def fake_output(*args):
+            if args[0] == "ostree" and args[2] == "init":
+                return b""
+            if args[:2] == ("flatpak", "build-import-bundle"):
+                return b""
+            if args[0] == "ostree" and args[2] == "refs":
+                return f"{ref}\n".encode()
+            if args[0] == "ostree" and args[2] == "cat":
+                self.assertEqual(args[3], ref)
+                return files[args[4]]
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with patch.object(release, "output", side_effect=fake_output):
+            release.validate_flatpak(self.root / "fixture.flatpak", "1.2.3", "arm64")
+
+        files[f"/files/share/applications/{release.APP_ID}.desktop"] = b""
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "Missing Flatpak desktop entry"):
+                release.validate_flatpak(self.root / "fixture.flatpak", "1.2.3", "arm64")
+
+        files[f"/files/share/applications/{release.APP_ID}.desktop"] = b"[Desktop Entry]\nName=Zephyr\n"
+        files["/files/lib/zephyr/lib/app/libskiko-linux-arm64.so"] = amd64_elf
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "ELF architecture"):
+                release.validate_flatpak(self.root / "fixture.flatpak", "1.2.3", "arm64")
 
     def test_manifest_is_not_written_when_deep_validation_fails(self):
         self.matrix()

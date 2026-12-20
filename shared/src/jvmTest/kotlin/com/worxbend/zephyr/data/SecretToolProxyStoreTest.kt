@@ -11,6 +11,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
@@ -132,6 +134,41 @@ class SecretToolProxyStoreTest {
         runBlocking {
             withExecutable("printf 'Cannot autolaunch D-Bus without X11 display' >&2; exit 1") {
                 assertEquals(ProxySecretLookup.Unavailable, SecretToolProxyStore(it.toFile()).read(binding))
+            }
+        }
+
+    @Test
+    fun storeReportsUnavailableWhenDbusUnavailableBeforeReadingStdin() =
+        runBlocking {
+            withExecutable("exec <&-; printf 'Cannot autolaunch D-Bus without X11 display' >&2; exit 1") { executable ->
+                assertEquals(
+                    ProxySecretMutation.Unavailable,
+                    SecretToolProxyStore(executable.toFile()).write(binding, "synthetic-password"),
+                )
+            }
+
+            // Deterministic EPIPE on stdin write alongside D-Bus-unavailable stderr must return Unavailable.
+            withExecutable("printf 'org.freedesktop.secrets was not provided by any .service files' >&2; exit 1") { executable ->
+                val executor =
+                    SecretToolExecutor(
+                        launchProcess = { command -> BrokenStdinProcess(ProcessBuilder(command).start()) },
+                    )
+                assertEquals(
+                    ProxySecretMutation.Unavailable,
+                    SecretToolProxyStore(executable.toFile(), executor).write(binding, "synthetic-password"),
+                )
+            }
+
+            // Broken stdin with a non-D-Bus error must still report Failed.
+            withExecutable("printf 'unexpected keyring error' >&2; exit 1") { executable ->
+                val executor =
+                    SecretToolExecutor(
+                        launchProcess = { command -> BrokenStdinProcess(ProcessBuilder(command).start()) },
+                    )
+                assertEquals(
+                    ProxySecretMutation.Failed,
+                    SecretToolProxyStore(executable.toFile(), executor).write(binding, "synthetic-password"),
+                )
             }
         }
 
@@ -279,14 +316,37 @@ class SecretToolProxyStoreTest {
         }
 
     @Test
-    fun signalGroupSkipsNonPositiveAndInitPids() =
+    fun cleanCompletionSkipsGroupSignaling() =
         runBlocking {
             withExecutable("printf 'ok\\n'") { executable ->
+                val capturedSignals = mutableListOf<List<String>>()
+                val executor =
+                    SecretToolExecutor(
+                        timeoutMillis = 5_000,
+                        cleanupMillis = 200,
+                        signalLauncher = { builder ->
+                            synchronized(capturedSignals) {
+                                capturedSignals += builder.command().toList()
+                            }
+                            CompletedProcess()
+                        },
+                    )
+                val result = assertIs<SecretToolResult.Completed>(executor.execute(executable.toFile(), listOf("lookup")))
+                assertEquals(0, result.exitCode)
+                assertEquals("ok\n", result.stdout)
+                assertTrue(capturedSignals.isEmpty(), "Expected no group signaling on clean completion, got $capturedSignals")
+            }
+        }
+
+    @Test
+    fun signalGroupSkipsNonPositiveAndInitPids() =
+        runBlocking {
+            withExecutable("exec sleep 30") { executable ->
                 for (unsafePid in listOf(-1L, 0L, 1L)) {
                     val capturedSignals = mutableListOf<List<String>>()
                     val executor =
                         SecretToolExecutor(
-                            timeoutMillis = 5_000,
+                            timeoutMillis = 100,
                             cleanupMillis = 200,
                             launchProcess = { command -> PidOverrideProcess(ProcessBuilder(command).start(), unsafePid) },
                             signalLauncher = { builder ->
@@ -297,26 +357,26 @@ class SecretToolProxyStoreTest {
                             },
                         )
 
-                    val result = assertIs<SecretToolResult.Completed>(executor.execute(executable.toFile(), listOf("lookup")))
-                    assertEquals(0, result.exitCode)
+                    assertEquals(SecretToolResult.Failed, executor.execute(executable.toFile(), listOf("lookup")))
                     assertTrue(capturedSignals.isEmpty(), "Expected no /bin/kill signal for pid=$unsafePid, got $capturedSignals")
                 }
 
                 val capturedValidSignals = mutableListOf<List<String>>()
+                val capturedInputRedirects = mutableListOf<ProcessBuilder.Redirect>()
                 val validExecutor =
                     SecretToolExecutor(
-                        timeoutMillis = 5_000,
+                        timeoutMillis = 100,
                         cleanupMillis = 200,
                         launchProcess = { command -> PidOverrideProcess(ProcessBuilder(command).start(), 4242L) },
                         signalLauncher = { builder ->
                             synchronized(capturedValidSignals) {
                                 capturedValidSignals += builder.command().toList()
+                                capturedInputRedirects += builder.redirectInput()
                             }
                             CompletedProcess()
                         },
                     )
-                val validResult = assertIs<SecretToolResult.Completed>(validExecutor.execute(executable.toFile(), listOf("lookup")))
-                assertEquals(0, validResult.exitCode)
+                assertEquals(SecretToolResult.Failed, validExecutor.execute(executable.toFile(), listOf("lookup")))
                 assertEquals(
                     listOf(
                         listOf("/bin/kill", "-TERM", "--", "-4242"),
@@ -324,8 +384,52 @@ class SecretToolProxyStoreTest {
                     ),
                     capturedValidSignals,
                 )
+                assertEquals(
+                    listOf(
+                        ProcessBuilder.Redirect.from(File("/dev/null")),
+                        ProcessBuilder.Redirect.from(File("/dev/null")),
+                    ),
+                    capturedInputRedirects,
+                )
             }
         }
+
+    private class BrokenStdinProcess(
+        private val delegate: Process,
+    ) : Process() {
+        override fun getOutputStream(): OutputStream =
+            object : OutputStream() {
+                override fun write(b: Int): Unit = throw IOException("Broken pipe")
+
+                override fun write(
+                    b: ByteArray,
+                    off: Int,
+                    len: Int,
+                ): Unit = throw IOException("Broken pipe")
+
+                override fun close() {
+                    delegate.outputStream.close()
+                }
+            }
+
+        override fun getInputStream(): InputStream = delegate.inputStream
+
+        override fun getErrorStream(): InputStream = delegate.errorStream
+
+        override fun waitFor(): Int = delegate.waitFor()
+
+        override fun exitValue(): Int = delegate.exitValue()
+
+        override fun destroy() = delegate.destroy()
+
+        override fun destroyForcibly(): Process = delegate.destroyForcibly()
+
+        override fun isAlive(): Boolean = delegate.isAlive
+
+        override fun pid(): Long = delegate.pid()
+
+        override fun descendants(): Stream<ProcessHandle> = delegate.descendants()
+    }
 
     private class PidOverrideProcess(
         private val delegate: Process,

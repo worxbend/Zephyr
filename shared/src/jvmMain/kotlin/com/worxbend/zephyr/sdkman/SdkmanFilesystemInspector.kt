@@ -16,6 +16,10 @@ internal class SdkmanFilesystemInspector(
     private val home: Path,
 ) {
     fun safeRoot(): FilesystemInspection {
+        val homeInspection = inspectOrdinaryDirectory(home)
+        if (homeInspection != FilesystemInspection.Safe) {
+            return homeInspection
+        }
         val canonicalHome =
             try {
                 fileSystem.canonicalize(home)

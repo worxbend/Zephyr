@@ -21,7 +21,13 @@ internal class JvmTerminalLauncher(
     private val terminalCandidates: List<File> = DEFAULT_TERMINALS.map(::File),
     private val bash: File = File("/usr/bin/bash"),
     private val processStarter: (ProcessBuilder) -> Unit = { it.start() },
-    private val sdkmanHomeValidator: (String) -> String? = ::validateNativeSdkmanHome,
+    private val sdkmanHomeValidator: (String) -> String? = DEFAULT_SDKMAN_HOME_VALIDATOR,
+    private val targetValidator: (String, InstallTarget) -> String? =
+        if (sdkmanHomeValidator === DEFAULT_SDKMAN_HOME_VALIDATOR) {
+            ::validateTerminalTarget
+        } else {
+            { _, _ -> null }
+        },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : TerminalLauncher {
     override suspend fun launchAsync(
@@ -55,6 +61,10 @@ internal class JvmTerminalLauncher(
                 ?: return TerminalLaunchResult(false, "SDKMAN home directory must be an absolute path.")
         sdkmanHomeValidator(normalizedSdkmanHome)?.let { violation ->
             ZephyrLogger.warn("Refusing to launch activated terminal for unsafe SDKMAN installation.")
+            return TerminalLaunchResult(false, violation)
+        }
+        targetValidator(normalizedSdkmanHome, InstallTarget(candidate, version))?.let { violation ->
+            ZephyrLogger.warn("Refusing to launch activated terminal for unsafe SDKMAN target.")
             return TerminalLaunchResult(false, violation)
         }
         if (!bash.canExecute()) {
@@ -101,6 +111,12 @@ internal class JvmTerminalLauncher(
         sdkmanHomeValidator(normalizedSdkmanHome)?.let { violation ->
             ZephyrLogger.warn("Refusing to launch project terminal for unsafe SDKMAN installation.")
             return TerminalLaunchResult(false, violation)
+        }
+        for (target in targets) {
+            targetValidator(normalizedSdkmanHome, target)?.let { violation ->
+                ZephyrLogger.warn("Refusing to launch project terminal for unsafe SDKMAN target.")
+                return TerminalLaunchResult(false, violation)
+            }
         }
         val directory =
             safeWorkingDirectory(workingDirectory)
@@ -176,11 +192,16 @@ private fun terminalCommandSeparator(terminal: File): List<String> =
 
 private const val ACTIVATION_SCRIPT =
     """export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
-candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}ZEPHYR_SDKMAN_CANDIDATE/${'$'}ZEPHYR_SDKMAN_VERSION"
-[ -d "${'$'}candidate_dir" ] || exit 1
-upper_candidate="${'$'}(printf '%s' "${'$'}ZEPHYR_SDKMAN_CANDIDATE" | tr '[:lower:]-' '[:upper:]_')"
-export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir"
-if [ -d "${'$'}candidate_dir/bin" ]; then
+candidate="${'$'}ZEPHYR_SDKMAN_CANDIDATE"
+candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}ZEPHYR_SDKMAN_VERSION"
+[ ! -L "${'$'}SDKMAN_CANDIDATES_DIR" ] && [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate" ] && [ ! -L "${'$'}candidate_dir" ] && [ -d "${'$'}candidate_dir" ] || exit 1
+[ ! -L "${'$'}candidate_dir/bin" ] || exit 1
+upper_candidate="${'$'}(printf '%s' "${'$'}candidate" | LC_ALL=C tr 'a-z-' 'A-Z_')"
+case "${'$'}upper_candidate" in
+  ""|[0-9]*) ;;
+  *) export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir" ;;
+esac
+if [ ! -L "${'$'}candidate_dir/bin" ] && [ -d "${'$'}candidate_dir/bin" ]; then
   PATH="${'$'}candidate_dir/bin:${'$'}PATH"
 else
   PATH="${'$'}candidate_dir:${'$'}PATH"
@@ -190,6 +211,7 @@ exec "${'$'}{SHELL:-/bin/bash}" -i"""
 
 private const val WORKSPACE_ACTIVATION_SCRIPT =
     """export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
+[ ! -L "${'$'}SDKMAN_CANDIDATES_DIR" ] || exit 1
 i=0
 while [ "${'$'}i" -lt "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" ]; do
   candidate_var="ZEPHYR_SDKMAN_CANDIDATE_${'$'}i"
@@ -197,10 +219,14 @@ while [ "${'$'}i" -lt "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" ]; do
   candidate="${'$'}{!candidate_var}"
   version="${'$'}{!version_var}"
   candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}version"
-  [ -d "${'$'}candidate_dir" ] || exit 1
-  upper_candidate="${'$'}(printf '%s' "${'$'}candidate" | tr '[:lower:]-' '[:upper:]_')"
-  export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir"
-  if [ -d "${'$'}candidate_dir/bin" ]; then
+  [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate" ] && [ ! -L "${'$'}candidate_dir" ] && [ -d "${'$'}candidate_dir" ] || exit 1
+  [ ! -L "${'$'}candidate_dir/bin" ] || exit 1
+  upper_candidate="${'$'}(printf '%s' "${'$'}candidate" | LC_ALL=C tr 'a-z-' 'A-Z_')"
+  case "${'$'}upper_candidate" in
+    ""|[0-9]*) ;;
+    *) export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir" ;;
+  esac
+  if [ ! -L "${'$'}candidate_dir/bin" ] && [ -d "${'$'}candidate_dir/bin" ]; then
     PATH="${'$'}candidate_dir/bin:${'$'}PATH"
   else
     PATH="${'$'}candidate_dir:${'$'}PATH"
@@ -209,6 +235,60 @@ while [ "${'$'}i" -lt "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" ]; do
 done
 export PATH
 exec "${'$'}{SHELL:-/bin/bash}" -i"""
+
+private val DEFAULT_SDKMAN_HOME_VALIDATOR: (String) -> String? = ::validateNativeSdkmanHome
+
+private fun validateTerminalTarget(
+    sdkmanHome: String,
+    target: InstallTarget,
+): String? =
+    try {
+        val candidatesDir = Path.of(sdkmanHome).normalize().resolve("candidates")
+        if (Files.isSymbolicLink(candidatesDir) || !Files.isDirectory(candidatesDir, LinkOption.NOFOLLOW_LINKS)) {
+            return "The SDKMAN candidates directory is missing or unsafe."
+        }
+        val realCandidatesDir = candidatesDir.toRealPath()
+
+        val candidateDir = candidatesDir.resolve(target.candidate)
+        if (Files.isSymbolicLink(candidateDir) || !Files.isDirectory(candidateDir, LinkOption.NOFOLLOW_LINKS)) {
+            return "The ${target.candidate} candidate directory is missing or unsafe."
+        }
+        val realCandidateDir = candidateDir.toRealPath()
+        if (realCandidateDir == realCandidatesDir || !realCandidateDir.startsWith(realCandidatesDir)) {
+            return "The ${target.candidate} candidate directory resolves outside the SDKMAN candidates directory."
+        }
+
+        val versionDir = candidateDir.resolve(target.version)
+        if (Files.isSymbolicLink(versionDir) || !Files.isDirectory(versionDir, LinkOption.NOFOLLOW_LINKS)) {
+            return "The ${target.candidate} ${target.version} installation directory is missing or unsafe."
+        }
+        val realVersionDir = versionDir.toRealPath()
+        if (
+            realVersionDir == realCandidatesDir ||
+            realVersionDir == realCandidateDir ||
+            !realVersionDir.startsWith(realCandidateDir) ||
+            !realVersionDir.startsWith(realCandidatesDir)
+        ) {
+            return "The ${target.candidate} ${target.version} installation directory resolves outside the SDKMAN candidates directory."
+        }
+
+        val binDir = versionDir.resolve("bin")
+        if (Files.isSymbolicLink(binDir)) {
+            return "The ${target.candidate} ${target.version} bin directory must not be a symbolic link."
+        }
+        if (Files.isDirectory(binDir, LinkOption.NOFOLLOW_LINKS)) {
+            val realBinDir = binDir.toRealPath()
+            if (realBinDir == realVersionDir || !realBinDir.startsWith(realVersionDir)) {
+                return "The ${target.candidate} ${target.version} bin directory resolves outside the installation directory."
+            }
+        }
+        null
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        ZephyrLogger.warn("Rejected unsafe terminal activation target (${failure::class.simpleName}).")
+        "Unable to validate the ${target.candidate} ${target.version} installation directory."
+    }
 
 private fun normalizeAbsoluteSdkmanHome(value: String): String? =
     try {

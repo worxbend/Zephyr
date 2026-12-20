@@ -117,4 +117,33 @@ class VersionComparisonTest {
         assertEquals("Eclipse Temurin", customJdk.comparisonRows(setOf("21.0.5-tem"), emptySet()).single().vendor)
         assertEquals("—", sdk.comparisonRows(setOf("8.14"), emptySet()).single().vendor)
     }
+
+    @Test
+    fun uninstalledDanglingDefaultWithLocalOnlyAvailabilityNeverReportsDefaultOrLocalOnly() {
+        val candidate =
+            Candidate(
+                name = "java",
+                displayName = "Java",
+                kind = CandidateKind.Jdk,
+                installedVersions =
+                    listOf(
+                        CandidateVersion(
+                            version = "21.0.5-tem",
+                            isInstalled = false,
+                            isDefault = true,
+                            remoteAvailability = RemoteAvailability.LocalOnly,
+                        ),
+                    ),
+                defaultVersion = "21.0.5-tem",
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+
+        val row = candidate.comparisonRows(setOf("21.0.5-tem"), emptySet()).single()
+        assertFalse(row.installed)
+        assertFalse(row.default)
+        assertFalse(row.localOnly)
+        assertFalse(row.available)
+    }
 }

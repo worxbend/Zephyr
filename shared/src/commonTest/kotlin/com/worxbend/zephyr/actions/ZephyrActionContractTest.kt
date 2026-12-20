@@ -1,8 +1,16 @@
 package com.worxbend.zephyr.actions
 
+import com.worxbend.zephyr.domain.PlannedSdkmanCommand
+import com.worxbend.zephyr.domain.RecoveryAction
+import com.worxbend.zephyr.domain.SdkmanCommandAction
+import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.recoveryGuidance
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class ZephyrActionContractTest {
     @Test
@@ -47,5 +55,32 @@ class ZephyrActionContractTest {
             ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED, parameters = mapOf("extra" to "x\u007F"))
                 .resolveAction(),
         )
+    }
+
+    @Test
+    fun checkSdkmanUpdatesPreservesV1IdReviewGateAndNativeCoreDescriptions() {
+        val descriptor = ZEPHYR_ACTIONS.single { it.id == "zephyr.review.check-sdkman-updates" }
+        assertEquals(ZephyrActionIds.CHECK_SDKMAN_UPDATES, descriptor.id)
+        assertTrue(descriptor.requiresReview)
+        assertTrue(descriptor.allowedParameters.isEmpty())
+        assertContains(descriptor.description, "\$SDKMAN_DIR")
+        assertContains(descriptor.description, "SDKMAN API v2 metadata")
+        assertContains(descriptor.description, "pure-Kotlin core")
+        assertContains(descriptor.description, "without modifying external CLI files")
+
+        assertEquals(
+            listOf(PlannedSdkmanCommand(SdkmanCommandAction.SelfUpdate)),
+            SdkmanTransaction.SelfUpdate.commands,
+        )
+        assertFalse(SdkmanTransaction.SelfUpdate.destructive)
+        assertContains(SdkmanTransaction.SelfUpdate.description, "\$SDKMAN_DIR")
+        assertContains(SdkmanTransaction.SelfUpdate.description, "SDKMAN API v2 metadata")
+        assertContains(SdkmanTransaction.SelfUpdate.description, "pure-Kotlin core")
+        assertContains(SdkmanTransaction.SelfUpdate.description, "without modifying external CLI files")
+
+        val guidance = SdkmanTransaction.SelfUpdate.recoveryGuidance()
+        assertTrue(guidance.steps.any { "\$SDKMAN_DIR" in it && "pure-Kotlin core" in it })
+        assertContains(guidance.actions, RecoveryAction.OpenDiagnostics)
+        assertContains(guidance.actions, RecoveryAction.Retry)
     }
 }

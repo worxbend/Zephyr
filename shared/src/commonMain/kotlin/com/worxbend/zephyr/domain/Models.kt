@@ -18,6 +18,7 @@ sealed interface SdkmanSelfUpdateStatus {
 
     data class Failed(
         val message: String,
+        val indeterminate: Boolean = false,
     ) : SdkmanSelfUpdateStatus
 }
 
@@ -229,7 +230,12 @@ fun displayNameFor(name: String): String =
             .joinToString(" ") { part -> part.replaceFirstChar { it.titlecase() } }
     }
 
-fun javaFeatureVersion(identifier: String?): String? = identifier?.substringBefore('.')?.substringBefore('-')?.takeIf { it.isNotBlank() }
+fun javaFeatureVersion(identifier: String?): String? =
+    identifier
+        ?.substringBefore('.')
+        ?.substringBefore('+')
+        ?.substringBefore('-')
+        ?.takeIf { it.isNotBlank() }
 
 fun javaProviderCode(identifier: String?): String? =
     identifier?.substringAfterLast('-', missingDelimiterValue = "")?.takeIf { it.isNotBlank() }

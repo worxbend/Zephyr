@@ -49,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
@@ -196,6 +197,7 @@ internal fun ZephyrScreen(
     }
     val displayDensity = LocalDensity.current.density
     val shellFocusRequester = remember { FocusRequester() }
+    var shellHasFocus by remember { mutableStateOf(false) }
     var activeSearchMode by remember { mutableStateOf<SearchOverlayMode?>(null) }
     var navigationOverlayOpen by remember { mutableStateOf(false) }
     val activeCollapsibleTask = navigationTaskFor(state.route)?.takeIf { it in COLLAPSIBLE_NAVIGATION_TASKS }
@@ -354,6 +356,9 @@ internal fun ZephyrScreen(
         if (candidate != null) {
             onSettingsChange { it.recordRecentCandidate(candidate) }
         }
+        if (!overlayOpen && !shellHasFocus) {
+            shellFocusRequester.requestFocus()
+        }
     }
 
     state.pendingTransaction?.let { transaction ->
@@ -381,20 +386,11 @@ internal fun ZephyrScreen(
             .background(MaterialTheme.colorScheme.background)
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
-                    when {
-                        state.activityCenterOpen -> {
-                            viewModel.toggleActivityCenter()
-                            true
-                        }
-
-                        navigationOverlayOpen -> {
-                            navigationOverlayOpen = false
-                            true
-                        }
-
-                        else -> {
-                            false
-                        }
+                    if (navigationOverlayOpen) {
+                        navigationOverlayOpen = false
+                        true
+                    } else {
+                        false
                     }
                 } else if (
                     event.type != KeyEventType.KeyDown ||
@@ -452,7 +448,8 @@ internal fun ZephyrScreen(
                         }
                     }
                 }
-            }.focusRequester(shellFocusRequester)
+            }.onFocusChanged { shellHasFocus = it.hasFocus }
+            .focusRequester(shellFocusRequester)
             .focusable(enabled = !overlayOpen),
     ) {
         val scaledWidthDp = maxWidth.value / zephyrContentScale()
@@ -468,7 +465,12 @@ internal fun ZephyrScreen(
                     layout = shellLayout,
                     compactHeader = compactHeader,
                     darkTheme = darkTheme,
-                    onBack = viewModel::goBack,
+                    onBack = {
+                        viewModel.goBack()
+                        if (!overlayOpen) {
+                            shellFocusRequester.requestFocus()
+                        }
+                    },
                     onToggleNavigation = { navigationOverlayOpen = !navigationOverlayOpen },
                     onOpenSearch = { openSearch(SearchOverlayMode.GlobalSearch) },
                     onToggleActivity = viewModel::toggleActivityCenter,
@@ -568,6 +570,18 @@ internal fun ZephyrScreen(
                 )
             }
         }
+        BusyOverlay(busyOverlayModel)
+        if (!state.activityCenterOpen) {
+            MessageOverlay(
+                model = messageOverlayModel,
+                onDismiss = { eventId ->
+                    if (eventId == LEGACY_MESSAGE_EVENT_ID) viewModel.clearMessages() else viewModel.dismissActivity(eventId)
+                },
+                onAction = viewModel::handleActivityAction,
+                modifier = Modifier.isolateBackgroundFocus(overlayOpen),
+                onDismissedWhileFocused = { shellFocusRequester.requestFocus() },
+            )
+        }
     }
 
     if (state.activityCenterOpen) {
@@ -576,18 +590,6 @@ internal fun ZephyrScreen(
             onDismissEvent = viewModel::dismissActivity,
             onAction = viewModel::handleActivityAction,
             onClose = viewModel::toggleActivityCenter,
-        )
-    }
-    BusyOverlay(busyOverlayModel)
-    if (!state.activityCenterOpen) {
-        MessageOverlay(
-            model = messageOverlayModel,
-            onDismiss = { eventId ->
-                if (eventId == LEGACY_MESSAGE_EVENT_ID) viewModel.clearMessages() else viewModel.dismissActivity(eventId)
-            },
-            onAction = viewModel::handleActivityAction,
-            modifier = Modifier.isolateBackgroundFocus(overlayOpen),
-            onDismissedWhileFocused = { shellFocusRequester.requestFocus() },
         )
     }
 }
