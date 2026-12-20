@@ -416,4 +416,47 @@ class SettingsPresenterTest {
             assertEquals("Settings operation failed.", presenter.state.value.loadError)
             presenter.close()
         }
+
+    @Test
+    fun autoLoadFalseDefersServiceReadsUntilExplicitLoad() =
+        runTest {
+            val ports = MemoryRouteServices()
+            var homeReads = 0
+            val homeService =
+                object : SdkmanHomeConfigurationService by ports.sdkmanHome {
+                    override suspend fun configuredPath(): String? {
+                        homeReads++
+                        return ports.sdkmanHome.configuredPath()
+                    }
+                }
+            val presenter =
+                SettingsPresenter(
+                    ports.proxy,
+                    homeService,
+                    ports.preferences,
+                    backgroundScope,
+                    autoLoad = false,
+                )
+
+            assertFalse(presenter.state.value.loaded)
+            assertFalse(presenter.state.value.loading)
+            assertFalse(presenter.state.value.busy)
+            runCurrent()
+            assertEquals(0, ports.proxyLoadCount)
+            assertEquals(0, homeReads)
+            assertFalse(presenter.state.value.loaded)
+
+            presenter.load()
+            assertTrue(presenter.state.value.loading)
+            assertTrue(presenter.state.value.busy)
+            runCurrent()
+
+            assertEquals(1, ports.proxyLoadCount)
+            assertEquals(1, homeReads)
+            assertTrue(presenter.state.value.loaded)
+            assertFalse(presenter.state.value.loading)
+            assertFalse(presenter.state.value.busy)
+            assertEquals("memory-home", presenter.state.value.customSdkmanHome)
+            presenter.close()
+        }
 }

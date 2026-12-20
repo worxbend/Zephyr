@@ -9,7 +9,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -23,11 +22,19 @@ internal class ActivityLedgerController(
     private data class Snapshot(
         val events: List<ActivityEvent> = emptyList(),
         val bufferedWhileLoading: List<ActivityEvent> = emptyList(),
+        val acknowledgedIdsWhileLoading: Set<Long> = emptySet(),
+        val nextActivityId: Long = 1L,
         val loading: Boolean = true,
+        val hydrated: Boolean = false,
+    )
+
+    private data class ReloadMergeOutcome(
+        val mergedEvents: List<ActivityEvent>,
+        val hasUnpersistedBuffered: Boolean,
+        val hasUnpersistedAcks: Boolean,
     )
 
     private val storeMutex = Mutex()
-    private val nextActivityId = MutableStateFlow(1L)
     private val readable = MutableStateFlow(false)
     private val pendingPersistJobs = MutableStateFlow<Set<Job>>(emptySet())
     private val snapshot = MutableStateFlow(Snapshot())
@@ -43,7 +50,13 @@ internal class ActivityLedgerController(
     }
 
     fun endReloadWithoutHydration() {
-        snapshot.update { it.copy(loading = false, bufferedWhileLoading = emptyList()) }
+        snapshot.update {
+            it.copy(
+                loading = false,
+                bufferedWhileLoading = emptyList(),
+                acknowledgedIdsWhileLoading = emptySet(),
+            )
+        }
     }
 
     fun record(
@@ -54,16 +67,16 @@ internal class ActivityLedgerController(
     ): List<ActivityEvent>? {
         val normalized = message.trim().take(MAX_ACTIVITY_MESSAGE_LENGTH)
         if (normalized.isEmpty()) return null
-        val event =
-            ActivityEvent(
-                id = nextActivityId.getAndUpdate { it + 1L },
-                timestampEpochMillis = timestampEpochMillis,
-                severity = severity,
-                message = normalized,
-                action = action,
-            )
         val updated =
             updateSnapshot { current ->
+                val event =
+                    ActivityEvent(
+                        id = current.nextActivityId,
+                        timestampEpochMillis = timestampEpochMillis,
+                        severity = severity,
+                        message = normalized,
+                        action = action,
+                    )
                 val nextEvents = (listOf(event) + current.events).take(MAX_ACTIVITY_EVENTS)
                 val nextBuffered =
                     if (current.loading) {
@@ -71,7 +84,11 @@ internal class ActivityLedgerController(
                     } else {
                         current.bufferedWhileLoading
                     }
-                current.copy(events = nextEvents, bufferedWhileLoading = nextBuffered) to nextEvents
+                current.copy(
+                    events = nextEvents,
+                    bufferedWhileLoading = nextBuffered,
+                    nextActivityId = current.nextActivityId + 1L,
+                ) to nextEvents
             }
         persistAsync()
         return updated
@@ -83,10 +100,7 @@ internal class ActivityLedgerController(
             if (targetId == null) {
                 current to false
             } else {
-                current.copy(
-                    events = current.events.acknowledgeById(targetId),
-                    bufferedWhileLoading = current.bufferedWhileLoading.acknowledgeById(targetId),
-                ) to true
+                current.acknowledgeTarget(targetId) to true
             }
         }
 
@@ -95,47 +109,113 @@ internal class ActivityLedgerController(
             if (current.events.none { it.id == eventId && !it.acknowledged }) {
                 current to false
             } else {
-                current.copy(
-                    events = current.events.acknowledgeById(eventId),
-                    bufferedWhileLoading = current.bufferedWhileLoading.acknowledgeById(eventId),
-                ) to true
+                current.acknowledgeTarget(eventId) to true
             }
         }
 
     internal suspend fun reload(): LoadResult<List<ActivityEvent>> {
         drainPendingJobs()
-        var shouldPersistMerged = false
+        var shouldLaunchPersist = false
         val result =
             storeMutex.withLock {
                 var warning: String? = null
+                var loadSucceeded = false
                 val loaded =
                     runCatchingCancellable { store.load() }
-                        .onSuccess { readable.value = true }
+                        .onSuccess { loadSucceeded = true }
                         .getOrElse { failure ->
-                            readable.value = false
                             ZephyrLogger.warn("Unable to load the activity ledger.", failure)
                             warning = "Activity ledger could not be loaded: ${failureDetail(failure)}"
                             emptyList()
                         }
+                readable.value = loadSucceeded
                 val loadedById = loaded.associateBy(ActivityEvent::id)
-                val (merged, hasUnpersistedBuffered) =
+                val loadedMaxId = loaded.maxOfOrNull(ActivityEvent::id)
+                val mergeOutcome =
                     updateSnapshot { current ->
-                        val mergedEvents = mergeActivityEvents(current.bufferedWhileLoading, loaded)
-                        val unpersisted =
-                            current.bufferedWhileLoading.any { buffered -> loadedById[buffered.id] != buffered }
+                        val ackedIds = current.acknowledgedIdsWhileLoading
+                        val loadedWithAcks =
+                            if (ackedIds.isEmpty()) {
+                                loaded
+                            } else {
+                                loaded.map { event ->
+                                    if (event.id in ackedIds && !event.acknowledged) {
+                                        event.copy(acknowledged = true)
+                                    } else {
+                                        event
+                                    }
+                                }
+                            }
+                        val hasUnpersistedAcks =
+                            loadedWithAcks.indices.any { index ->
+                                loadedWithAcks[index].acknowledged != loaded[index].acknowledged
+                            }
+                        var nextId =
+                            if (loadedMaxId != null) {
+                                maxOf(loadedMaxId + 1L, current.nextActivityId)
+                            } else {
+                                current.nextActivityId
+                            }
+                        val remappedBuffered =
+                            when {
+                                current.bufferedWhileLoading.isEmpty() -> {
+                                    emptyList()
+                                }
+
+                                !current.hydrated && loadedMaxId != null -> {
+                                    current.bufferedWhileLoading
+                                        .sortedBy(ActivityEvent::id)
+                                        .map { event ->
+                                            val assignedId = nextId
+                                            nextId += 1L
+                                            event.copy(id = assignedId)
+                                        }.reversed()
+                                }
+
+                                else -> {
+                                    current.bufferedWhileLoading.map { event ->
+                                        val loadedMatch = loadedById[event.id]
+                                        if (loadedMatch != null && !isSameEventContent(loadedMatch, event)) {
+                                            val assignedId = nextId
+                                            nextId += 1L
+                                            event.copy(id = assignedId)
+                                        } else {
+                                            event
+                                        }
+                                    }
+                                }
+                            }
+                        val mergedEvents = mergeActivityEvents(remappedBuffered, loadedWithAcks)
+                        val loadedWithAcksById = loadedWithAcks.associateBy(ActivityEvent::id)
+                        val hasUnpersistedBuffered =
+                            remappedBuffered.any { buffered -> loadedWithAcksById[buffered.id] != buffered }
+                        val finalNextId =
+                            maxOf(
+                                nextId,
+                                (mergedEvents.maxOfOrNull(ActivityEvent::id) ?: 0L) + 1L,
+                            )
                         current.copy(
                             events = mergedEvents,
                             bufferedWhileLoading = emptyList(),
+                            acknowledgedIdsWhileLoading = emptySet(),
+                            nextActivityId = finalNextId,
                             loading = false,
-                        ) to (mergedEvents to unpersisted)
+                            hydrated = current.hydrated || loadSucceeded,
+                        ) to
+                            ReloadMergeOutcome(
+                                mergedEvents = mergedEvents,
+                                hasUnpersistedBuffered = hasUnpersistedBuffered,
+                                hasUnpersistedAcks = hasUnpersistedAcks,
+                            )
                     }
-                val nextId = (merged.maxOfOrNull(ActivityEvent::id) ?: 0L) + 1L
-                nextActivityId.update { current -> maxOf(current, nextId) }
-                shouldPersistMerged = readable.value && hasUnpersistedBuffered
-                LoadResult(merged, warning)
+                if (loadSucceeded && (mergeOutcome.hasUnpersistedBuffered || mergeOutcome.hasUnpersistedAcks)) {
+                    requestedRevision.update { it + 1L }
+                    shouldLaunchPersist = true
+                }
+                LoadResult(mergeOutcome.mergedEvents, warning)
             }
-        if (shouldPersistMerged) {
-            persistAsync()
+        if (shouldLaunchPersist) {
+            launchPersistJob()
         }
         return result
     }
@@ -143,6 +223,11 @@ internal class ActivityLedgerController(
     fun persistAsync() {
         if (!readable.value) return
         requestedRevision.update { it + 1L }
+        launchPersistJob()
+    }
+
+    private fun launchPersistJob() {
+        if (!readable.value) return
         val job =
             persistScope.launch(start = CoroutineStart.LAZY) {
                 storeMutex.withLock {
@@ -199,6 +284,20 @@ internal class ActivityLedgerController(
         }
     }
 
+    private fun Snapshot.acknowledgeTarget(targetId: Long): Snapshot {
+        val isPreHydrationBuffered = !hydrated && bufferedWhileLoading.any { it.id == targetId }
+        return copy(
+            events = events.acknowledgeById(targetId),
+            bufferedWhileLoading = bufferedWhileLoading.acknowledgeById(targetId),
+            acknowledgedIdsWhileLoading =
+                if (loading && !isPreHydrationBuffered) {
+                    acknowledgedIdsWhileLoading + targetId
+                } else {
+                    acknowledgedIdsWhileLoading
+                },
+        )
+    }
+
     private inline fun <R> updateSnapshot(transform: (Snapshot) -> Pair<Snapshot, R>): R {
         while (true) {
             val current = snapshot.value
@@ -207,6 +306,15 @@ internal class ActivityLedgerController(
         }
     }
 }
+
+private fun isSameEventContent(
+    first: ActivityEvent,
+    second: ActivityEvent,
+): Boolean =
+    first.timestampEpochMillis == second.timestampEpochMillis &&
+        first.severity == second.severity &&
+        first.message == second.message &&
+        first.action == second.action
 
 private fun List<ActivityEvent>.acknowledgeById(eventId: Long): List<ActivityEvent> =
     map { event ->

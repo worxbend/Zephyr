@@ -14,6 +14,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -158,6 +159,92 @@ class PlatformJvmTest {
                     )
                 assertEquals(128, customCapped.toByteArray(StandardCharsets.UTF_8).size)
                 assertEquals("a".repeat(128), customCapped)
+            }
+        }
+
+    @Test
+    fun readGsettingsRejectsNonPositiveTimeoutAndMaxOutputBytes() =
+        runBlocking {
+            for (invalidTimeout in listOf(0L, -1L, -250L)) {
+                val failure =
+                    assertFailsWith<IllegalArgumentException> {
+                        readGsettings(
+                            "org.gnome.desktop.interface",
+                            "color-scheme",
+                            executable = File("/nonexistent/zephyr-gsettings"),
+                            timeoutMillis = invalidTimeout,
+                        )
+                    }
+                assertEquals("Timeout must be positive.", failure.message)
+            }
+            for (invalidLimit in listOf(0, -1, -128)) {
+                assertFailsWith<IllegalArgumentException> {
+                    readGsettings(
+                        "org.gnome.desktop.interface",
+                        "color-scheme",
+                        executable = File("/nonexistent/zephyr-gsettings"),
+                        maxOutputBytes = invalidLimit,
+                    )
+                }
+            }
+        }
+
+    @Test
+    fun readGsettingsTerminatesLingeringDescendantHoldingStdoutOpenWithinDeadline() =
+        runBlocking {
+            val body =
+                "sleep 30 &\n" +
+                    "child_pid=\$!\n" +
+                    "printf '%s' \"\$child_pid\" > \"\$0.child.pid.tmp\" && mv \"\$0.child.pid.tmp\" \"\$0.child.pid\"\n" +
+                    "printf \"'prefer-dark'\\n\"\n" +
+                    "exit 0\n"
+            withExecutable(body) { executable ->
+                val result =
+                    async {
+                        readGsettings(
+                            "org.gnome.desktop.interface",
+                            "color-scheme",
+                            executable = executable.toFile(),
+                            timeoutMillis = 300L,
+                        )
+                    }
+                try {
+                    val childPid = awaitPidFile(Path.of("$executable.child.pid"), 5.seconds)
+                    assertNull(result.await(), "Lingering descendant holding stdout open must time out and return null")
+                    awaitProcessStopped(childPid, 5.seconds)
+                    assertFalse(isProcessAlive(childPid), "Lingering descendant must be forcibly terminated")
+                } finally {
+                    result.cancelAndJoin()
+                }
+            }
+        }
+
+    @Test
+    fun readGsettingsDrainsLargeOutputConcurrentlyWithoutDeadlockAndTerminatesOverflowingProcess() =
+        runBlocking {
+            val body =
+                "printf '%s' \"\$\$\" > \"\$0.pid.tmp\" && mv \"\$0.pid.tmp\" \"\$0.pid\"\n" +
+                    "exec yes a\n"
+            withExecutable(body) { executable ->
+                val result =
+                    async {
+                        readGsettings(
+                            "org.gnome.desktop.interface",
+                            "color-scheme",
+                            executable = executable.toFile(),
+                            timeoutMillis = 5_000L,
+                            maxOutputBytes = 256,
+                        )
+                    }
+                try {
+                    val pid = awaitPidFile(Path.of("$executable.pid"), 5.seconds)
+                    val output = assertNotNull(result.await())
+                    assertEquals(256, output.toByteArray(StandardCharsets.UTF_8).size)
+                    awaitProcessStopped(pid, 5.seconds)
+                    assertFalse(isProcessAlive(pid), "Overflowing process must be terminated once maxOutputBytes is reached")
+                } finally {
+                    result.cancelAndJoin()
+                }
             }
         }
 

@@ -28,7 +28,14 @@ data class OperationStep(
     val status: OperationStepStatus = OperationStepStatus.Pending,
     val outcome: String? = null,
     val completedAtEpochMillis: Long? = null,
-)
+) {
+    init {
+        require(index >= 0) { "Operation step index cannot be negative." }
+        require(completedAtEpochMillis == null || completedAtEpochMillis >= 0) {
+            "Operation step completion timestamp cannot be negative."
+        }
+    }
+}
 
 data class OperationJournalEntry(
     val id: Long,
@@ -41,9 +48,27 @@ data class OperationJournalEntry(
         transaction.commands.mapIndexed { index, command ->
             OperationStep(index = index, command = command)
         },
-)
+) {
+    init {
+        require(id > 0) { "Operation journal entry ID must be positive." }
+        require(startedAtEpochMillis >= 0) { "Operation start timestamp cannot be negative." }
+        require(completedAtEpochMillis == null || completedAtEpochMillis >= startedAtEpochMillis) {
+            "Operation completion timestamp cannot precede start timestamp."
+        }
+        require(steps.map(OperationStep::index) == steps.indices.toList()) {
+            "Operation step indices must be unique, ordered, and contiguous from zero."
+        }
+        require(steps.map(OperationStep::command) == transaction.commands) {
+            "Operation steps must match the expected transaction plan."
+        }
+        require(steps.all { it.completedAtEpochMillis == null || it.completedAtEpochMillis >= startedAtEpochMillis }) {
+            "Operation step completion timestamp cannot precede operation start timestamp."
+        }
+    }
+}
 
 fun OperationJournalEntry.resumableCommands(): List<PlannedSdkmanCommand> {
+    if (status == OperationStatus.Running) return emptyList()
     val unverifiedInstallTargets =
         steps
             .asSequence()

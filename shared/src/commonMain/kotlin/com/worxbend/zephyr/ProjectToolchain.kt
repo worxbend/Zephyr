@@ -4,7 +4,8 @@ import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateInstalledState
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.installedStateByName
-import com.worxbend.zephyr.domain.toInstalledState
+import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
+import com.worxbend.zephyr.domain.isValidSdkmanVersion
 
 internal enum class ProjectTargetStatus(
     val label: String,
@@ -39,25 +40,18 @@ internal fun compareProjectToolchain(
     candidates: List<Candidate>,
 ): List<ProjectTargetDiff> = compareProjectToolchainByState(targets, candidates.installedStateByName())
 
-internal fun compareProjectToolchain(
-    targets: List<InstallTarget>,
-    candidatesByName: Map<String, Candidate>,
-): List<ProjectTargetDiff> =
-    compareProjectToolchainByState(
-        targets,
-        candidatesByName.mapValues { (_, candidate) -> candidate.toInstalledState() },
-    )
-
 internal fun compareProjectToolchainByState(
     targets: List<InstallTarget>,
     installedByName: Map<String, CandidateInstalledState>,
 ): List<ProjectTargetDiff> =
     targets.map { target ->
-        val state = installedByName[target.candidate]
+        val validIdentifiers = isValidSdkmanCandidateName(target.candidate) && isValidSdkmanVersion(target.version)
+        val state = if (validIdentifiers) installedByName[target.candidate] else null
         ProjectTargetDiff(
             target = target,
             status =
                 when {
+                    !validIdentifiers -> ProjectTargetStatus.Install
                     state?.isActiveDefault(target.version) == true -> ProjectTargetStatus.Current
                     state != null && target.version in state.installedVersions -> ProjectTargetStatus.DefaultChange
                     else -> ProjectTargetStatus.Install

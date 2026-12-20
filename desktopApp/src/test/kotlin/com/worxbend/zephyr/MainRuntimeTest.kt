@@ -44,14 +44,20 @@ import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageInventory
 import com.worxbend.zephyr.domain.SupportBundleExportResult
+import com.worxbend.zephyr.logging.registerLogSensitivePathsProvider
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.AppSettingsRepository
 import com.worxbend.zephyr.settings.PortablePreferences
 import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import com.worxbend.zephyr.settings.SettingsCloseResult
+import com.worxbend.zephyr.settings.SettingsFailureReason
+import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.ThemePreference
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -60,7 +66,10 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -130,6 +139,322 @@ class MainRuntimeTest {
         assertEquals("settings runtime", runtime)
         assertTrue(closed.isEmpty())
     }
+
+    @Test
+    fun closeStateMachineSuppressesDuplicateCloseRequestsWhileInProgress() =
+        runBlocking {
+            val enteredClose = CompletableDeferred<Unit>()
+            val finishClose = CompletableDeferred<SettingsCloseResult>()
+            var runtimeCloseCalls = 0
+            var bestEffortCalls = 0
+            var exitCalls = 0
+            val transitions = mutableListOf<DesktopCloseState>()
+            val machine =
+                DesktopCloseStateMachine(
+                    requestRuntimeClose = { retry ->
+                        assertFalse(retry)
+                        runtimeCloseCalls++
+                        enteredClose.complete(Unit)
+                        finishClose.await()
+                    },
+                    closeBestEffort = { bestEffortCalls++ },
+                    exitApplication = { exitCalls++ },
+                    logFailure = { _, _ -> error("Unexpected error log") },
+                    onStateChanged = { transitions += it },
+                )
+
+            val firstAttempt = assertNotNull(machine.requestWindowClose())
+            assertEquals(CloseAttempt(token = 1, retry = false), firstAttempt)
+            assertTrue(machine.state.inProgress)
+            assertNull(machine.state.failure)
+
+            val execution = async { machine.executeAttempt(firstAttempt) }
+            withTimeout(5.seconds) { enteredClose.await() }
+
+            val transitionCountBeforeDuplicates = transitions.size
+            assertNull(machine.requestWindowClose())
+            assertNull(machine.requestRetry())
+            assertNull(machine.requestClose(retry = false))
+            assertEquals(transitionCountBeforeDuplicates, transitions.size)
+            assertEquals(firstAttempt, machine.state.attempt)
+            assertTrue(machine.state.inProgress)
+
+            finishClose.complete(savedCloseResult())
+            assertIs<SettingsCloseResult.Saved>(withTimeout(5.seconds) { execution.await() })
+            assertEquals(1, runtimeCloseCalls)
+            assertEquals(0, bestEffortCalls)
+            assertEquals(1, exitCalls)
+            assertFalse(machine.state.inProgress)
+            assertNull(machine.state.failure)
+        }
+
+    @Test
+    fun closeStateMachineEscalatesRetryAfterFailedTimedOutAndException() =
+        runBlocking {
+            val receivedRetries = mutableListOf<Boolean>()
+            val loggedFailures = mutableListOf<Throwable>()
+            var exitCalls = 0
+            val outcomes =
+                ArrayDeque<() -> SettingsCloseResult>(
+                    listOf(
+                        { failedCloseResult() },
+                        { timedOutCloseResult() },
+                        { throw IllegalStateException("Receipt flush failed") },
+                        { savedCloseResult() },
+                    ),
+                )
+            val machine =
+                DesktopCloseStateMachine(
+                    requestRuntimeClose = { retry ->
+                        receivedRetries += retry
+                        outcomes.removeFirst().invoke()
+                    },
+                    closeBestEffort = { error("Best-effort close must not run on acknowledged or retried close") },
+                    exitApplication = { exitCalls++ },
+                    logFailure = { _, throwable -> loggedFailures += throwable },
+                )
+
+            val firstAttempt = assertNotNull(machine.requestWindowClose())
+            assertEquals(CloseAttempt(token = 1, retry = false), firstAttempt)
+            assertIs<SettingsCloseResult.Failed>(machine.executeAttempt(firstAttempt))
+            assertFalse(machine.state.inProgress)
+            assertEquals("Settings have not been durably saved.", machine.state.failure)
+            assertEquals(0, exitCalls)
+
+            val secondAttempt = assertNotNull(machine.requestWindowClose())
+            assertEquals(CloseAttempt(token = 2, retry = true), secondAttempt)
+            assertNull(machine.state.failure)
+            assertIs<SettingsCloseResult.TimedOut>(machine.executeAttempt(secondAttempt))
+            assertFalse(machine.state.inProgress)
+            assertEquals("Settings shutdown timed out; saving may still be in progress.", machine.state.failure)
+            assertEquals(0, exitCalls)
+
+            val thirdAttempt = assertNotNull(machine.requestRetry())
+            assertEquals(CloseAttempt(token = 3, retry = true), thirdAttempt)
+            assertNull(machine.executeAttempt(thirdAttempt))
+            assertFalse(machine.state.inProgress)
+            assertEquals("Receipt flush failed", machine.state.failure)
+            assertEquals(1, loggedFailures.size)
+            assertEquals(0, exitCalls)
+
+            val fourthAttempt = assertNotNull(machine.requestWindowClose())
+            assertEquals(CloseAttempt(token = 4, retry = true), fourthAttempt)
+            assertIs<SettingsCloseResult.Saved>(machine.executeAttempt(fourthAttempt))
+            assertFalse(machine.state.inProgress)
+            assertNull(machine.state.failure)
+            assertEquals(1, exitCalls)
+            assertEquals(listOf(false, true, true, true), receivedRetries)
+        }
+
+    @Test
+    fun closeStateMachineRedactsSensitiveTextInShutdownExceptionsAndFallsBackWhenBlank() =
+        runBlocking {
+            registerLogSensitivePathsProvider { listOf("custom-secret-sdkman") }
+            try {
+                val failures =
+                    ArrayDeque<Exception>(
+                        listOf(
+                            IllegalStateException(
+                                "Failed saving /home/alice/private/.sdkman/etc/config and custom-secret-sdkman/var/metadata " +
+                                    "via https://alice:super-secret@proxy.example.test:8080/api " +
+                                    "Authorization: Bearer top-secret-token",
+                            ),
+                            IllegalStateException("   \t\n  "),
+                            IllegalStateException(),
+                        ),
+                    )
+                val machine =
+                    DesktopCloseStateMachine(
+                        requestRuntimeClose = { throw failures.removeFirst() },
+                        closeBestEffort = {},
+                        exitApplication = {},
+                        logFailure = { _, _ -> },
+                    )
+
+                val sensitiveAttempt = assertNotNull(machine.requestWindowClose())
+                assertNull(machine.executeAttempt(sensitiveAttempt))
+                val redactedFailure = assertNotNull(machine.state.failure)
+                assertFalse(redactedFailure.contains("alice"), redactedFailure)
+                assertFalse(redactedFailure.contains("super-secret"), redactedFailure)
+                assertFalse(redactedFailure.contains("top-secret-token"), redactedFailure)
+                assertFalse(redactedFailure.contains("custom-secret-sdkman"), redactedFailure)
+                assertFalse(redactedFailure.contains("/home/alice"), redactedFailure)
+                assertTrue(redactedFailure.contains("<redacted-path>"), redactedFailure)
+                assertTrue(redactedFailure.contains("<redacted-credentials>"), redactedFailure)
+
+                val blankAttempt = assertNotNull(machine.requestRetry())
+                assertNull(machine.executeAttempt(blankAttempt))
+                assertEquals("Task shutdown or receipt persistence was not acknowledged.", machine.state.failure)
+
+                val nullMessageAttempt = assertNotNull(machine.requestRetry())
+                assertNull(machine.executeAttempt(nullMessageAttempt))
+                assertEquals("Task shutdown or receipt persistence was not acknowledged.", machine.state.failure)
+
+                assertEquals(
+                    "Task shutdown or receipt persistence was not acknowledged.",
+                    redactShutdownFailureMessage("sensitive") { "   " },
+                )
+            } finally {
+                registerLogSensitivePathsProvider(null)
+            }
+        }
+
+    @Test
+    fun closeStateMachinePropagatesCancellationAndResetsInProgress() =
+        runBlocking {
+            var logged = 0
+            val machine =
+                DesktopCloseStateMachine(
+                    requestRuntimeClose = { throw CancellationException("shutdown coroutine cancelled") },
+                    closeBestEffort = {},
+                    exitApplication = {},
+                    logFailure = { _, _ -> logged++ },
+                )
+
+            val attempt = assertNotNull(machine.requestWindowClose())
+            assertFailsWith<CancellationException> { machine.executeAttempt(attempt) }
+            assertFalse(machine.state.inProgress)
+            assertNull(machine.state.failure)
+            assertEquals(0, logged)
+        }
+
+    @Test
+    fun closeStateMachineForcedExitClosesBestEffortAndExitsWithoutAcknowledgement() =
+        runBlocking {
+            val events = mutableListOf<String>()
+            var runtimeCloseCalls = 0
+            val machine =
+                DesktopCloseStateMachine(
+                    requestRuntimeClose = {
+                        runtimeCloseCalls++
+                        failedCloseResult()
+                    },
+                    closeBestEffort = { events += "closeBestEffort" },
+                    exitApplication = { events += "exitApplication" },
+                    logFailure = { _, _ -> events += "logFailure" },
+                )
+
+            val attempt = assertNotNull(machine.requestWindowClose())
+            assertIs<SettingsCloseResult.Failed>(machine.executeAttempt(attempt))
+            machine.exitWithoutAcknowledgement()
+
+            assertEquals(1, runtimeCloseCalls)
+            assertEquals(listOf("closeBestEffort", "exitApplication"), events)
+
+            val failingEvents = mutableListOf<String>()
+            val failingCloseMachine =
+                DesktopCloseStateMachine(
+                    requestRuntimeClose = { failedCloseResult() },
+                    closeBestEffort = {
+                        failingEvents += "closeBestEffort"
+                        throw IllegalStateException("best-effort close failed")
+                    },
+                    exitApplication = { failingEvents += "exitApplication" },
+                    logFailure = { _, _ -> failingEvents += "logFailure" },
+                )
+
+            failingCloseMachine.exitWithoutAcknowledgement()
+            assertEquals(listOf("closeBestEffort", "logFailure", "exitApplication"), failingEvents)
+        }
+
+    @Test
+    fun shutdownHookIsIdempotentWhenRuntimeIsAlreadyClosed() =
+        runBlocking {
+            var requestCloseCalls = 0
+            var bestEffortCalls = 0
+            runShutdownHook(
+                isClosed = { true },
+                requestClose = {
+                    requestCloseCalls++
+                    savedCloseResult()
+                },
+                closeBestEffort = { bestEffortCalls++ },
+            )
+            assertEquals(0, requestCloseCalls)
+            assertEquals(0, bestEffortCalls)
+
+            val settings = MemorySettingsRepository(AppSettings())
+            val sdkman = MissingSdkmanRepository()
+            val runtime = createRuntime(memoryAdapters(settings, sdkman))
+            try {
+                withTimeout(10.seconds) { sdkman.detected.await() }
+                assertIs<SettingsCloseResult.Saved>(runtime.requestClose())
+                assertTrue(runtime.isClosed)
+
+                runShutdownHook(runtime)
+                assertTrue(runtime.isClosed)
+                assertEquals(emptyList(), unexpectedPortCalls)
+            } finally {
+                if (!runtime.isClosed) runtime.closeBestEffort()
+            }
+        }
+
+    @Test
+    fun shutdownHookDrainsWithinTimeoutAndFallsBackToBestEffortOnFailureTimeoutOrException() {
+        var closedAfterSave = false
+        var bestEffortOnSave = 0
+        runShutdownHook(
+            isClosed = { closedAfterSave },
+            requestClose = {
+                closedAfterSave = true
+                savedCloseResult()
+            },
+            closeBestEffort = { bestEffortOnSave++ },
+            timeoutMillis = 500L,
+        )
+        assertTrue(closedAfterSave)
+        assertEquals(0, bestEffortOnSave)
+
+        var bestEffortOnFailure = 0
+        runShutdownHook(
+            isClosed = { false },
+            requestClose = { failedCloseResult() },
+            closeBestEffort = { bestEffortOnFailure++ },
+            timeoutMillis = 500L,
+        )
+        assertEquals(1, bestEffortOnFailure)
+
+        var bestEffortOnTimeout = 0
+        runShutdownHook(
+            isClosed = { false },
+            requestClose = { awaitCancellation() },
+            closeBestEffort = { bestEffortOnTimeout++ },
+            timeoutMillis = 50L,
+        )
+        assertEquals(1, bestEffortOnTimeout)
+
+        var bestEffortOnException = 0
+        runShutdownHook(
+            isClosed = { false },
+            requestClose = { throw IllegalStateException("quiesce failed") },
+            closeBestEffort = { bestEffortOnException++ },
+            timeoutMillis = 500L,
+        )
+        assertEquals(1, bestEffortOnException)
+
+        val dummyHook = Thread({}, "test-shutdown-hook")
+        assertFalse(registerShutdownHook(dummyHook) { throw IllegalStateException("Shutdown in progress") })
+        unregisterShutdownHook(dummyHook) { throw IllegalStateException("Shutdown in progress") }
+    }
+
+    private fun savedCloseResult(): SettingsCloseResult.Saved = SettingsCloseResult.Saved(revision = 1L)
+
+    private fun failedCloseResult(): SettingsCloseResult.Failed =
+        SettingsCloseResult.Failed(
+            SettingsSaveStatus.Failed(
+                revision = 1L,
+                savedRevision = 0L,
+                reason = SettingsFailureReason.Save,
+            ),
+        )
+
+    private fun timedOutCloseResult(): SettingsCloseResult.TimedOut =
+        SettingsCloseResult.TimedOut(
+            SettingsSaveStatus.Saving(
+                revision = 1L,
+                savedRevision = 0L,
+            ),
+        )
 
     private fun memoryAdapters(
         settings: AppSettingsRepository,

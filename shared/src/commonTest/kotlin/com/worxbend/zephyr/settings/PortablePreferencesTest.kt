@@ -398,8 +398,8 @@ class PortablePreferencesTest {
                         name = "java",
                         displayName = "Java duplicate",
                         kind = CandidateKind.Jdk,
-                        installedVersions = listOf(CandidateVersion("17-tem", true, true, RemoteAvailability.Available)),
-                        defaultVersion = "17-tem",
+                        installedVersions = listOf(CandidateVersion("17-tem", true, false, RemoteAvailability.Available)),
+                        defaultVersion = null,
                         hasLocalOnlyVersions = false,
                         localOnlyVersionCount = 0,
                         localOnlyVersions = emptyList(),
@@ -424,5 +424,82 @@ class PortablePreferencesTest {
             captured,
         )
         assertTrue(ToolchainProfile("Captured", captured).isValid)
+    }
+
+    @Test
+    fun captureActiveDefaultTargetsUnionsDuplicateVersionsAndClearsConflictingDefaults() {
+        val captured =
+            captureActiveDefaultTargets(
+                listOf(
+                    Candidate(
+                        name = "java",
+                        displayName = "Java conflicting 1",
+                        kind = CandidateKind.Jdk,
+                        installedVersions = listOf(CandidateVersion("21-tem", true, true, RemoteAvailability.Available)),
+                        defaultVersion = "21-tem",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "java",
+                        displayName = "Java conflicting 2",
+                        kind = CandidateKind.Jdk,
+                        installedVersions = listOf(CandidateVersion("17-tem", true, true, RemoteAvailability.Available)),
+                        defaultVersion = "17-tem",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "gradle",
+                        displayName = "Gradle default holder",
+                        kind = CandidateKind.Sdk,
+                        installedVersions = listOf(CandidateVersion("8.10", true, false, RemoteAvailability.Available)),
+                        defaultVersion = "8.14",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "gradle",
+                        displayName = "Gradle version holder",
+                        kind = CandidateKind.Sdk,
+                        installedVersions = listOf(CandidateVersion("8.14", true, false, RemoteAvailability.Available)),
+                        defaultVersion = null,
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "kotlin",
+                        displayName = "Kotlin matching 1",
+                        kind = CandidateKind.Sdk,
+                        installedVersions = listOf(CandidateVersion("2.1.0", true, true, RemoteAvailability.Available)),
+                        defaultVersion = "2.1.0",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                    Candidate(
+                        name = "kotlin",
+                        displayName = "Kotlin matching 2",
+                        kind = CandidateKind.Sdk,
+                        installedVersions = listOf(CandidateVersion("2.0.21", true, false, RemoteAvailability.Available)),
+                        defaultVersion = "2.1.0",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    ),
+                ),
+            )
+
+        assertEquals(
+            listOf(
+                InstallTarget("gradle", "8.14"),
+                InstallTarget("kotlin", "2.1.0"),
+            ),
+            captured,
+        )
     }
 }

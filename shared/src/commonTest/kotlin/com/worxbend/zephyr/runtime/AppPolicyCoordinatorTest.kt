@@ -25,13 +25,16 @@ import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -587,6 +590,185 @@ class AppPolicyCoordinatorTest {
             } finally {
                 assertTrue(disabledCoordinator.closeAndJoin())
                 disabledSettings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun localOnlyObservationPolicySkipsSpuriousStartupAndInvalidationUpdatesWhilePreservingOffClearing() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val loadGate = CompletableDeferred<Unit>()
+            var failSaves = false
+            var saveCalls = 0
+            var clockCalls = 0
+            val initial =
+                AppSettings(
+                    cleanupGracePeriod = CleanupGracePeriod.SevenDays,
+                    localOnlyObservations = listOf(LocalOnlyObservation("gradle", "7.6", 1L)),
+                )
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings {
+                            loadGate.await()
+                            return initial
+                        }
+
+                        override suspend fun save(settings: AppSettings) {
+                            saveCalls += 1
+                            if (failSaves) error("disk unavailable")
+                        }
+                    },
+                    dispatcher,
+                )
+            val states = MutableStateFlow<ZephyrUiState>(ready())
+            val coordinator =
+                AppPolicyCoordinator(
+                    states = states,
+                    settings = settings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ) = true
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                    clock = {
+                        clockCalls += 1
+                        100L
+                    },
+                )
+            try {
+                // While settings are still loading, no update or clock read occurs.
+                runCurrent()
+                assertEquals(0, saveCalls)
+                assertEquals(0, clockCalls)
+
+                // Once loaded with empty scan findings and SevenDays grace period, still no spurious update.
+                loadGate.complete(Unit)
+                runCurrent()
+                assertEquals(0, saveCalls)
+                assertEquals(0, clockCalls)
+                assertEquals(initial.localOnlyObservations, settings.state.value.localOnlyObservations)
+
+                // Even when a prior settings save failed (dirty state), scan invalidation (empty findings) must not
+                // issue a spurious settings.update or trigger an unintended save retry.
+                failSaves = true
+                settings.update { it.copy(showSdkmanHome = false) }
+                runCurrent()
+                assertEquals(1, saveCalls)
+
+                val verifiedCandidate =
+                    Candidate(
+                        name = "java",
+                        displayName = "JDK",
+                        kind = CandidateKind.Jdk,
+                        installedVersions = emptyList(),
+                        defaultVersion = null,
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                        remoteEvidence = RemoteEvidenceState.LiveComplete,
+                    )
+                failSaves = false
+                states.value =
+                    ready(
+                        scan =
+                            LocalOnlyScanProgress(
+                                listOf(LocalOnlyCandidateScanProgress("java", LocalOnlyCandidateScanStatus.Completed, verifiedCandidate)),
+                                running = false,
+                            ),
+                    )
+                runCurrent()
+                assertEquals(2, saveCalls)
+                assertEquals(1, clockCalls)
+
+                // Invalidating scan back to empty while SevenDays is active must short-circuit without updating.
+                failSaves = true
+                settings.update { it.copy(showSdkmanHome = true) }
+                runCurrent()
+                assertEquals(3, saveCalls)
+
+                states.value = ready(scan = null)
+                runCurrent()
+                assertEquals(3, saveCalls)
+                assertEquals(1, clockCalls)
+
+                // Transitioning SevenDays -> Off with empty findings MUST still clear persisted observations.
+                failSaves = false
+                settings.update { it.copy(cleanupGracePeriod = CleanupGracePeriod.Off) }
+                runCurrent()
+                assertTrue(
+                    settings.state.value.localOnlyObservations
+                        .isEmpty(),
+                )
+            } finally {
+                assertTrue(coordinator.closeAndJoin())
+                settings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun closeAndJoinRespectsNonPositiveTimeoutsForActiveAndCompletedCoordinators() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    MemorySettings(AppSettings(operationNotificationPolicy = OperationNotificationPolicy.AllCompletions)),
+                    dispatcher,
+                )
+            val states = MutableStateFlow<ZephyrUiState>(ready())
+            val notifyStarted = CompletableDeferred<Unit>()
+            val notifyGate = CompletableDeferred<Unit>()
+            val coordinator =
+                AppPolicyCoordinator(
+                    states = states,
+                    settings = settings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ) = true
+
+                            override suspend fun showAsync(
+                                title: String,
+                                message: String,
+                            ): Boolean {
+                                withContext(NonCancellable) {
+                                    notifyStarted.complete(Unit)
+                                    notifyGate.await()
+                                }
+                                return true
+                            }
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                )
+            try {
+                runCurrent()
+                states.value = ready(listOf(entry(1)))
+                runCurrent()
+                notifyStarted.await()
+
+                // Active non-cancellable notification keeps root Job incomplete -> non-positive timeout returns false.
+                assertFalse(coordinator.closeAndJoin(timeoutMillis = 0L))
+                assertFalse(coordinator.closeAndJoin(timeoutMillis = -10L))
+
+                notifyGate.complete(Unit)
+                runCurrent()
+                assertTrue(coordinator.closeAndJoin())
+
+                // Already completed root Job returns true even for non-positive timeouts.
+                assertTrue(coordinator.closeAndJoin(timeoutMillis = 0L))
+                assertTrue(coordinator.closeAndJoin(timeoutMillis = -1L))
+            } finally {
+                notifyGate.complete(Unit)
+                settings.close()
                 runCurrent()
             }
         }

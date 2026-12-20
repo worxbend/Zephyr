@@ -10,6 +10,7 @@ import java.io.File
 internal class JvmDesktopNotificationService(
     private val executable: File = File("/usr/bin/notify-send"),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val processStarter: (ProcessBuilder) -> Unit = { it.start() },
 ) : DesktopNotificationService {
     override suspend fun showAsync(
         title: String,
@@ -22,16 +23,18 @@ internal class JvmDesktopNotificationService(
     ): Boolean {
         if (!executable.canExecute()) return false
         return try {
-            ProcessBuilder(
-                executable.absolutePath,
-                "--app-name=Zephyr",
-                "--icon=dialog-information",
-                "--",
-                title,
-                message,
-            ).redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start()
+            val process =
+                ProcessBuilder(
+                    executable.absolutePath,
+                    "--app-name=Zephyr",
+                    "--icon=dialog-information",
+                    "--",
+                    title,
+                    message,
+                ).redirectInput(ProcessBuilder.Redirect.from(File(NULL_DEVICE)))
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+            processStarter(process)
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -39,6 +42,10 @@ internal class JvmDesktopNotificationService(
             ZephyrLogger.warn("Unable to show desktop notification.", failure)
             false
         }
+    }
+
+    private companion object {
+        const val NULL_DEVICE = "/dev/null"
     }
 }
 

@@ -103,7 +103,18 @@ internal fun renderActivityLedger(
     buildString {
         appendLine("$ACTIVITY_LEDGER_MAGIC\t$ACTIVITY_LEDGER_VERSION")
         val redactor = SensitiveTextRedactor(sensitivePaths)
+        val seenIds = HashSet<Long>(events.size)
         events.forEach { event ->
+            require(event.id >= 0) { "Activity event id must be non-negative." }
+            require(seenIds.add(event.id)) { "Duplicate activity event id." }
+            require(event.timestampEpochMillis >= 0) { "Activity event timestamp must be non-negative." }
+            val message =
+                redactor
+                    .redact(event.message)
+                    .trim()
+                    .take(MAX_PERSISTED_ACTIVITY_MESSAGE_LENGTH)
+                    .trimEnd()
+            require(message.isNotEmpty()) { "Activity event message must not be blank." }
             appendLine(
                 listOf(
                     event.id.toString(),
@@ -111,22 +122,25 @@ internal fun renderActivityLedger(
                     event.severity.name,
                     event.acknowledged.toString(),
                     event.action?.name.orEmpty(),
-                    encodeActivityField(redactor.redact(event.message).take(MAX_PERSISTED_ACTIVITY_MESSAGE_LENGTH)),
+                    encodeActivityField(message),
                 ).joinToString("\t"),
             )
         }
     }
 
 internal fun parseActivityLedger(content: String): List<ActivityEvent> {
-    val lines = content.lineSequence().filter(String::isNotBlank).toList()
+    require(content.endsWith('\n')) { "Truncated activity-center ledger." }
+    val lines = content.dropLast(1).split('\n')
     require(lines.firstOrNull() == "$ACTIVITY_LEDGER_MAGIC\t$ACTIVITY_LEDGER_VERSION") {
         "Unsupported activity-center ledger."
     }
+    val seenIds = HashSet<Long>(lines.size - 1)
     return lines.drop(1).map { line ->
         val fields = line.split('\t')
         require(fields.size == 6) { "Malformed activity-center ledger row." }
         val id = fields[0].toLongOrNull()
         require(id != null && id >= 0) { "Malformed activity event id." }
+        require(seenIds.add(id)) { "Duplicate activity event id." }
         val timestamp = fields[1].toLongOrNull()
         require(timestamp != null && timestamp >= 0) { "Malformed activity event timestamp." }
         val severity = ActivitySeverity.valueOf(fields[2])
@@ -149,6 +163,7 @@ private fun encodeActivityField(value: String): String = ACTIVITY_FIELD_ENCODER.
 
 private fun decodeActivityField(value: String): String {
     val bytes = ACTIVITY_FIELD_DECODER.decode(value)
+    require(ACTIVITY_FIELD_ENCODER.encodeToString(bytes) == value) { "Noncanonical activity field encoding." }
     return try {
         StandardCharsets.UTF_8
             .newDecoder()

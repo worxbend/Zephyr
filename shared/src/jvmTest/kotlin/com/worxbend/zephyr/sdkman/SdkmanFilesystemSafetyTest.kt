@@ -344,4 +344,85 @@ class SdkmanFilesystemSafetyTest {
             FileSystem.SYSTEM.deleteRecursively(root.toString().toPath())
         }
     }
+
+    @Test
+    fun deleteDirectoryNoFollowRemovesNestedZeroReadOnlyAndExecOnlyDirectoriesWithoutFollowingSymlinks() {
+        val root = sdkmanTestDirectory("sdkman-delete-chmod-")
+        try {
+            val manager = SdkmanFilesystemManager()
+            val outside = root.resolve("outside-preserved")
+            Files.createDirectories(outside)
+            Files.writeString(outside.resolve("keep.txt"), "must-survive")
+
+            val target = root.resolve("locked-tree")
+            val dir0000 = target.resolve("mode-0000")
+            val dir0400 = dir0000.resolve("mode-0400")
+            val dir0100 = dir0400.resolve("mode-0100")
+            Files.createDirectories(dir0100)
+            Files.writeString(dir0100.resolve("locked.bin"), "secret-bytes")
+            Files.createSymbolicLink(dir0000.resolve("ext-link-0"), outside)
+            Files.createSymbolicLink(dir0400.resolve("ext-link-4"), outside)
+            Files.createSymbolicLink(dir0100.resolve("ext-link-1"), outside)
+
+            // Apply restrictive POSIX modes bottom-up: 0100 (execute-only), 0400 (read-only), 0000 (no permissions)
+            runCatching {
+                Files.setPosixFilePermissions(dir0100.resolve("locked.bin"), PosixFilePermissions.fromString("---------"))
+                Files.setPosixFilePermissions(dir0100, PosixFilePermissions.fromString("--x------"))
+                Files.setPosixFilePermissions(dir0400, PosixFilePermissions.fromString("r--------"))
+                Files.setPosixFilePermissions(dir0000, PosixFilePermissions.fromString("---------"))
+                Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("---------"))
+            }
+
+            manager.deleteDirectoryNoFollow(target)
+
+            assertFalse(Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+            assertEquals("must-survive", Files.readString(outside.resolve("keep.txt")))
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
+
+    @Test
+    fun uninstallVersionGuardsAgainstAliasedCurrentSymlinkWithDifferentLeafName() {
+        val root = sdkmanTestDirectory("sdkman-aliased-current-")
+        try {
+            val manager = SdkmanFilesystemManager()
+            val home = root.resolve("sdkman")
+            manager.bootstrapStandaloneHome(home, SdkmanPlatform.LinuxX64)
+
+            val candidateDir = home.resolve("candidates/gradle")
+            val versionDir = candidateDir.resolve("8.0")
+            Files.createDirectories(versionDir)
+
+            // Intermediate symlink with a completely different leaf name pointing to versionDir
+            val aliasLink = candidateDir.resolve("lts-alias")
+            Files.createSymbolicLink(aliasLink, Path.of("8.0"))
+            val currentLink = candidateDir.resolve("current")
+            Files.createSymbolicLink(currentLink, Path.of("lts-alias"))
+
+            // Uninstall without removeCurrentIfPointingToVersion must refuse to remove active version
+            assertFailsWith<IOException> {
+                manager.uninstallVersion(home, "gradle", "8.0", removeCurrentIfPointingToVersion = false)
+            }
+            assertTrue(Files.isDirectory(versionDir, LinkOption.NOFOLLOW_LINKS))
+            assertTrue(Files.isSymbolicLink(currentLink))
+
+            // External intermediate symlink with different leaf name pointing to versionDir also guarded
+            val externalAlias = root.resolve("different-leaf")
+            Files.createSymbolicLink(externalAlias, versionDir)
+            Files.delete(currentLink)
+            Files.createSymbolicLink(currentLink, externalAlias)
+            assertFailsWith<IOException> {
+                manager.uninstallVersion(home, "gradle", "8.0", removeCurrentIfPointingToVersion = false)
+            }
+            assertTrue(Files.isDirectory(versionDir, LinkOption.NOFOLLOW_LINKS))
+
+            // With removeCurrentIfPointingToVersion = true, current is unlinked and version is removed cleanly
+            manager.uninstallVersion(home, "gradle", "8.0", removeCurrentIfPointingToVersion = true)
+            assertFalse(Files.exists(versionDir, LinkOption.NOFOLLOW_LINKS))
+            assertFalse(Files.exists(currentLink, LinkOption.NOFOLLOW_LINKS))
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
 }

@@ -1,11 +1,14 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.logging.invalidateLogRedactor
 import com.worxbend.zephyr.sdkman.validateNativeSdkmanHome
 import com.worxbend.zephyr.storage.restoreKeyAfterFailure
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
@@ -22,11 +25,14 @@ interface DesktopSdkmanHomeConfigurationService :
 
 internal class JvmSdkmanHomeConfigurationService(
     private val preferences: Preferences = Preferences.userNodeForPackage(JvmSdkmanHomeConfigurationService::class.java),
-    private val chooseDirectory: () -> Path? = ::chooseSdkmanDirectory,
+    private val lock: Mutex = Mutex(),
+    private val chooseDirectory: () -> Path? = { chooseSdkmanDirectory() },
 ) : DesktopSdkmanHomeConfigurationService {
     override suspend fun configuredPath(): String? =
         withContext(Dispatchers.IO) {
-            configuredHome()?.toString()
+            lock.withLock {
+                configuredHome()?.toString()
+            }
         }
 
     override suspend fun chooseAndSave(): SdkmanHomeSelectionResult? =
@@ -34,33 +40,50 @@ internal class JvmSdkmanHomeConfigurationService(
             val selected = chooseDirectory()?.toAbsolutePath()?.normalize()
             currentCoroutineContext().ensureActive()
             if (selected == null) return@withContext null
+            val serialized = selected.toString()
+            if (serialized.containsControlCharacters()) {
+                return@withContext SdkmanHomeSelectionResult(
+                    false,
+                    message = "SDKMAN home path cannot contain control characters.",
+                )
+            }
+            if (serialized.length > Preferences.MAX_VALUE_LENGTH) {
+                return@withContext SdkmanHomeSelectionResult(
+                    false,
+                    message = "SDKMAN home path exceeds the supported storage limit.",
+                )
+            }
             validateSdkmanHome(selected)?.let {
                 return@withContext SdkmanHomeSelectionResult(false, message = it)
             }
-            val previous = preferences.get(HOME_KEY, null)
-            preferences.put(HOME_KEY, selected.toString())
-            try {
-                preferences.flush()
-            } catch (primaryFailure: Throwable) {
-                preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
-                throw primaryFailure
+            lock.withLock {
+                val previous = preferences.get(HOME_KEY, null)
+                preferences.put(HOME_KEY, serialized)
+                try {
+                    preferences.flush()
+                } catch (primaryFailure: Throwable) {
+                    preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
+                    throw primaryFailure
+                }
+                invalidateLogRedactor()
+                SdkmanHomeSelectionResult(true, serialized, "Custom SDKMAN home saved. Restart Zephyr to apply it.")
             }
-            invalidateLogRedactor()
-            SdkmanHomeSelectionResult(true, selected.toString(), "Custom SDKMAN home saved. Restart Zephyr to apply it.")
         }
 
     override suspend fun clear(): SdkmanHomeSelectionResult =
         withContext(Dispatchers.IO) {
-            val previous = preferences.get(HOME_KEY, null)
-            preferences.remove(HOME_KEY)
-            try {
-                preferences.flush()
-            } catch (primaryFailure: Throwable) {
-                preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
-                throw primaryFailure
+            lock.withLock {
+                val previous = preferences.get(HOME_KEY, null)
+                preferences.remove(HOME_KEY)
+                try {
+                    preferences.flush()
+                } catch (primaryFailure: Throwable) {
+                    preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
+                    throw primaryFailure
+                }
+                invalidateLogRedactor()
+                SdkmanHomeSelectionResult(true, message = "Custom SDKMAN home cleared. Restart Zephyr to use automatic discovery.")
             }
-            invalidateLogRedactor()
-            SdkmanHomeSelectionResult(true, message = "Custom SDKMAN home cleared. Restart Zephyr to use automatic discovery.")
         }
 
     override fun resolveHome(): Path =
@@ -90,24 +113,28 @@ internal class JvmSdkmanHomeConfigurationService(
     }
 }
 
-private fun parseAbsolutePathOrNull(raw: String): Path? =
-    try {
+private fun parseAbsolutePathOrNull(raw: String): Path? {
+    if (raw.containsControlCharacters()) return null
+    return try {
         Path.of(raw).takeIf(Path::isAbsolute)?.normalize()
     } catch (_: InvalidPathException) {
         null
     }
+}
 
 internal fun validateSdkmanHome(path: Path): String? = validateNativeSdkmanHome(path)
 
-private fun chooseSdkmanDirectory(): Path? =
+internal fun sdkmanDirectoryChooser(): JFileChooser =
+    JFileChooser().apply {
+        dialogTitle = "Choose SDKMAN home"
+        fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
+        isAcceptAllFileFilterUsed = false
+        isFileHidingEnabled = false
+    }
+
+internal fun chooseSdkmanDirectory(chooserFactory: () -> JFileChooser = ::sdkmanDirectoryChooser): Path? =
     onDocumentEdt {
-        val chooser =
-            JFileChooser().apply {
-                dialogTitle = "Choose SDKMAN home"
-                fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
-                isAcceptAllFileFilterUsed = false
-            }
-        if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) chooser.selectedFile.toPath() else null
+        choosePathFromDialog(chooserFactory()) { it.showOpenDialog(null) }
     }
 
 fun createDesktopSdkmanHomeConfigurationService(): DesktopSdkmanHomeConfigurationService = JvmSdkmanHomeConfigurationService()

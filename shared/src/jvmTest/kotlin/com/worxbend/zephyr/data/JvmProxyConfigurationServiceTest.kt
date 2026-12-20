@@ -640,6 +640,118 @@ class JvmProxyConfigurationServiceTest {
             assertEquals("clear persist cancelled", clearPersistFailure.message)
         }
 
+    @Test
+    fun clearPasswordPersistsPartialProgressAndUnbindsDeletedActiveSecretWhenObsoleteCleanupFails() =
+        runBlocking {
+            val preferences = InMemoryPreferences()
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(preferences, secrets)
+
+            val first = ProxyConfiguration(true, "old.example.com", 8080, "fixture-user")
+            assertTrue(service.save(first, "synthetic-old").success)
+            val obsoleteBinding = secrets.values.keys.single()
+
+            // Leave obsoleteBinding stuck in pendingCleanup while binding a new active secret.
+            secrets.clearDoesNothingFor += obsoleteBinding
+            val second = ProxyConfiguration(true, "new.example.com", 8080, "fixture-user")
+            val saveResult = service.save(second, "synthetic-new")
+            assertFalse(saveResult.success)
+            assertTrue(saveResult.settingsSaved)
+            assertTrue(saveResult.recoveryRequired)
+            assertEquals(2, secrets.values.size)
+
+            // clearPassword deletes the active secret, while obsoleteBinding still cannot be verified deleted.
+            val clearResult = service.clearPassword()
+            assertFalse(clearResult.success)
+            assertTrue(clearResult.recoveryRequired)
+            assertEquals(setOf(obsoleteBinding), secrets.values.keys)
+
+            // Active secret must be unbound in persisted state so environment creation does NOT fail closed.
+            val reloaded = JvmProxyConfigurationService(preferences, secrets)
+            val loaded = reloaded.load()
+            assertFalse(loaded.hasStoredPassword)
+            assertTrue(loaded.pendingCredentialCleanup)
+            val env = reloaded.environmentAsync()
+            assertEquals("http://fixture-user@new.example.com:8080", env["HTTPS_PROXY"])
+            assertEquals(env, reloaded.environment())
+
+            // Once the obsolete binding can be deleted, retry completes cleanly.
+            secrets.clearDoesNothingFor.clear()
+            assertTrue(reloaded.clearPassword().success)
+            assertTrue(secrets.values.isEmpty())
+            assertFalse(reloaded.load().pendingCredentialCleanup)
+        }
+
+    @Test
+    fun clearPasswordPersistsPartialProgressWhenObsoleteCleanupSucceedsButActiveDeletionFails() =
+        runBlocking {
+            val preferences = InMemoryPreferences()
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(preferences, secrets)
+
+            val first = ProxyConfiguration(true, "old.example.com", 8080, "fixture-user")
+            assertTrue(service.save(first, "synthetic-old").success)
+            val obsoleteBinding = secrets.values.keys.single()
+
+            secrets.clearDoesNothingFor += obsoleteBinding
+            val second = ProxyConfiguration(true, "new.example.com", 8080, "fixture-user")
+            assertFalse(service.save(second, "synthetic-new").success)
+            val activeBinding = secrets.values.keys.single { it != obsoleteBinding }
+
+            // Now allow obsoleteBinding to be deleted, while activeBinding fails deletion.
+            secrets.clearDoesNothingFor.clear()
+            secrets.clearDoesNothingFor += activeBinding
+
+            val clearResult = service.clearPassword()
+            assertFalse(clearResult.success)
+            assertTrue(clearResult.recoveryRequired)
+            assertEquals(setOf(activeBinding), secrets.values.keys)
+
+            // Persisted snapshot must have pruned obsoleteBinding while preserving activeBinding.
+            val reloaded = JvmProxyConfigurationService(preferences, secrets)
+            val loaded = reloaded.load()
+            assertTrue(loaded.hasStoredPassword)
+            assertFalse(loaded.pendingCredentialCleanup)
+            assertEquals("http://fixture-user:synthetic-new@new.example.com:8080", reloaded.environmentAsync()["HTTPS_PROXY"])
+        }
+
+    @Test
+    fun savePersistsPartialPendingCleanupProgressWhileStillReportingRecoveryRequired() =
+        runBlocking {
+            val preferences = InMemoryPreferences()
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(preferences, secrets)
+
+            // Save #1 creates binding1.
+            assertTrue(service.save(ProxyConfiguration(true, "first.example.com", 8080, "fixture-user"), "synthetic-1").success)
+            val binding1 = secrets.values.keys.single()
+
+            // Save #2 fails to delete binding1, leaving [binding1] in pendingCleanup and binding2 active.
+            secrets.clearDoesNothingFor += binding1
+            val secondSave = service.save(ProxyConfiguration(true, "second.example.com", 8080, "fixture-user"), "synthetic-2")
+            assertFalse(secondSave.success)
+            assertTrue(secondSave.settingsSaved)
+            assertTrue(secondSave.recoveryRequired)
+            val binding2 = secrets.values.keys.single { it != binding1 }
+
+            // Save #3 makes binding2 obsolete too: pendingCleanup has [binding1, binding2].
+            // binding2 deletes cleanly while binding1 still fails -> partial progress must be persisted.
+            val thirdSave = service.save(ProxyConfiguration(true, "third.example.com", 8080, "fixture-user"), null)
+            assertFalse(thirdSave.success)
+            assertTrue(thirdSave.settingsSaved)
+            assertTrue(thirdSave.recoveryRequired)
+            assertEquals(setOf(binding1), secrets.values.keys)
+
+            // Reload and retry clearPassword: only binding1 should remain in persisted pendingCleanup (never binding2).
+            secrets.clearDoesNothingFor.clear()
+            secrets.readBindings.clear()
+            val reloaded = JvmProxyConfigurationService(preferences, secrets)
+            assertTrue(reloaded.clearPassword().success)
+            assertTrue(binding1 in secrets.readBindings)
+            assertFalse(binding2 in secrets.readBindings, "Already-deleted binding2 must be pruned from persisted pendingCleanup")
+            assertFalse(reloaded.load().pendingCredentialCleanup)
+        }
+
     /** Writes a version-1 snapshot directly, e.g. one saved before blank-username passwords were rejected. */
     private fun encodedSnapshot(
         host: String,
@@ -681,6 +793,7 @@ class JvmProxyConfigurationServiceTest {
         val values = mutableMapOf<ProxyCredentialBinding, String>()
         var lookupOverride: ProxySecretLookup? = null
         var clearDoesNothing = false
+        val clearDoesNothingFor = mutableSetOf<ProxyCredentialBinding>()
         var clearError: Throwable? = null
         var writeAppliedButFailed = false
         var writeGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
@@ -688,9 +801,11 @@ class JvmProxyConfigurationServiceTest {
         var readGate: CompletableDeferred<Unit>? = null
         val readEntered = CompletableDeferred<Unit>()
         var reads = 0
+        val readBindings = mutableListOf<ProxyCredentialBinding>()
 
         override suspend fun read(binding: ProxyCredentialBinding): ProxySecretLookup {
             reads++
+            readBindings += binding
             readGate?.let {
                 readEntered.complete(Unit)
                 it.await()
@@ -713,7 +828,7 @@ class JvmProxyConfigurationServiceTest {
 
         override suspend fun clear(binding: ProxyCredentialBinding): ProxySecretMutation {
             clearError?.let { throw it }
-            if (!clearDoesNothing) values.remove(binding)
+            if (!clearDoesNothing && binding !in clearDoesNothingFor) values.remove(binding)
             return ProxySecretMutation.Succeeded
         }
     }

@@ -1,6 +1,7 @@
 package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
@@ -8,9 +9,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -495,234 +499,252 @@ internal fun UpdateCenterScreen(
             ReleaseNotesLaunchController(browserLauncher, coroutineScope)
         }
 
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
-    ) {
-        ZephyrRecordLayout(
-            modifier = Modifier.fillMaxWidth(),
-            content = {
-                PageTitle(
-                    "Update Center",
-                    "Stable SDKMAN targets that still need installation or default activation.",
-                )
-            },
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val progressMaxHeight = maxHeight * 0.28f
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(metrics.spacing * 2),
         ) {
-            ZephyrToolbarButton(
-                label = "Refresh metadata",
-                onClick = { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) },
-                enabled = !state.isRefreshing && !state.isCatalogLoading,
-            )
-        }
-        releaseNotesController.statusMessage?.let {
-            Text(
-                it,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
-        when {
-            state.isCatalogLoading -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ZephyrProgressIndicator()
-                    Text("Loading SDKMAN update metadata…")
-                }
-            }
-
-            state.catalog.isEmpty() -> {
-                EmptyState(
-                    "Update metadata unavailable",
-                    "Load the SDKMAN catalog to check installed candidates for stable updates.",
-                    "Refresh metadata",
-                ) {
-                    viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
-                }
-            }
-
-            updates.isEmpty() -> {
-                EmptyState(
-                    "Toolchain is current",
-                    "Every installed candidate with a stable catalog target has that version installed and active as the SDKMAN default.",
-                    "Browse SDKs",
-                ) {
-                    viewModel.navigate(ZephyrRoute.BrowseSdks)
-                }
-            }
-
-            else -> {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ZephyrToolbarButton(
-                        label = if (effectiveSelected.size == updateIdSet.size) "Clear selection" else "Select all",
-                        onClick = {
-                            selected = if (effectiveSelected.size == updateIdSet.size) emptySet() else updateIdSet
-                        },
+            ZephyrRecordLayout(
+                modifier = Modifier.fillMaxWidth(),
+                content = {
+                    PageTitle(
+                        "Update Center",
+                        "Stable SDKMAN targets that still need installation or default activation.",
                     )
-                    Text(
-                        "${effectiveSelected.size} selected • " +
-                            "$missingCount install(s) • " +
-                            "$activationCount activation(s)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    ZephyrToolbarButton(
-                        label = "Review selected (${effectiveSelected.size})",
-                        onClick = {
-                            val targets =
-                                updates
-                                    .filter { "${it.candidate}:${it.targetVersion}" in effectiveSelected }
-                                    .map {
-                                        UpdateActivationTarget(
-                                            it.candidate,
-                                            it.targetVersion,
-                                            requiresInstall = it.state == StableTargetState.Missing,
-                                        )
-                                    }
-                            if (targets.isNotEmpty()) {
-                                viewModel.requestTransaction(SdkmanTransaction.UpdateActivation(targets))
-                            }
-                        },
-                        enabled = effectiveSelected.isNotEmpty(),
-                    )
-                }
-                ZephyrLazyScrollPane(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    spacing = metrics.spacing,
+                },
+            ) {
+                ZephyrToolbarButton(
+                    label = "Refresh metadata",
+                    onClick = { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) },
+                    enabled = !state.isRefreshing && !state.isCatalogLoading,
+                )
+            }
+            releaseNotesController.statusMessage?.let {
+                Text(
+                    it,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (state.updateActivationProgress.isNotEmpty()) {
+                ZephyrPanel(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
-                    if (state.updateActivationProgress.isNotEmpty()) {
-                        item(key = "update-progress", contentType = "update-progress") {
-                            ZephyrPanel(Modifier.fillMaxWidth()) {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                                ) {
-                                    PanelHeading("Update progress", "Sequential install and activation results")
-                                    state.updateActivationProgress.forEach { item ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        PanelHeading("Update progress", "Sequential install and activation results")
+                        Column(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = progressMaxHeight)
+                                    .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            state.updateActivationProgress.forEach { item ->
+                                ZephyrRecordLayout(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    content = {
+                                        FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            itemVerticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Badge(item.status.label, batchStatusTone(item.status))
-                                            Text(
-                                                "${item.command.action.label}: ${item.command.candidate} ${item.command.version}",
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            item.outcome?.let {
-                                                Text(
-                                                    it,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
+                                            Text("${item.command.action.label}: ${item.command.candidate} ${item.command.version}")
                                         }
+                                    },
+                                ) {
+                                    item.outcome?.let {
+                                        Text(
+                                            it,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                 }
                             }
                         }
                     }
-                    groupedUpdates.forEach { (kind, group) ->
-                        item(key = "header:${kind.name}", contentType = "update-section-header") {
-                            ZephyrSectionHeading(if (kind == CandidateKind.Jdk) "JDK updates" else "SDK updates")
-                        }
-                        items(
-                            items = group,
-                            key = { "${it.candidate}:${it.targetVersion}" },
-                            contentType = { "update-row" },
-                        ) { update ->
-                            val id = "${update.candidate}:${update.targetVersion}"
-                            ZephyrPanel(Modifier.fillMaxWidth()) {
-                                ZephyrRecordLayout(
-                                    modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
-                                    content = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        ) {
-                                            Checkbox(
-                                                checked = id in effectiveSelected,
-                                                onCheckedChange = { checked ->
-                                                    selected = if (checked) effectiveSelected + id else effectiveSelected - id
-                                                },
-                                                modifier =
-                                                    Modifier.semantics {
-                                                        contentDescription = "Select ${update.displayName} ${update.targetVersion}"
-                                                    },
+                }
+            }
+
+            when {
+                state.isCatalogLoading -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ZephyrProgressIndicator()
+                        Text("Loading SDKMAN update metadata…")
+                    }
+                }
+
+                state.catalog.isEmpty() -> {
+                    EmptyState(
+                        "Update metadata unavailable",
+                        "Load the SDKMAN catalog to check installed candidates for stable updates.",
+                        "Refresh metadata",
+                    ) {
+                        viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
+                    }
+                }
+
+                updates.isEmpty() -> {
+                    EmptyState(
+                        "Toolchain is current",
+                        "Every installed candidate with a stable catalog target has that version installed and active as the SDKMAN default.",
+                        "Browse SDKs",
+                    ) {
+                        viewModel.navigate(ZephyrRoute.BrowseSdks)
+                    }
+                }
+
+                else -> {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ZephyrToolbarButton(
+                            label = if (effectiveSelected.size == updateIdSet.size) "Clear selection" else "Select all",
+                            onClick = {
+                                selected = if (effectiveSelected.size == updateIdSet.size) emptySet() else updateIdSet
+                            },
+                        )
+                        Text(
+                            "${effectiveSelected.size} selected • " +
+                                "$missingCount install(s) • " +
+                                "$activationCount activation(s)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        ZephyrToolbarButton(
+                            label = "Review selected (${effectiveSelected.size})",
+                            onClick = {
+                                val targets =
+                                    updates
+                                        .filter { "${it.candidate}:${it.targetVersion}" in effectiveSelected }
+                                        .map {
+                                            UpdateActivationTarget(
+                                                it.candidate,
+                                                it.targetVersion,
+                                                requiresInstall = it.state == StableTargetState.Missing,
                                             )
-                                            CandidateIcon(update.kind)
-                                            Column(
-                                                modifier = Modifier.weight(1f),
-                                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                        }
+                                if (targets.isNotEmpty()) {
+                                    viewModel.requestTransaction(SdkmanTransaction.UpdateActivation(targets))
+                                }
+                            },
+                            enabled = effectiveSelected.isNotEmpty(),
+                        )
+                    }
+                    ZephyrLazyScrollPane(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        spacing = metrics.spacing,
+                    ) {
+                        groupedUpdates.forEach { (kind, group) ->
+                            item(key = "header:${kind.name}", contentType = "update-section-header") {
+                                ZephyrSectionHeading(if (kind == CandidateKind.Jdk) "JDK updates" else "SDK updates")
+                            }
+                            items(
+                                items = group,
+                                key = { "${it.candidate}:${it.targetVersion}" },
+                                contentType = { "update-row" },
+                            ) { update ->
+                                val id = "${update.candidate}:${update.targetVersion}"
+                                ZephyrPanel(Modifier.fillMaxWidth()) {
+                                    ZephyrRecordLayout(
+                                        modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
+                                        content = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                                             ) {
-                                                Text(update.displayName, fontWeight = FontWeight.SemiBold)
-                                                Text(
-                                                    "${update.currentVersion ?: "No default"} → ${update.targetVersion}",
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                )
-                                                FlowRow(
-                                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                                                ) {
-                                                    Badge("SDKMAN key: ${update.candidate}")
-                                                    Badge("Stable target", BadgeTone.Success)
-                                                    Badge(
-                                                        update.state.label,
-                                                        if (update.state == StableTargetState.Missing) {
-                                                            BadgeTone.Warning
-                                                        } else {
-                                                            BadgeTone.Primary
+                                                Checkbox(
+                                                    checked = id in effectiveSelected,
+                                                    onCheckedChange = { checked ->
+                                                        selected = if (checked) effectiveSelected + id else effectiveSelected - id
+                                                    },
+                                                    modifier =
+                                                        Modifier.semantics {
+                                                            contentDescription = "Select ${update.displayName} ${update.targetVersion}"
                                                         },
+                                                )
+                                                CandidateIcon(update.kind)
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                                ) {
+                                                    Text(update.displayName, fontWeight = FontWeight.SemiBold)
+                                                    Text(
+                                                        "${update.currentVersion ?: "No default"} → ${update.targetVersion}",
+                                                        style = MaterialTheme.typography.bodyMedium,
                                                     )
+                                                    FlowRow(
+                                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                                                    ) {
+                                                        Badge("SDKMAN key: ${update.candidate}")
+                                                        Badge("Stable target", BadgeTone.Success)
+                                                        Badge(
+                                                            update.state.label,
+                                                            if (update.state == StableTargetState.Missing) {
+                                                                BadgeTone.Warning
+                                                            } else {
+                                                                BadgeTone.Primary
+                                                            },
+                                                        )
+                                                    }
                                                 }
                                             }
-                                        }
-                                    },
-                                ) {
-                                    ZephyrToolbarButton(
-                                        label = "Inspect",
-                                        onClick = {
-                                            viewModel.navigate(
-                                                if (update.kind == CandidateKind.Jdk) {
-                                                    ZephyrRoute.JdkDetail(update.candidate)
-                                                } else {
-                                                    ZephyrRoute.SdkDetail(update.candidate)
-                                                },
-                                            )
                                         },
-                                    )
-                                    releaseNotesUrl(update.candidate, update.targetVersion)?.let { url ->
+                                    ) {
                                         ZephyrToolbarButton(
-                                            label = "Release notes",
-                                            enabled = !releaseNotesController.isOpening(id),
-                                            onClick = { releaseNotesController.open(update, url) },
+                                            label = "Inspect",
+                                            onClick = {
+                                                viewModel.navigate(
+                                                    if (update.kind == CandidateKind.Jdk) {
+                                                        ZephyrRoute.JdkDetail(update.candidate)
+                                                    } else {
+                                                        ZephyrRoute.SdkDetail(update.candidate)
+                                                    },
+                                                )
+                                            },
                                         )
-                                    }
-                                    ZephyrToolbarButton(
-                                        label = "Review update",
-                                        onClick = {
-                                            viewModel.requestTransaction(
-                                                SdkmanTransaction.UpdateActivation(
-                                                    listOf(
-                                                        UpdateActivationTarget(
-                                                            update.candidate,
-                                                            update.targetVersion,
-                                                            requiresInstall =
-                                                                update.state == StableTargetState.Missing,
+                                        releaseNotesUrl(update.candidate, update.targetVersion)?.let { url ->
+                                            ZephyrToolbarButton(
+                                                label = "Release notes",
+                                                enabled = !releaseNotesController.isOpening(id),
+                                                onClick = { releaseNotesController.open(update, url) },
+                                            )
+                                        }
+                                        ZephyrToolbarButton(
+                                            label = "Review update",
+                                            onClick = {
+                                                viewModel.requestTransaction(
+                                                    SdkmanTransaction.UpdateActivation(
+                                                        listOf(
+                                                            UpdateActivationTarget(
+                                                                update.candidate,
+                                                                update.targetVersion,
+                                                                requiresInstall =
+                                                                    update.state == StableTargetState.Missing,
+                                                            ),
                                                         ),
                                                     ),
-                                                ),
-                                            )
-                                        },
-                                    )
+                                                )
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }

@@ -192,6 +192,23 @@ class UpdateCenterTest {
         assertEquals(StableTargetState.InstalledInactive, update.state)
     }
 
+    @Test
+    fun stableCandidateTargetsBreaksDisplayNameTiesDeterministicallyByCandidateKey() {
+        val alpha = candidate("alpha-tool", "1.0").copy(displayName = "Tool")
+        val beta = candidate("beta-tool", "1.0").copy(displayName = "tool")
+        val catalog =
+            listOf(
+                catalog("beta-tool", "2.0"),
+                catalog("alpha-tool", "2.0"),
+            )
+
+        val forward = stableCandidateTargets(listOf(alpha, beta), catalog).map(CandidateUpdate::candidate)
+        val reversed = stableCandidateTargets(listOf(beta, alpha), catalog).map(CandidateUpdate::candidate)
+
+        assertEquals(listOf("alpha-tool", "beta-tool"), forward)
+        assertEquals(forward, reversed)
+    }
+
     private fun candidate(
         name: String,
         defaultVersion: String?,

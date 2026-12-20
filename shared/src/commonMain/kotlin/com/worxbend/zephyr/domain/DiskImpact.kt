@@ -55,6 +55,7 @@ data class DiskImpactEstimate(
 }
 
 fun formatByteSize(bytes: Long): String {
+    require(bytes >= 0) { "Byte size cannot be negative." }
     if (bytes < 1_024) return "$bytes B"
     val units = listOf("KiB", "MiB", "GiB", "TiB")
     var value = bytes.toDouble()

@@ -87,16 +87,7 @@ internal class OperationRecovery(
 
     private fun reconcileUnsatisfiedStep(step: OperationStep): OperationStep =
         when (step.status) {
-            OperationStepStatus.Pending -> {
-                step.copy(
-                    status = OperationStepStatus.Pending,
-                    outcome = UNSATISFIED_STEP_OUTCOME,
-                    completedAtEpochMillis = null,
-                )
-            }
-
             OperationStepStatus.Running,
-            OperationStepStatus.Interrupted,
             OperationStepStatus.Indeterminate,
             -> {
                 step.copy(
@@ -106,6 +97,18 @@ internal class OperationRecovery(
                 )
             }
 
+            OperationStepStatus.Interrupted -> {
+                if (step.outcome != null) {
+                    step
+                } else {
+                    step.copy(
+                        outcome = UNSATISFIED_STEP_OUTCOME,
+                        completedAtEpochMillis = null,
+                    )
+                }
+            }
+
+            OperationStepStatus.Pending,
             OperationStepStatus.Succeeded,
             OperationStepStatus.Failed,
             OperationStepStatus.Skipped,
@@ -175,11 +178,11 @@ internal class OperationRecovery(
         when {
             steps.all { it.status == OperationStepStatus.Succeeded } -> ReconciledStatus.Succeeded
 
+            steps.any { it.status == OperationStepStatus.Indeterminate } -> ReconciledStatus.Indeterminate
+
             steps.any {
                 it.status == OperationStepStatus.Interrupted || it.status == OperationStepStatus.Pending
             } -> ReconciledStatus.Interrupted
-
-            steps.any { it.status == OperationStepStatus.Indeterminate } -> ReconciledStatus.Indeterminate
 
             steps.any { it.status == OperationStepStatus.Failed || it.status == OperationStepStatus.Skipped } -> ReconciledStatus.Failed
 
@@ -194,9 +197,19 @@ internal class OperationRecovery(
     ): String =
         when (status) {
             ReconciledStatus.Succeeded -> succeededOutcome(entry, mode)
-            ReconciledStatus.Interrupted -> INTERRUPTED_ENTRY_OUTCOME
+            ReconciledStatus.Interrupted -> interruptedOutcome(entry, steps)
             ReconciledStatus.Indeterminate -> indeterminateOutcome(entry, steps, mode)
             ReconciledStatus.Failed -> failedOutcome(entry, steps)
+        }
+
+    private fun interruptedOutcome(
+        entry: OperationJournalEntry,
+        steps: List<OperationStep>,
+    ): String =
+        if (entry.status == OperationStatus.Interrupted && steps == entry.steps && entry.outcome != null) {
+            entry.outcome
+        } else {
+            INTERRUPTED_ENTRY_OUTCOME
         }
 
     private fun succeededOutcome(

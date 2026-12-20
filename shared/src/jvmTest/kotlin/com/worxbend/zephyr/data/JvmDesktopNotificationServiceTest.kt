@@ -100,4 +100,50 @@ class JvmDesktopNotificationServiceTest {
                 directory.toFile().deleteRecursively()
             }
         }
+
+    @Test
+    fun showDetachesStandardInputOutputAndErrorRedirects() {
+        val directory = testScratchDirectory("zephyr-notify-stdio-test-")
+        try {
+            val notifier = writeScratchExecutable(directory, "notify-send-fixture", "exit 0")
+            var captured: ProcessBuilder? = null
+            val service =
+                JvmDesktopNotificationService(
+                    executable = notifier.toFile(),
+                    processStarter = { captured = it },
+                )
+
+            assertTrue(service.show("Update", "Ready"))
+            val process = requireNotNull(captured)
+            assertEquals(ProcessBuilder.Redirect.from(File("/dev/null")), process.redirectInput())
+            assertEquals(ProcessBuilder.Redirect.DISCARD, process.redirectOutput())
+            assertEquals(ProcessBuilder.Redirect.DISCARD, process.redirectError())
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun notifierReceivesImmediateEofOnStandardInput() =
+        runBlocking {
+            val directory = testScratchDirectory("zephyr-notify-eof-test-")
+            try {
+                val marker = directory.resolve("eof.done")
+                val markerTmp = directory.resolve("eof.done.tmp")
+                val notifier =
+                    writeScratchExecutable(
+                        directory,
+                        "notify-send-eof-fixture",
+                        "cat >/dev/null && printf 'eof' > \"${markerTmp.toAbsolutePath()}\" && " +
+                            "mv \"${markerTmp.toAbsolutePath()}\" \"${marker.toAbsolutePath()}\"",
+                    )
+
+                val service = JvmDesktopNotificationService(notifier.toFile())
+                assertTrue(service.show("Update", "Ready"))
+                awaitFile(marker, 5.seconds)
+                assertEquals("eof", Files.readString(marker))
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
 }

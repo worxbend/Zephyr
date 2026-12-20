@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,9 +34,9 @@ import com.worxbend.zephyr.ZephyrLazyScrollPane
 import com.worxbend.zephyr.ZephyrPanel
 import com.worxbend.zephyr.ZephyrRecordLayout
 import com.worxbend.zephyr.ZephyrToolbarButton
-import com.worxbend.zephyr.compareProjectToolchain
-import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.compareProjectToolchainByState
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.installedStateByName
 import com.worxbend.zephyr.projectWorkspaceStatus
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
@@ -61,7 +61,7 @@ internal fun ProjectWorkspacesScreen(
     val launchingKeys = workflow.launchingKeys
     val loading = workflow.loading
     val pinning = workflow.pinning
-    val candidatesByName = remember(state.candidates) { state.candidates.associateBy(Candidate::name) }
+    val installedByName = remember(state.candidates) { state.candidates.installedStateByName() }
     LaunchedEffect(presenter, settings.projectWorkspaces) { presenter.refresh(settings.projectWorkspaces) }
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -108,12 +108,15 @@ internal fun ProjectWorkspacesScreen(
             modifier = Modifier.fillMaxSize(),
             spacing = metrics.spacing,
         ) {
-            items(settings.projectWorkspaces, key = { it.sdkmanRcPath }) { reference ->
+            itemsIndexed(
+                settings.projectWorkspaces,
+                key = { index, ref -> "$index:${ref.sdkmanRcPath}" },
+            ) { _, reference ->
                 val document = documents[reference.sdkmanRcPath]
                 val error = errors[reference.sdkmanRcPath]
                 val comparison =
-                    remember(document, candidatesByName) {
-                        val diff = document?.let { compareProjectToolchain(it.targets, candidatesByName) }.orEmpty()
+                    remember(document, installedByName) {
+                        val diff = document?.let { compareProjectToolchainByState(it.targets, installedByName) }.orEmpty()
                         WorkspaceComparison(
                             diff = diff,
                             status = projectWorkspaceStatus(diff),

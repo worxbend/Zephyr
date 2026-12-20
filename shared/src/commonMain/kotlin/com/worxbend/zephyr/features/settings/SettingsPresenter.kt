@@ -51,13 +51,16 @@ class SettingsPresenter(
     private val homeService: SdkmanHomeConfigurationService,
     private val preferencesService: PortablePreferencesService,
     parentScope: CoroutineScope,
+    autoLoad: Boolean = true,
 ) {
     private val scope = childPresenterScope(parentScope)
     private val mutableState = MutableStateFlow(SettingsState())
     val state = mutableState.asStateFlow()
 
     init {
-        load()
+        if (autoLoad) {
+            load()
+        }
     }
 
     fun editProxy(transform: (ProxyConfiguration) -> ProxyConfiguration) {

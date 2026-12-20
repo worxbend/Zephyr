@@ -10,7 +10,12 @@ import java.io.ByteArrayInputStream
 import java.nio.channels.Channels
 import java.nio.charset.MalformedInputException
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -109,6 +114,88 @@ class UserDocumentFilesTest {
                     assertEquals(permissions, Files.getPosixFilePermissions(document), "Overwrite changed read-only mode $mode")
                 }
                 Files.list(root).use { assertEquals(listOf(document), it.toList()) }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun overwriteKeepsTemporaryFileOwnerOnlyDuringWriteAndBeforeMoveThenAppliesTargetPermissions() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-selected-temp-perms-")
+            try {
+                val ownerOnlyPermissions = PosixFilePermissions.fromString("rw-------")
+                for (mode in listOf("rw-------", "r--------")) {
+                    val targetPermissions = PosixFilePermissions.fromString(mode)
+                    val document = root.resolve("secret-$mode.txt")
+                    Files.writeString(document, "initial-$mode")
+                    Files.setPosixFilePermissions(document, targetPermissions)
+
+                    var permissionsDuringBeforeMove: Set<PosixFilePermission>? = null
+                    var permissionsAtMove: Set<PosixFilePermission>? = null
+                    writeFileAtomically(
+                        resolvedDirectory = root,
+                        fileName = document.fileName,
+                        bytes = "updated-$mode".toByteArray(),
+                        temporaryPrefix = ".zephyr-export-",
+                        move = { temporary, target ->
+                            permissionsAtMove = Files.getPosixFilePermissions(temporary)
+                            Files.move(temporary, target, ATOMIC_MOVE, REPLACE_EXISTING)
+                        },
+                        enforceOwnerOnly = false,
+                        createOwnerOnlyTemporary = true,
+                        beforeMove = {
+                            val temporary =
+                                Files.list(root).use { paths ->
+                                    paths.toList().single { it.fileName.toString().startsWith(".zephyr-export-") }
+                                }
+                            permissionsDuringBeforeMove = Files.getPosixFilePermissions(temporary)
+                            assertEquals("updated-$mode", Files.readString(temporary))
+                        },
+                    )
+
+                    assertEquals(ownerOnlyPermissions, permissionsDuringBeforeMove, "Temp file must be 0600 beforeMove for $mode")
+                    assertEquals(targetPermissions, permissionsAtMove, "Temp file must match $mode immediately before move")
+                    assertEquals(targetPermissions, Files.getPosixFilePermissions(document), "Destination must end with $mode")
+                    assertEquals("updated-$mode", Files.readString(document))
+
+                    // Verify UserDocumentFiles.write itself creates the replacement temp file as 0600 prior to copyExistingPermissions.
+                    var permissionsAtPreMoveCleanup: Set<PosixFilePermission>? = null
+                    val failingFiles =
+                        UserDocumentFiles(
+                            deleteTemporary = { temporary ->
+                                permissionsAtPreMoveCleanup = Files.getPosixFilePermissions(temporary)
+                                Files.deleteIfExists(temporary)
+                            },
+                        )
+                    assertFailsWith<IllegalStateException> {
+                        failingFiles.write(document, "aborted-$mode") {
+                            val bumped = Files.getLastModifiedTime(document).toInstant().plusSeconds(10)
+                            Files.setLastModifiedTime(document, FileTime.from(bumped))
+                            true
+                        }
+                    }
+                    assertEquals(
+                        ownerOnlyPermissions,
+                        permissionsAtPreMoveCleanup,
+                        "UserDocumentFiles.write must keep temp file 0600 during write/beforeMove for $mode",
+                    )
+
+                    var userMovePermissions: Set<PosixFilePermission>? = null
+                    val userFiles =
+                        UserDocumentFiles(
+                            move = { temporary, target ->
+                                userMovePermissions = Files.getPosixFilePermissions(temporary)
+                                Files.move(temporary, target, ATOMIC_MOVE, REPLACE_EXISTING)
+                            },
+                        )
+                    assertTrue(userFiles.write(document, "final-$mode") { true })
+                    assertEquals(targetPermissions, userMovePermissions, "UserDocumentFiles.write must apply $mode before move")
+                    assertEquals(targetPermissions, Files.getPosixFilePermissions(document))
+                    assertEquals("final-$mode", Files.readString(document))
+                    Files.delete(document)
+                }
+                Files.list(root).use { assertEquals(emptyList(), it.toList()) }
             } finally {
                 root.toFile().deleteRecursively()
             }

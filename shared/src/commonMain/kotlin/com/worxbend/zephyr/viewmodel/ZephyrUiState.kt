@@ -218,6 +218,8 @@ internal fun buildHydratedReadyState(
 internal sealed interface DetailLoadTrigger {
     data object Navigation : DetailLoadTrigger
 
+    data object PairedNavigation : DetailLoadTrigger
+
     data class PostMutation(
         val operationError: String? = null,
     ) : DetailLoadTrigger
@@ -289,6 +291,13 @@ internal fun ZephyrUiState.Ready.withDerivedRefreshing(
     copy(
         viewModelBusyTokens = busyTokens,
         isRefreshing = busyTokens.isNotEmpty() || liveOperationIds.isNotEmpty(),
+    )
+
+internal fun ZephyrUiState.Ready.withSyncedCandidates(candidates: List<Candidate>): ZephyrUiState.Ready =
+    copy(
+        candidates = candidates,
+        catalog = catalog.withInstalledCandidates(candidates),
+        selectedCandidate = selectedCandidate?.let { selected -> candidates.firstOrNull { it.name == selected.name } },
     )
 
 internal fun ZephyrUiState.Ready.invalidateStorageInventory(): ZephyrUiState.Ready =
@@ -528,7 +537,9 @@ internal fun detailLoadErrorMessage(
             }
         }
 
-        DetailLoadTrigger.Navigation -> {
+        DetailLoadTrigger.Navigation,
+        DetailLoadTrigger.PairedNavigation,
+        -> {
             if (offline) {
                 "Version loading requires the SDKMAN service, but Zephyr is offline."
             } else {

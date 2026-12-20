@@ -8,6 +8,7 @@ import com.worxbend.zephyr.domain.recoveryGuidance
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -82,5 +83,94 @@ class ZephyrActionContractTest {
         assertTrue(guidance.steps.any { "\$SDKMAN_DIR" in it && "pure-Kotlin core" in it })
         assertContains(guidance.actions, RecoveryAction.OpenDiagnostics)
         assertContains(guidance.actions, RecoveryAction.Retry)
+    }
+
+    @Test
+    fun pinsAllSixV1ContractIdsAndReviewRequirements() {
+        assertEquals(1, ZEPHYR_ACTION_CONTRACT_VERSION)
+        assertEquals("zephyr.read.refresh-installed", ZephyrActionIds.REFRESH_INSTALLED)
+        assertEquals("zephyr.read.scan-local-only", ZephyrActionIds.SCAN_LOCAL_ONLY)
+        assertEquals("zephyr.read.refresh-connectivity", ZephyrActionIds.REFRESH_CONNECTIVITY)
+        assertEquals("zephyr.read.run-connection-diagnostics", ZephyrActionIds.RUN_DIAGNOSTICS)
+        assertEquals("zephyr.review.refresh-metadata", ZephyrActionIds.REFRESH_METADATA)
+        assertEquals("zephyr.review.check-sdkman-updates", ZephyrActionIds.CHECK_SDKMAN_UPDATES)
+
+        val expectedById =
+            mapOf(
+                "zephyr.read.refresh-installed" to false,
+                "zephyr.read.scan-local-only" to false,
+                "zephyr.read.refresh-connectivity" to false,
+                "zephyr.read.run-connection-diagnostics" to false,
+                "zephyr.review.refresh-metadata" to true,
+                "zephyr.review.check-sdkman-updates" to true,
+            )
+        assertEquals(expectedById.keys.toList(), ZEPHYR_ACTIONS.map(ZephyrActionDescriptor::id))
+        assertEquals(expectedById, ZEPHYR_ACTIONS.associate { it.id to it.requiresReview })
+    }
+
+    @Test
+    fun descriptorSelfValidationRejectsInvalidMetadataAndPrefixMismatches() {
+        assertFailsWith<IllegalArgumentException> {
+            ZephyrActionDescriptor("zephyr.review.refresh-metadata", "Refresh", "Description", requiresReview = false)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ZephyrActionDescriptor("zephyr.read.refresh-installed", "Refresh", "Description", requiresReview = true)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ZephyrActionDescriptor("zephyr.read.refresh-installed", "   ", "Description", requiresReview = false)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ZephyrActionDescriptor("zephyr.read.refresh-installed", "Title\nBad", "Description", requiresReview = false)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ZephyrActionDescriptor("zephyr.read.refresh-installed", "Title", "   ", requiresReview = false)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ZephyrActionDescriptor("zephyr.read.refresh-installed", "Title", "Desc\u0085Bad", requiresReview = false)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ZephyrActionDescriptor(" ", "Title", "Description", requiresReview = false)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ZephyrActionDescriptor("a".repeat(MAX_ACTION_ID_LENGTH + 1), "Title", "Description", requiresReview = false)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ZephyrActionDescriptor("zephyr.read.bad\u0000id", "Title", "Description", requiresReview = false)
+        }
+    }
+
+    @Test
+    fun validationErrorChecksSchemaVersionBoundedIdsControlCharactersAndParameterValues() {
+        for (badVersion in listOf(0, -1, 2)) {
+            val request = ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED, contractVersion = badVersion)
+            assertEquals("Unsupported action contract version.", request.validationError())
+            assertNull(request.resolveAction())
+        }
+
+        assertEquals("Unknown action ID.", ZephyrActionRequest("").validationError())
+        assertEquals("Unknown action ID.", ZephyrActionRequest("plugin.unknown").validationError())
+
+        val oversizedId = "a".repeat(MAX_ACTION_ID_LENGTH + 1)
+        assertEquals("Invalid action ID.", ZephyrActionRequest(oversizedId).validationError())
+        assertNull(ZephyrActionRequest(oversizedId).resolveAction())
+
+        for (controlId in listOf(
+            "${ZephyrActionIds.REFRESH_INSTALLED}\u0000",
+            "${ZephyrActionIds.REFRESH_INSTALLED}\n",
+            "${ZephyrActionIds.REFRESH_INSTALLED}\u007F",
+            "${ZephyrActionIds.REFRESH_INSTALLED}\u0085",
+            "${ZephyrActionIds.REFRESH_INSTALLED}\u009F",
+        )) {
+            assertEquals("Invalid action ID.", ZephyrActionRequest(controlId).validationError())
+            assertNull(ZephyrActionRequest(controlId).resolveAction())
+        }
+
+        assertTrue(isValidActionParameterValue(""))
+        assertTrue(isValidActionParameterValue("normal-value 123"))
+        assertTrue(isValidActionParameterValue("a".repeat(MAX_ACTION_PARAMETER_VALUE_LENGTH)))
+        assertFalse(isValidActionParameterValue("a".repeat(MAX_ACTION_PARAMETER_VALUE_LENGTH + 1)))
+        for (invalidValue in listOf("a\u0000b", "a\tb", "a\nb", "a\rb", "a\u001Fb", "a\u007Fb", "a\u0080b", "a\u0085b", "a\u009Fb")) {
+            assertFalse(isValidActionParameterValue(invalidValue), "Expected control-character rejection for $invalidValue")
+        }
     }
 }

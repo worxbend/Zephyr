@@ -1,6 +1,7 @@
 package com.worxbend.zephyr
 
 import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateInstalledState
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.InstallTarget
@@ -136,5 +137,57 @@ class ProjectToolchainTest {
             ),
             diff.map(ProjectTargetDiff::status),
         )
+    }
+
+    @Test
+    fun compareProjectToolchainByStateFailsClosedForInvalidTargetIdentifiers() {
+        val installedByName =
+            mapOf(
+                "java" to
+                    CandidateInstalledState(
+                        candidate = "java",
+                        defaultVersion = "21-tem",
+                        installedVersions = setOf("21-tem", "17-tem", "current", "9.0;bad"),
+                    ),
+                "../java" to
+                    CandidateInstalledState(
+                        candidate = "../java",
+                        defaultVersion = "21-tem",
+                        installedVersions = setOf("21-tem"),
+                    ),
+                "" to
+                    CandidateInstalledState(
+                        candidate = "",
+                        defaultVersion = "1.0",
+                        installedVersions = setOf("1.0"),
+                    ),
+            )
+
+        val diff =
+            compareProjectToolchainByState(
+                targets =
+                    listOf(
+                        InstallTarget("java", "21-tem"),
+                        InstallTarget("java", "17-tem"),
+                        InstallTarget("../java", "21-tem"),
+                        InstallTarget("java", "current"),
+                        InstallTarget("java", "9.0;bad"),
+                        InstallTarget("", "1.0"),
+                    ),
+                installedByName = installedByName,
+            )
+
+        assertEquals(
+            listOf(
+                ProjectTargetStatus.Current,
+                ProjectTargetStatus.DefaultChange,
+                ProjectTargetStatus.Install,
+                ProjectTargetStatus.Install,
+                ProjectTargetStatus.Install,
+                ProjectTargetStatus.Install,
+            ),
+            diff.map(ProjectTargetDiff::status),
+        )
+        assertEquals(ProjectWorkspaceStatus.Missing, projectWorkspaceStatus(diff))
     }
 }

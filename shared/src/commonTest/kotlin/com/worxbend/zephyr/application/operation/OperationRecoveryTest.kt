@@ -501,4 +501,154 @@ class OperationRecoveryTest {
                 assertEquals(indeterminateEntry, reviewedIndeterminate)
             }
         }
+
+    @Test
+    fun indeterminateStepTakesPrecedenceOverPendingAndInterruptedSteps() =
+        runTest {
+            val transaction =
+                SdkmanTransaction.UpdateActivation(
+                    listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = true)),
+                )
+            val installCommand = transaction.commands[0]
+            val defaultCommand = transaction.commands[1]
+            val crashedEntry =
+                OperationJournalEntry(
+                    id = 200L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Running,
+                    steps =
+                        listOf(
+                            OperationStep(0, installCommand, OperationStepStatus.Running),
+                            OperationStep(1, defaultCommand, OperationStepStatus.Pending),
+                        ),
+                )
+            val recovery =
+                OperationRecovery(
+                    verifier =
+                        StubOperationRepository(
+                            satisfaction =
+                                mapOf(
+                                    installCommand to CommandSatisfaction.Indeterminate,
+                                    defaultCommand to CommandSatisfaction.Unsatisfied,
+                                ),
+                        ),
+                    clock = { 300L },
+                )
+
+            val reconciled = recovery.reconcileAfterRestart(crashedEntry)
+            assertEquals(OperationStatus.Indeterminate, reconciled.status)
+            assertEquals(
+                listOf(OperationStepStatus.Indeterminate, OperationStepStatus.Pending),
+                reconciled.steps.map { it.status },
+            )
+            assertNull(reconciled.steps[1].outcome)
+            assertNull(reconciled.steps[1].completedAtEpochMillis)
+
+            val mixedEntry =
+                OperationJournalEntry(
+                    id = 201L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = 250L,
+                    status = OperationStatus.Indeterminate,
+                    outcome = "Install could not be verified.",
+                    steps =
+                        listOf(
+                            OperationStep(0, installCommand, OperationStepStatus.Indeterminate, "Install could not be verified.", 250L),
+                            OperationStep(1, defaultCommand, OperationStepStatus.Interrupted, "Stopped before default.", 250L),
+                        ),
+                )
+            val reviewedMixed = recovery.reconcileForReview(mixedEntry)
+            assertEquals(mixedEntry, reviewedMixed)
+        }
+
+    @Test
+    fun unsatisfiedReconciliationPreservesExistingInterruptedAndPendingStepDiagnostics() =
+        runTest {
+            val transaction =
+                SdkmanTransaction.UpdateActivation(
+                    listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = true)),
+                )
+            val installCommand = transaction.commands[0]
+            val defaultCommand = transaction.commands[1]
+            val interruptedEntry =
+                OperationJournalEntry(
+                    id = 210L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = 210L,
+                    status = OperationStatus.Interrupted,
+                    outcome = "Task execution stopped: network timeout.",
+                    steps =
+                        listOf(
+                            OperationStep(
+                                index = 0,
+                                command = installCommand,
+                                status = OperationStepStatus.Interrupted,
+                                outcome = "Task execution stopped: network timeout.",
+                                completedAtEpochMillis = 210L,
+                            ),
+                            OperationStep(
+                                index = 1,
+                                command = defaultCommand,
+                                status = OperationStepStatus.Pending,
+                                outcome = null,
+                                completedAtEpochMillis = null,
+                            ),
+                        ),
+                )
+            val recovery =
+                OperationRecovery(
+                    verifier =
+                        StubOperationRepository(
+                            satisfaction =
+                                mapOf(
+                                    installCommand to CommandSatisfaction.Unsatisfied,
+                                    defaultCommand to CommandSatisfaction.Unsatisfied,
+                                ),
+                        ),
+                    clock = { 500L },
+                )
+
+            val reviewed = recovery.reconcileForReview(interruptedEntry)
+            assertEquals(interruptedEntry, reviewed)
+
+            // An Interrupted step missing an outcome receives the unsatisfied fallback and clears its timestamp.
+            val missingOutcomeEntry =
+                interruptedEntry.copy(
+                    id = 211L,
+                    steps =
+                        listOf(
+                            OperationStep(
+                                index = 0,
+                                command = installCommand,
+                                status = OperationStepStatus.Interrupted,
+                                outcome = null,
+                                completedAtEpochMillis = 210L,
+                            ),
+                            OperationStep(
+                                index = 1,
+                                command = defaultCommand,
+                                status = OperationStepStatus.Pending,
+                                outcome = null,
+                                completedAtEpochMillis = null,
+                            ),
+                        ),
+                )
+            val reviewedMissingOutcome = recovery.reconcileForReview(missingOutcomeEntry)
+            assertEquals(OperationStatus.Interrupted, reviewedMissingOutcome.status)
+            assertEquals(
+                "Current SDKMAN state does not satisfy this step.",
+                reviewedMissingOutcome.steps[0].outcome,
+            )
+            assertNull(reviewedMissingOutcome.steps[0].completedAtEpochMillis)
+            assertNull(reviewedMissingOutcome.steps[1].outcome)
+            assertNull(reviewedMissingOutcome.steps[1].completedAtEpochMillis)
+            assertEquals(
+                "Task execution was interrupted. Review the remaining steps before resuming.",
+                reviewedMissingOutcome.outcome,
+            )
+        }
 }

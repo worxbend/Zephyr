@@ -5,7 +5,7 @@ import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.containsControlCharacters
-import com.worxbend.zephyr.domain.isActiveDefault
+import com.worxbend.zephyr.domain.installedStateByName
 import com.worxbend.zephyr.domain.isControlCharacter
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
@@ -184,17 +184,18 @@ fun sanitizeToolchainProfileName(raw: String): String =
 
 fun captureActiveDefaultTargets(candidates: List<Candidate>): List<InstallTarget> =
     candidates
+        .installedStateByName()
+        .values
         .asSequence()
-        .filter { isValidSdkmanCandidateName(it.name) }
-        .mapNotNull { candidate ->
+        .filter { isValidSdkmanCandidateName(it.candidate) }
+        .mapNotNull { state ->
             val defaultVersion =
-                candidate.defaultVersion
+                state.defaultVersion
                     ?.takeIf(::isValidSdkmanVersion)
-                    ?.takeIf { candidate.isActiveDefault(it) }
+                    ?.takeIf { state.isActiveDefault(it) }
                     ?: return@mapNotNull null
-            InstallTarget(candidate.name, defaultVersion)
-        }.distinctBy(InstallTarget::candidate)
-        .sortedBy(InstallTarget::candidate)
+            InstallTarget(state.candidate, defaultVersion)
+        }.sortedBy(InstallTarget::candidate)
         .toList()
 
 data class ProjectWorkspaceReference(

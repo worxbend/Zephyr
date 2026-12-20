@@ -120,6 +120,10 @@ class EnvironmentSnapshotServiceTest {
                     candidates = emptyList(),
                 ),
                 EnvironmentSnapshot(
+                    capturedAtEpochMillis = -1,
+                    candidates = emptyList(),
+                ),
+                EnvironmentSnapshot(
                     capturedAtEpochMillis = 1,
                     candidates = listOf(SnapshotCandidate("../java", "21-tem", listOf("21-tem"))),
                 ),
@@ -257,6 +261,56 @@ class EnvironmentSnapshotServiceTest {
             commands,
         )
         assertEquals(commands, SdkmanTransaction.SnapshotRestore(commands).commands)
+    }
+
+    @Test
+    fun parseRejectsMissingInvalidAndNegativeTimestampsWithIllegalArgumentException() {
+        val invalidPayloads =
+            listOf(
+                "zephyr-environment-snapshot=$CURRENT_SNAPSHOT_SCHEMA\n",
+                "zephyr-environment-snapshot=$CURRENT_SNAPSHOT_SCHEMA\ncaptured-at-epoch-millis=not-a-number\n",
+                "zephyr-environment-snapshot=$CURRENT_SNAPSHOT_SCHEMA\ntimestamp=42\n",
+                "zephyr-environment-snapshot=$CURRENT_SNAPSHOT_SCHEMA\ncaptured-at-epoch-millis=-1\n",
+                "zephyr-environment-snapshot=$CURRENT_SNAPSHOT_SCHEMA\ncaptured-at-epoch-millis=${Long.MIN_VALUE}\n",
+            )
+
+        invalidPayloads.forEach { payload ->
+            assertFailsWith<IllegalArgumentException>("Expected parse rejection for payload: $payload") {
+                parseEnvironmentSnapshot(payload)
+            }
+        }
+
+        val epochZero =
+            parseEnvironmentSnapshot(
+                "zephyr-environment-snapshot=$CURRENT_SNAPSHOT_SCHEMA\ncaptured-at-epoch-millis=0\n",
+            )
+        assertEquals(0L, epochZero.capturedAtEpochMillis)
+        assertEquals(emptyList(), epochZero.candidates)
+    }
+
+    @Test
+    fun captureAggregatesDuplicateCandidateVersionsAndClearsConflictingDefaults() {
+        val candidates =
+            listOf(
+                candidate("java", default = "21-tem", "21-tem"),
+                candidate("java", default = "17-tem", "17-tem", "bad;ver"),
+                candidate("gradle", default = "8.14", "8.10"),
+                candidate("gradle", default = null, "8.14"),
+                candidate("kotlin", default = "2.1.0", "2.1.0"),
+                candidate("kotlin", default = "2.1.0", "2.0.21"),
+            )
+
+        val captured = captureEnvironmentSnapshot(candidates, 123)
+
+        assertEquals(
+            listOf(
+                SnapshotCandidate("gradle", "8.14", listOf("8.10", "8.14")),
+                SnapshotCandidate("java", null, listOf("17-tem", "21-tem")),
+                SnapshotCandidate("kotlin", "2.1.0", listOf("2.0.21", "2.1.0")),
+            ),
+            captured.candidates,
+        )
+        assertEquals(captured, parseEnvironmentSnapshot(renderEnvironmentSnapshot(captured)))
     }
 
     private fun candidate(

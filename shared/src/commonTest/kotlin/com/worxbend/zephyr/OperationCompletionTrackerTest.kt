@@ -50,4 +50,29 @@ class OperationCompletionTrackerTest {
         tracker.observe(listOf(entry(1L))) // Observed while notification policy is off.
         assertTrue(tracker.observe(listOf(entry(1L))).isEmpty())
     }
+
+    @Test
+    fun runningEntryWithNonNullCompletedTimestampIsIgnoredUntilTerminal() {
+        val runningWithTimestamp =
+            OperationJournalEntry(
+                id = 1L,
+                transaction = SdkmanTransaction.Install("gradle", "8.0"),
+                startedAtEpochMillis = 1L,
+                completedAtEpochMillis = 5L,
+                status = OperationStatus.Running,
+            )
+        val terminal = entry(1L, completed = 10L)
+
+        // Ignored during hydration so the real terminal completion is still emitted later.
+        val hydratedTracker = OperationCompletionTracker()
+        assertTrue(hydratedTracker.observe(listOf(runningWithTimestamp)).isEmpty())
+        assertEquals(listOf(terminal), hydratedTracker.observe(listOf(terminal)))
+        assertTrue(hydratedTracker.observe(listOf(terminal)).isEmpty())
+
+        // Ignored during live observation as well.
+        val liveTracker = OperationCompletionTracker()
+        assertTrue(liveTracker.observe(emptyList()).isEmpty())
+        assertTrue(liveTracker.observe(listOf(runningWithTimestamp)).isEmpty())
+        assertEquals(listOf(terminal), liveTracker.observe(listOf(terminal)))
+    }
 }

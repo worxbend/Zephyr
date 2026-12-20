@@ -8,6 +8,7 @@ import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.settings.AppSettingsStore
+import com.worxbend.zephyr.settings.CleanupGracePeriod
 import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.reconcileLocalOnlyObservations
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
@@ -88,14 +89,24 @@ class AppPolicyCoordinator(
 
     private fun launchLocalOnlyObservationPolicy(states: StateFlow<ZephyrUiState>) {
         scope.launch {
+            settings.saveStatus.first { it !is SettingsSaveStatus.Loading }
             combine(
                 states
                     .map { (it as? ZephyrUiState.Ready)?.localOnlyScanProgress?.trustedFindings.orEmpty() }
                     .distinctUntilChanged(),
                 settings.state.map { it.cleanupGracePeriod }.distinctUntilChanged(),
-            ) { findings, _ -> findings }.collect { findings ->
+            ) { findings, gracePeriod -> findings to gracePeriod }.collect { (findings, gracePeriod) ->
                 val validFindings = findings.filter { isValidSdkmanCandidateName(it.name) }
                 val verified = validFindings.mapTo(linkedSetOf(), Candidate::name)
+                if (verified.isEmpty() &&
+                    (
+                        gracePeriod != CleanupGracePeriod.Off ||
+                            settings.state.value.localOnlyObservations
+                                .isEmpty()
+                    )
+                ) {
+                    return@collect
+                }
                 val targets =
                     validFindings
                         .flatMap { candidate ->
@@ -144,8 +155,11 @@ class AppPolicyCoordinator(
 
     suspend fun closeAndJoin(timeoutMillis: Long = 5_000L): Boolean {
         close()
+        val root = scope.coroutineContext[Job]
+        if (root == null || root.isCompleted) return true
+        if (timeoutMillis <= 0L) return false
         return withTimeoutOrNull(timeoutMillis) {
-            scope.coroutineContext[Job]?.join()
+            root.join()
             true
         } ?: false
     }

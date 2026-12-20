@@ -33,6 +33,7 @@ import com.worxbend.zephyr.data.createProjectToolchainService
 import com.worxbend.zephyr.data.createSdkmanRepository
 import com.worxbend.zephyr.data.createTerminalLauncher
 import com.worxbend.zephyr.logging.ZephyrLogger
+import com.worxbend.zephyr.logging.redactSensitiveText
 import com.worxbend.zephyr.runtime.AppPolicyCoordinator
 import com.worxbend.zephyr.runtime.AppRuntime
 import com.worxbend.zephyr.settings.AppSettingsRepository
@@ -43,103 +44,243 @@ import com.worxbend.zephyr.settings.createAppSettingsRepository
 import com.worxbend.zephyr.settings.reducesMotion
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.awt.Dimension
+import kotlin.system.exitProcess
 
-private data class CloseAttempt(
+private const val SETTINGS_NOT_SAVED_FAILURE = "Settings have not been durably saved."
+private const val SETTINGS_TIMEOUT_FAILURE = "Settings shutdown timed out; saving may still be in progress."
+private const val DEFAULT_SHUTDOWN_FAILURE = "Task shutdown or receipt persistence was not acknowledged."
+private const val SHUTDOWN_HOOK_TIMEOUT_MILLIS = 5_000L
+
+internal data class CloseAttempt(
     val token: Int,
     val retry: Boolean,
 )
 
+internal data class DesktopCloseState(
+    val attempt: CloseAttempt? = null,
+    val inProgress: Boolean = false,
+    val failure: String? = null,
+)
+
+internal fun redactShutdownFailureMessage(
+    message: String?,
+    redact: (String) -> String = ::redactSensitiveText,
+): String =
+    message
+        ?.takeIf(String::isNotBlank)
+        ?.let(redact)
+        ?.takeIf(String::isNotBlank)
+        ?: DEFAULT_SHUTDOWN_FAILURE
+
+internal class DesktopCloseStateMachine(
+    private val requestRuntimeClose: suspend (retry: Boolean) -> SettingsCloseResult,
+    private val closeBestEffort: () -> Unit,
+    private val exitApplication: () -> Unit,
+    private val redactFailureMessage: (String) -> String = ::redactSensitiveText,
+    private val logFailure: (String, Throwable) -> Unit = ZephyrLogger::error,
+    private val onStateChanged: (DesktopCloseState) -> Unit = {},
+) {
+    var state: DesktopCloseState = DesktopCloseState()
+        private set
+
+    fun requestWindowClose(): CloseAttempt? = requestClose(retry = state.attempt != null)
+
+    fun requestRetry(): CloseAttempt? = requestClose(retry = true)
+
+    fun requestClose(retry: Boolean = false): CloseAttempt? {
+        if (state.inProgress) return null
+        val nextAttempt = CloseAttempt(token = (state.attempt?.token ?: 0) + 1, retry = retry)
+        updateState(DesktopCloseState(attempt = nextAttempt, inProgress = true, failure = null))
+        return nextAttempt
+    }
+
+    suspend fun executeAttempt(attempt: CloseAttempt): SettingsCloseResult? =
+        try {
+            when (val result = requestRuntimeClose(attempt.retry)) {
+                is SettingsCloseResult.Saved -> {
+                    exitApplication()
+                    result
+                }
+
+                is SettingsCloseResult.Failed -> {
+                    updateState(state.copy(failure = SETTINGS_NOT_SAVED_FAILURE))
+                    result
+                }
+
+                is SettingsCloseResult.TimedOut -> {
+                    updateState(state.copy(failure = SETTINGS_TIMEOUT_FAILURE))
+                    result
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            logFailure("Graceful application shutdown failed.", failure)
+            updateState(state.copy(failure = redactShutdownFailureMessage(failure.message, redactFailureMessage)))
+            null
+        } finally {
+            updateState(state.copy(inProgress = false))
+        }
+
+    fun exitWithoutAcknowledgement() {
+        try {
+            closeBestEffort()
+        } catch (failure: Exception) {
+            logFailure("Best-effort application shutdown failed.", failure)
+        } finally {
+            exitApplication()
+        }
+    }
+
+    private fun updateState(next: DesktopCloseState) {
+        state = next
+        onStateChanged(next)
+    }
+}
+
+internal fun registerShutdownHook(
+    hook: Thread,
+    addHook: (Thread) -> Unit = { Runtime.getRuntime().addShutdownHook(it) },
+): Boolean =
+    try {
+        addHook(hook)
+        true
+    } catch (_: IllegalStateException) {
+        false
+    }
+
+internal fun unregisterShutdownHook(
+    hook: Thread,
+    removeHook: (Thread) -> Boolean = { Runtime.getRuntime().removeShutdownHook(it) },
+) {
+    try {
+        removeHook(hook)
+    } catch (_: IllegalStateException) {
+        // Shutdown is already in progress; the JVM will run or has already started the hook.
+    }
+}
+
+internal fun runShutdownHook(
+    runtime: AppRuntime,
+    timeoutMillis: Long = SHUTDOWN_HOOK_TIMEOUT_MILLIS,
+) {
+    runShutdownHook(
+        isClosed = { runtime.isClosed },
+        requestClose = { runtime.requestClose(retry = false, settingsTimeoutMillis = timeoutMillis) },
+        closeBestEffort = runtime::closeBestEffort,
+        timeoutMillis = timeoutMillis,
+    )
+}
+
+internal fun runShutdownHook(
+    isClosed: () -> Boolean,
+    requestClose: suspend () -> SettingsCloseResult,
+    closeBestEffort: () -> Unit,
+    timeoutMillis: Long = SHUTDOWN_HOOK_TIMEOUT_MILLIS,
+) {
+    if (isClosed()) return
+    val saved =
+        try {
+            val result =
+                runBlocking {
+                    withTimeoutOrNull(timeoutMillis) {
+                        requestClose()
+                    }
+                }
+            if (result == null) {
+                ZephyrLogger.warn("Shutdown hook drain timed out after ${timeoutMillis}ms; falling back to best-effort close.")
+            }
+            result is SettingsCloseResult.Saved
+        } catch (failure: Exception) {
+            ZephyrLogger.warn("Shutdown hook drain failed; falling back to best-effort close.", failure)
+            false
+        }
+    if (!saved && !isClosed()) {
+        runCatching(closeBestEffort).onFailure { failure ->
+            ZephyrLogger.warn("Best-effort shutdown close failed.", failure)
+        }
+    }
+}
+
 fun main() {
     val runtime = createRuntime()
+    val shutdownHook = Thread({ runShutdownHook(runtime) }, "zephyr-shutdown-hook")
+    val hookRegistered = registerShutdownHook(shutdownHook)
+    var normalExit = false
     try {
-        application {
-            var closeAttempt by remember { mutableStateOf<CloseAttempt?>(null) }
-            var closeInProgress by remember { mutableStateOf(false) }
-            var closeFailure by remember { mutableStateOf<String?>(null) }
-
-            fun requestClose(retry: Boolean = false) {
-                if (closeInProgress) return
-                closeInProgress = true
-                closeFailure = null
-                closeAttempt = CloseAttempt(token = (closeAttempt?.token ?: 0) + 1, retry = retry)
-            }
-
-            Window(
-                onCloseRequest = { requestClose(retry = closeAttempt != null) },
-                state = remember { WindowState(width = 1280.dp, height = 820.dp) },
-                title = "Zephyr",
-            ) {
-                LaunchedEffect(window) { window.minimumSize = Dimension(800, 600) }
-                val currentSettings by runtime.settings.state.collectAsState()
-                var systemDarkTheme by remember { mutableStateOf(false) }
-                var systemReducedMotion by remember { mutableStateOf(false) }
-                LaunchedEffect(Unit) {
-                    systemDarkTheme = isSystemDarkMode()
-                    systemReducedMotion = isSystemReducedMotion()
-                }
-                val darkTheme =
-                    when (currentSettings.themePreference) {
-                        ThemePreference.System -> systemDarkTheme
-                        ThemePreference.Light -> false
-                        ThemePreference.Dark -> true
-                    }
-                val activeAttempt = closeAttempt
-                if (activeAttempt != null) {
-                    LaunchedEffect(activeAttempt) {
-                        try {
-                            when (runtime.requestClose(retry = activeAttempt.retry)) {
-                                is SettingsCloseResult.Saved -> {
-                                    exitApplication()
-                                }
-
-                                is SettingsCloseResult.Failed -> {
-                                    closeFailure = "Settings have not been durably saved."
-                                }
-
-                                is SettingsCloseResult.TimedOut -> {
-                                    closeFailure = "Settings shutdown timed out; saving may still be in progress."
-                                }
-                            }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            ZephyrLogger.error("Graceful application shutdown failed.", failure)
-                            closeFailure =
-                                failure.message?.takeIf(String::isNotBlank)
-                                    ?: "Task shutdown or receipt persistence was not acknowledged."
-                        } finally {
-                            closeInProgress = false
-                        }
-                    }
-                    AppShutdownScreen(
-                        failure = closeFailure,
-                        onRetry = { requestClose(retry = true) },
-                        onExitWithoutAcknowledgement = {
-                            runtime.closeBestEffort()
-                            exitApplication()
-                        },
-                        darkTheme = darkTheme,
-                        density = currentSettings.uiDensity,
-                        textScale = currentSettings.textScale,
-                        reducedMotion = currentSettings.motionPreference.reducesMotion(systemReducedMotion),
-                    )
-                } else {
-                    CompositionLocalProvider(LocalAppServices provides runtime.services) {
-                        App(
-                            viewModel = runtime.viewModel,
-                            settingsStore = runtime.settings,
-                            systemDarkMode = systemDarkTheme,
-                            systemReducedMotion = systemReducedMotion,
+        if (hookRegistered) {
+            application(exitProcessOnExit = false) {
+                var closeState by remember { mutableStateOf(DesktopCloseState()) }
+                val closeStateMachine =
+                    remember(runtime) {
+                        DesktopCloseStateMachine(
+                            requestRuntimeClose = { retry -> runtime.requestClose(retry = retry) },
+                            closeBestEffort = runtime::closeBestEffort,
+                            exitApplication = ::exitApplication,
+                            onStateChanged = { closeState = it },
                         )
                     }
+
+                Window(
+                    onCloseRequest = { closeStateMachine.requestWindowClose() },
+                    state = remember { WindowState(width = 1280.dp, height = 820.dp) },
+                    title = "Zephyr",
+                ) {
+                    LaunchedEffect(window) { window.minimumSize = Dimension(800, 600) }
+                    val currentSettings by runtime.settings.state.collectAsState()
+                    var systemDarkTheme by remember { mutableStateOf(false) }
+                    var systemReducedMotion by remember { mutableStateOf(false) }
+                    LaunchedEffect(Unit) {
+                        systemDarkTheme = isSystemDarkMode()
+                        systemReducedMotion = isSystemReducedMotion()
+                    }
+                    val darkTheme =
+                        when (currentSettings.themePreference) {
+                            ThemePreference.System -> systemDarkTheme
+                            ThemePreference.Light -> false
+                            ThemePreference.Dark -> true
+                        }
+                    val activeAttempt = closeState.attempt
+                    if (activeAttempt != null) {
+                        LaunchedEffect(activeAttempt) {
+                            closeStateMachine.executeAttempt(activeAttempt)
+                        }
+                        AppShutdownScreen(
+                            failure = closeState.failure,
+                            onRetry = { closeStateMachine.requestRetry() },
+                            onExitWithoutAcknowledgement = closeStateMachine::exitWithoutAcknowledgement,
+                            darkTheme = darkTheme,
+                            density = currentSettings.uiDensity,
+                            textScale = currentSettings.textScale,
+                            reducedMotion = currentSettings.motionPreference.reducesMotion(systemReducedMotion),
+                        )
+                    } else {
+                        CompositionLocalProvider(LocalAppServices provides runtime.services) {
+                            App(
+                                viewModel = runtime.viewModel,
+                                settingsStore = runtime.settings,
+                                systemDarkMode = systemDarkTheme,
+                                systemReducedMotion = systemReducedMotion,
+                            )
+                        }
+                    }
                 }
             }
+            normalExit = true
         }
     } finally {
+        if (hookRegistered) {
+            unregisterShutdownHook(shutdownHook)
+        }
         if (!runtime.isClosed) {
             runtime.closeBestEffort()
         }
+    }
+    if (normalExit) {
+        exitProcess(0)
     }
 }
 

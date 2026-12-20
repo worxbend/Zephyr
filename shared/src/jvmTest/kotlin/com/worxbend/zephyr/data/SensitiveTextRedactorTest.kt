@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.testScratchDirectory
+import java.net.http.HttpHeaders
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertFalse
@@ -372,6 +373,67 @@ class SensitiveTextRedactorTest {
         cases.forEach { (input, expected) ->
             val actual = redactor.redact(input)
             kotlin.test.assertEquals(expected, actual, "input=$input")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
+
+    @Test
+    fun redactsSingleAndMultiValueBracketedAuthorizationHeadersIdempotently() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val singleValueHeaders =
+            HttpHeaders
+                .of(
+                    mapOf(
+                        "Proxy-Authorization" to listOf("Basic dXNlcjpwYXNz"),
+                        "Host" to listOf("proxy.example.com"),
+                    ),
+                ) { _, _ -> true }
+                .map()
+                .toString()
+        val multiValueHeaders =
+            HttpHeaders
+                .of(
+                    mapOf(
+                        "Authorization" to listOf("Bearer first-secret", "Bearer second-secret"),
+                        "Proxy-Authorization" to listOf("Basic dXNlcjpwYXNz", "Basic b3RoZXI6c2VjcmV0"),
+                        "Host" to listOf("proxy.example.com"),
+                    ),
+                ) { _, _ -> true }
+                .map()
+                .toString()
+
+        val cases =
+            listOf(
+                singleValueHeaders to "{Host=[proxy.example.com], Proxy-Authorization=[<redacted-credentials>]}",
+                multiValueHeaders to
+                    "{Authorization=[<redacted-credentials>], Host=[proxy.example.com], Proxy-Authorization=[<redacted-credentials>]}",
+                "{proxy-authorization=[Basic dXNlcjpwYXNz, Basic b3RoZXI6c2VjcmV0], host=[proxy.example.com]}" to
+                    "{proxy-authorization=[<redacted-credentials>], host=[proxy.example.com]}",
+                """{"Proxy-Authorization": ["Basic dXNlcjpwYXNz"], "Host": "proxy.example.com"}""" to
+                    """{"Proxy-Authorization": [<redacted-credentials>], "Host": "proxy.example.com"}""",
+                """{"Proxy-Authorization": ["Basic dXNlcjpwYXNz", "Basic b3RoZXI6c2VjcmV0"], "Host": "proxy.example.com"}""" to
+                    """{"Proxy-Authorization": [<redacted-credentials>], "Host": "proxy.example.com"}""",
+                """{"Authorization": ["Bearer sec]ret", "Bearer tok\"en"], "Host": "api.example.com"}""" to
+                    """{"Authorization": [<redacted-credentials>], "Host": "api.example.com"}""",
+                """{'Proxy-Authorization': ['Basic dXNlcjpwYXNz', 'Basic b3RoZXI6c2VjcmV0'], 'Host': 'proxy.example.com'}""" to
+                    """{'Proxy-Authorization': [<redacted-credentials>], 'Host': 'proxy.example.com'}""",
+                "Proxy-Authorization: [Basic dXNlcjpwYXNz, Basic b3RoZXI6c2VjcmV0]" to
+                    "Proxy-Authorization: [<redacted-credentials>]",
+                "{proxy-authorization=[Basic dXNlcjpwYXNz, Basic truncated-secret" to
+                    "{proxy-authorization=[<redacted-credentials>",
+                """{"Proxy-Authorization": ["Basic dXNlcjpwYXNz", "Basic truncated-secret""" to
+                    """{"Proxy-Authorization": [<redacted-credentials>""",
+                """{"Proxy-Authorization": ["Basic dXNlcjpwYXNz", "Basic truncated-secret]""" to
+                    """{"Proxy-Authorization": [<redacted-credentials>""",
+                """{"X-Authorization": ["visible-1", "visible-2"]}""" to
+                    """{"X-Authorization": ["visible-1", "visible-2"]}""",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            assertFalse(actual.contains("dXNlcjpwYXNz"), "leaked first secret for $input: $actual")
+            assertFalse(actual.contains("b3RoZXI6c2VjcmV0"), "leaked second secret for $input: $actual")
+            assertFalse(actual.contains("truncated-secret"), "leaked truncated secret for $input: $actual")
             kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
         }
     }

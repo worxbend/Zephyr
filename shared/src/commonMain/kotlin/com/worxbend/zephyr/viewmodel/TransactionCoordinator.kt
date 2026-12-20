@@ -49,6 +49,7 @@ internal class TransactionCoordinator(
     private val transactionPreviewSlot = GenerationJobSlot()
     private val resumeReviewSlot = GenerationJobSlot()
     private val scheduledMetadataRefreshSlot = GenerationJobSlot()
+    private val ledgerRetrySlot = GenerationJobSlot()
     private val scheduledMetadataRefreshTracker = ScheduledMetadataRefreshTracker()
     private val operations = OperationCoordinator(repository, operationStore, dispatcher, clock, ::operationCompleted)
 
@@ -115,31 +116,50 @@ internal class TransactionCoordinator(
     /** In-session recovery after a save failure; the coordinator never overwrites an unreadable ledger. */
     fun retryOperationLedgerSave() {
         if (!workScope.isActive) return
-        workScope.launch {
-            val saved = operations.retryPersistence()
-            val latest = operations.state.value
-            state.updateReady { ready ->
-                if (saved) {
-                    ready.copy(
-                        operationLedgerError = latest.ledgerFailure,
-                        operationLedgerRetryAvailable = latest.ledgerRetryAvailable,
-                        lastOutcome = "Task ledger saved. New tasks can start again.",
-                        errorMessage = latest.ledgerFailure,
-                    )
-                } else {
-                    ready.copy(
-                        operationLedgerError = latest.ledgerFailure,
-                        operationLedgerRetryAvailable = latest.ledgerRetryAvailable,
-                        errorMessage = latest.ledgerFailure ?: "Task ledger could not be saved.",
-                    )
+        val generation = ledgerRetrySlot.nextGeneration()
+        val job =
+            workScope.launch(start = CoroutineStart.LAZY) {
+                val saved = operations.retryPersistence()
+                if (!ledgerRetrySlot.isCurrent(generation)) return@launch
+                state.updateReady { ready ->
+                    if (!ledgerRetrySlot.isCurrent(generation)) return@updateReady ready
+                    val latest = operations.state.value
+                    val resolvedError =
+                        resolveOperationErrorMessage(
+                            currentErrorMessage = ready.errorMessage,
+                            previousLedgerError = ready.operationLedgerError,
+                            latestLedgerError = latest.ledgerFailure,
+                        )
+                    if (saved) {
+                        ready.copy(
+                            operationLedgerError = latest.ledgerFailure,
+                            operationLedgerRetryAvailable = latest.ledgerRetryAvailable,
+                            lastOutcome = "Task ledger saved. New tasks can start again.",
+                            errorMessage = resolvedError,
+                        )
+                    } else {
+                        ready.copy(
+                            operationLedgerError = latest.ledgerFailure,
+                            operationLedgerRetryAvailable = latest.ledgerRetryAvailable,
+                            errorMessage = resolvedError ?: "Task ledger could not be saved.",
+                        )
+                    }
                 }
             }
+        if (ledgerRetrySlot.install(generation, job)) {
+            job.start()
         }
+    }
+
+    fun cancelPendingReviewWork(previewGenerationUpTo: Long) {
+        resumeReviewSlot.cancel()
+        transactionPreviewSlot.cancelUpTo(previewGenerationUpTo)
     }
 
     fun cancelPendingWork(previewGenerationUpTo: Long?) {
         resumeReviewSlot.cancel()
         scheduledMetadataRefreshSlot.cancel()
+        ledgerRetrySlot.cancel()
         if (previewGenerationUpTo != null) {
             transactionPreviewSlot.cancelUpTo(previewGenerationUpTo)
         } else {
@@ -151,6 +171,7 @@ internal class TransactionCoordinator(
         transaction: SdkmanTransaction,
         canProceed: () -> Boolean = { true },
     ) {
+        if (!workScope.isActive) return
         val previewGeneration =
             state.tryUpdateReady(default = null) { ready ->
                 when {
@@ -189,7 +210,10 @@ internal class TransactionCoordinator(
                         if (it.transactionPreviewGeneration == previewGeneration) {
                             it
                                 .copy(transactionPreviewLoading = false)
-                                .withErrorMessage("This operation requires the SDKMAN service, but Zephyr is offline.")
+                                .withErrorMessage(
+                                    message = "This operation requires the SDKMAN service, but Zephyr is offline.",
+                                    ledgerFailure = currentState.ledgerFailure,
+                                )
                         } else {
                             it
                         }
@@ -208,14 +232,33 @@ internal class TransactionCoordinator(
                         )
                     }
                 state.updateReady {
-                    if (it.transactionPreviewGeneration == previewGeneration) {
-                        it.copy(
-                            pendingTransaction = transaction,
-                            pendingTransactionDiskImpact = estimate,
-                            transactionPreviewLoading = false,
-                        )
-                    } else {
-                        it
+                    val activeLedgerError = it.operationLedgerError ?: currentState.ledgerFailure
+                    when {
+                        it.transactionPreviewGeneration != previewGeneration -> {
+                            it
+                        }
+
+                        activeLedgerError != null -> {
+                            it
+                                .copy(transactionPreviewLoading = false)
+                                .withErrorMessage(activeLedgerError, ledgerFailure = activeLedgerError)
+                        }
+
+                        transaction is SdkmanTransaction.CleanLocalOnly && !it.isEligibleLocalOnlyCleanup(transaction) -> {
+                            it
+                                .copy(transactionPreviewLoading = false)
+                                .withErrorMessage(
+                                    "Only findings completed with trusted evidence in the latest local-only audit can be reviewed for cleanup.",
+                                )
+                        }
+
+                        else -> {
+                            it.copy(
+                                pendingTransaction = transaction,
+                                pendingTransactionDiskImpact = estimate,
+                                transactionPreviewLoading = false,
+                            )
+                        }
                     }
                 }
             }
@@ -306,44 +349,51 @@ internal class TransactionCoordinator(
     }
 
     fun confirmTransaction(): Deferred<OperationAdmission>? {
-        resumeReviewSlot.cancel()
+        val submissionToken = nextBusyToken()
         val decision =
             state.tryUpdateReady<ConfirmationDecision?>(default = null) { ready ->
                 val pending = ready.pendingTransaction ?: return@tryUpdateReady ready to null
-                val nextGeneration = ready.transactionPreviewGeneration + 1L
-                val cleared =
-                    ready.copy(
-                        pendingTransaction = null,
-                        pendingTransactionDiskImpact = null,
-                        transactionPreviewLoading = false,
-                        transactionPreviewGeneration = nextGeneration,
-                    )
                 when {
                     ready.operationLedgerError != null -> {
-                        cleared.withErrorMessage(ready.operationLedgerError) to
+                        val nextGeneration = ready.transactionPreviewGeneration + 1L
+                        ready
+                            .clearPendingReview(nextGeneration)
+                            .withErrorMessage(ready.operationLedgerError) to
                             ConfirmationDecision.Rejected(nextGeneration)
                     }
 
+                    ready.hasActiveOrLiveOperation(liveOperationIds) -> {
+                        ready to null
+                    }
+
                     pending is SdkmanTransaction.CleanLocalOnly && !ready.isEligibleLocalOnlyCleanup(pending) -> {
-                        cleared.withErrorMessage(
-                            "Only findings completed with trusted evidence in the latest local-only audit can be reviewed for cleanup.",
-                        ) to ConfirmationDecision.Rejected(nextGeneration)
+                        val nextGeneration = ready.transactionPreviewGeneration + 1L
+                        ready
+                            .clearPendingReview(nextGeneration)
+                            .withErrorMessage(
+                                "Only findings completed with trusted evidence in the latest local-only audit can be reviewed for cleanup.",
+                            ) to ConfirmationDecision.Rejected(nextGeneration)
                     }
 
                     else -> {
-                        cleared to ConfirmationDecision.Proceed(pending, nextGeneration)
+                        val (nextState, claim) = ready.claimSubmission(submissionToken, liveOperationIds)
+                        nextState to ConfirmationDecision.Proceed(pending, claim)
                     }
                 }
             } ?: return null
         return when (decision) {
             is ConfirmationDecision.Rejected -> {
-                transactionPreviewSlot.cancelUpTo(decision.generation)
+                cancelPendingReviewWork(decision.generation)
                 null
             }
 
             is ConfirmationDecision.Proceed -> {
-                transactionPreviewSlot.cancelUpTo(decision.generation)
-                submitTransaction(decision.transaction)
+                dispatchClaimedSubmission(
+                    transaction = decision.transaction,
+                    mode = SubmissionMode.Immediate,
+                    submissionToken = submissionToken,
+                    claim = decision.claim,
+                )
             }
         }
     }
@@ -425,7 +475,7 @@ internal class TransactionCoordinator(
     ): Deferred<OperationAdmission>? {
         val submissionToken = nextBusyToken()
         val claim =
-            state.tryUpdateReady(default = null) { ready ->
+            state.tryUpdateReady<SubmissionClaim?>(default = null) { ready ->
                 if (
                     mode.requireIdle &&
                     (
@@ -436,28 +486,54 @@ internal class TransactionCoordinator(
                 ) {
                     ready to null
                 } else {
-                    val previewGeneration = ready.transactionPreviewGeneration + 1L
-                    val auditInvalidated = ready.invalidateLocalOnlyAudit()
-                    // The busy token marks admission. The generation bump supersedes any disk-impact preview,
-                    // so the preview flag is cleared rather than reused as an admission label.
-                    auditInvalidated
-                        .withDerivedRefreshing(
-                            busyTokens = ready.viewModelBusyTokens + submissionToken,
-                            liveOperationIds = liveOperationIds,
-                        ).copy(
-                            pendingTransaction = null,
-                            pendingTransactionDiskImpact = null,
-                            transactionPreviewLoading = false,
-                            transactionPreviewGeneration = previewGeneration,
-                        ).withClearedError() to
-                        SubmissionClaim(
-                            previewGeneration = previewGeneration,
-                            auditGeneration = auditInvalidated.localOnlyAuditGeneration,
-                        )
+                    ready.claimSubmission(submissionToken, liveOperationIds)
                 }
             } ?: return null
-        resumeReviewSlot.cancel()
-        transactionPreviewSlot.cancelUpTo(claim.previewGeneration)
+        return dispatchClaimedSubmission(
+            transaction = transaction,
+            mode = mode,
+            submissionToken = submissionToken,
+            claim = claim,
+        )
+    }
+
+    private fun ZephyrUiState.Ready.clearPendingReview(nextPreviewGeneration: Long): ZephyrUiState.Ready =
+        copy(
+            pendingTransaction = null,
+            pendingTransactionDiskImpact = null,
+            transactionPreviewLoading = false,
+            transactionPreviewGeneration = nextPreviewGeneration,
+        )
+
+    private fun ZephyrUiState.Ready.claimSubmission(
+        submissionToken: Long,
+        currentLiveOperationIds: Set<Long>,
+    ): Pair<ZephyrUiState.Ready, SubmissionClaim> {
+        val previewGeneration = transactionPreviewGeneration + 1L
+        val auditInvalidated = invalidateLocalOnlyAudit()
+        // The busy token marks admission. The generation bump supersedes any disk-impact preview,
+        // so the preview flag is cleared rather than reused as an admission label.
+        val nextState =
+            auditInvalidated
+                .withDerivedRefreshing(
+                    busyTokens = viewModelBusyTokens + submissionToken,
+                    liveOperationIds = currentLiveOperationIds,
+                ).clearPendingReview(previewGeneration)
+                .withClearedError()
+        return nextState to
+            SubmissionClaim(
+                previewGeneration = previewGeneration,
+                auditGeneration = auditInvalidated.localOnlyAuditGeneration,
+            )
+    }
+
+    private fun dispatchClaimedSubmission(
+        transaction: SdkmanTransaction,
+        mode: SubmissionMode,
+        submissionToken: Long,
+        claim: SubmissionClaim,
+    ): Deferred<OperationAdmission> {
+        cancelPendingReviewWork(claim.previewGeneration)
         onCancelLocalOnlyAuditUpTo(claim.auditGeneration)
         val admission =
             try {
@@ -509,10 +585,14 @@ internal class TransactionCoordinator(
                 } else {
                     updated.transactionPreviewLoading
                 }
+            val withPreviewState = updated.copy(transactionPreviewLoading = previewLoading)
             if (errorMessage != null) {
-                updated.copy(transactionPreviewLoading = previewLoading, errorMessage = errorMessage)
+                withPreviewState.withErrorMessage(
+                    message = errorMessage,
+                    ledgerFailure = currentState.ledgerFailure,
+                )
             } else {
-                updated.copy(transactionPreviewLoading = previewLoading)
+                withPreviewState
             }
         }
     }
@@ -521,27 +601,33 @@ internal class TransactionCoordinator(
         onClearLocalOnlyBaseline()
         val message = entry.outcome.orEmpty()
         val invalidatedGenerations =
-            state.tryUpdateReady<Pair<Long, Long>?>(default = null) { ready ->
+            state.tryUpdateReady<InvalidatedGenerations?>(default = null) { ready ->
                 val operationState = operations.state.value
+                val nextPreviewGeneration = ready.transactionPreviewGeneration + 1L
                 val invalidated = ready.invalidateStorageInventory().invalidateLocalOnlyAudit()
                 invalidated
                     .withOperationReceiptStatus(entry)
                     .withBatchProgress(entry)
                     .withDerivedRefreshing(liveOperationIds = operationState.liveOperationIds)
+                    .clearPendingReview(nextPreviewGeneration)
                     .copy(
                         operationJournal = operationState.entries,
                         liveOperationIds = operationState.liveOperationIds,
                         operationLedgerError = operationState.ledgerFailure,
                         operationLedgerRetryAvailable = operationState.ledgerRetryAvailable,
-                        transactionPreviewLoading = false,
                         lastOutcome = message,
                         errorMessage = operationState.ledgerFailure ?: operationErrorMessage(entry),
-                    ) to (invalidated.storageInventoryGeneration to invalidated.localOnlyAuditGeneration)
+                    ) to
+                    InvalidatedGenerations(
+                        storage = invalidated.storageInventoryGeneration,
+                        audit = invalidated.localOnlyAuditGeneration,
+                        preview = nextPreviewGeneration,
+                    )
             }
         if (invalidatedGenerations != null) {
-            val (nextStorageGeneration, nextAuditGeneration) = invalidatedGenerations
-            onCancelStorageReadUpTo(nextStorageGeneration)
-            onCancelLocalOnlyAuditUpTo(nextAuditGeneration)
+            onCancelStorageReadUpTo(invalidatedGenerations.storage)
+            onCancelLocalOnlyAuditUpTo(invalidatedGenerations.audit)
+            cancelPendingReviewWork(invalidatedGenerations.preview)
         }
         onRecordActivity(
             message,
@@ -579,11 +665,10 @@ internal class TransactionCoordinator(
             }
             onAfterUnlock {
                 state.updateReady { ready ->
-                    ready
-                        .withDerivedRefreshing(
-                            busyTokens = ready.viewModelBusyTokens - token,
-                            liveOperationIds = liveOperationIds,
-                        ).copy(isCatalogLoading = false)
+                    ready.withDerivedRefreshing(
+                        busyTokens = ready.viewModelBusyTokens - token,
+                        liveOperationIds = liveOperationIds,
+                    )
                 }
             }
             runCatchingCancellable {
@@ -634,12 +719,7 @@ internal class TransactionCoordinator(
                     is SdkmanTransaction.CleanLocalOnly,
                     -> {
                         val candidates = repository.installedCandidates()
-                        state.updateReady {
-                            it.copy(
-                                candidates = candidates,
-                                catalog = it.catalog.withInstalledCandidates(candidates),
-                            )
-                        }
+                        state.updateReady { it.withSyncedCandidates(candidates) }
                         onRefreshSelectedDetailIfNeeded(operationErrorMessage(entry))
                     }
                 }
@@ -683,10 +763,16 @@ private data class SubmissionClaim(
     val auditGeneration: Long,
 )
 
+private data class InvalidatedGenerations(
+    val storage: Long,
+    val audit: Long,
+    val preview: Long,
+)
+
 private sealed interface ConfirmationDecision {
     data class Proceed(
         val transaction: SdkmanTransaction,
-        val generation: Long,
+        val claim: SubmissionClaim,
     ) : ConfirmationDecision
 
     data class Rejected(

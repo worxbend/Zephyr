@@ -32,9 +32,9 @@ import com.worxbend.zephyr.ZephyrLazyScrollPane
 import com.worxbend.zephyr.ZephyrPanel
 import com.worxbend.zephyr.ZephyrRecordLayout
 import com.worxbend.zephyr.ZephyrToolbarButton
-import com.worxbend.zephyr.compareProjectToolchain
-import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.compareProjectToolchainByState
 import com.worxbend.zephyr.domain.displayNameFor
+import com.worxbend.zephyr.domain.installedStateByName
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 
 @Composable
@@ -48,10 +48,11 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
     val document = workflow.document
     val loading = workflow.busy
     val error = workflow.error
-    val candidatesByName = remember(state.candidates) { state.candidates.associateBy(Candidate::name) }
+    val installedByName = remember(state.candidates) { state.candidates.installedStateByName() }
+    val displayNameByCandidate = remember(state.candidates) { state.candidates.associate { it.name to it.displayName } }
     val diff =
-        remember(document, candidatesByName) {
-            document?.let { compareProjectToolchain(it.targets, candidatesByName) }.orEmpty()
+        remember(document, installedByName) {
+            document?.let { compareProjectToolchainByState(it.targets, installedByName) }.orEmpty()
         }
     val chooseDocument: () -> Unit = presenter::chooseDocument
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -143,7 +144,7 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
-                                            candidatesByName[item.target.candidate]?.displayName
+                                            displayNameByCandidate[item.target.candidate]
                                                 ?: displayNameFor(item.target.candidate),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,

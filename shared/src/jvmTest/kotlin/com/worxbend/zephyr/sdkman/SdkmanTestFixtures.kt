@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -104,7 +105,7 @@ internal open class StubSdkmanApiClient(
     var onFetchCatalog: (() -> Unit)? = null,
     var onValidateVersion: ((String, String) -> Boolean)? = null,
 ) : SdkmanApiClient {
-    val calls = mutableListOf<String>()
+    val calls = CopyOnWriteArrayList<String>()
 
     override suspend fun probeHealth(
         config: SdkmanConfig,

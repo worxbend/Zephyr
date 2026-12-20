@@ -374,7 +374,6 @@ class OperationCoordinator(
         currentCoroutineContext().ensureActive()
         externalStepInFlight = true
         val outcome = execution.execute(context.transaction, command)
-        externalStepInFlight = false
         val stepStatus = outcome.operationStepStatus()
         if (persistStepResult(context, index, stepStatus, outcome.message) == StepOutcome.LedgerStopped) {
             return StepOutcome.LedgerStopped
@@ -426,7 +425,14 @@ class OperationCoordinator(
     ): StepOutcome {
         val isFinalStep = index == context.transaction.commands.lastIndex
         val current = entry(context.id)
-        val completedAt = clampedNow(current)
+        var clockFailure: Throwable? = null
+        val completedAt =
+            try {
+                clampedNow(current)
+            } catch (failure: Throwable) {
+                clockFailure = failure
+                current.startedAtEpochMillis
+            }
         val updated = current.withUpdatedStep(index, status, outcome, completedAt)
         val nextEntry =
             if (isFinalStep) {
@@ -435,6 +441,11 @@ class OperationCoordinator(
                 updated
             }
         replace(nextEntry)
+        externalStepInFlight = false
+        clockFailure?.let {
+            unpersistedChanges.value = true
+            throw it
+        }
         if (persistLedger()) return StepOutcome.Continue
         if (!isFinalStep) {
             stopForLedgerFailure(context.id, index)
@@ -569,11 +580,18 @@ class OperationCoordinator(
         entry: OperationJournalEntry,
     ): List<OperationJournalEntry> = entries.map { current -> if (current.id == entry.id) entry else current }
 
-    /** A live target is rejected before any suspending evidence read; otherwise recovery is serialized. */
+    /** Any live operation or shutdown fast-rejects before acquiring lifecycle; otherwise recovery is serialized. */
     suspend fun reviewRemaining(id: Long): OperationReview {
-        if (id in _state.value.liveOperationIds) return OperationReview.Busy
+        val snapshot = _state.value
+        if (!snapshot.accepting) {
+            return OperationReview.Rejected("Operation coordinator is shutting down.")
+        }
+        if (snapshot.liveOperationIds.isNotEmpty()) return OperationReview.Busy
         return lifecycle.withLock {
-            if (id in _state.value.liveOperationIds) return@withLock OperationReview.Busy
+            if (!_state.value.accepting) {
+                return@withLock OperationReview.Rejected("Operation coordinator is shutting down.")
+            }
+            if (_state.value.liveOperationIds.isNotEmpty()) return@withLock OperationReview.Busy
             readinessRejection()?.let { return@withLock OperationReview.Rejected(it) }
             val current =
                 _state.value.entries.firstOrNull { it.id == id }
@@ -609,6 +627,14 @@ class OperationCoordinator(
                 )
             }
             throw cancelled
+        } catch (failure: Throwable) {
+            unpersistedChanges.value = true
+            _state.update {
+                it.copy(
+                    ledgerFailure = "Task ledger startup reconciliation failed due to a fatal error.",
+                )
+            }
+            throw failure
         }
     }
 
@@ -654,6 +680,8 @@ class OperationCoordinator(
     /** Returns false on timeout or unacknowledged receipt persistence; callers must surface that failure. */
     suspend fun shutdownAndJoin(timeoutMillis: Long = 10_000L): Boolean {
         close()
+        if (job.isCompleted && !lifecycle.isLocked) return !unpersistedChanges.value
+        if (timeoutMillis <= 0L) return false
         val joined =
             withTimeoutOrNull(timeoutMillis) {
                 job.cancelAndJoin()

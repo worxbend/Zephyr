@@ -422,14 +422,49 @@ private fun redactAuthorizationHeaders(text: String): String =
         }
         val prefix = matched.substring(0, valueStart)
         val value = matched.substring(valueStart)
-        val first = value.firstOrNull()
-        if (first == '"' || first == '\'') {
-            val closed = value.length >= 2 && value.last() == first && !isEscapedQuote(value, value.lastIndex, 1)
-            if (closed) "$prefix$first<redacted-credentials>$first" else "$prefix$first<redacted-credentials>"
-        } else {
-            "$prefix<redacted-credentials>"
+        when (val first = value.firstOrNull()) {
+            '"', '\'' -> {
+                val closed = value.length >= 2 && value.last() == first && !isEscapedQuote(value, value.lastIndex, 1)
+                if (closed) "$prefix$first<redacted-credentials>$first" else "$prefix$first<redacted-credentials>"
+            }
+
+            '[' -> {
+                if (isClosedBracketedValue(value)) "$prefix[<redacted-credentials>]" else "$prefix[<redacted-credentials>"
+            }
+
+            else -> {
+                "$prefix<redacted-credentials>"
+            }
         }
     }
+
+private fun isClosedBracketedValue(value: String): Boolean {
+    if (value.length < 2 || value.first() != '[' || value.last() != ']') return false
+    var index = 1
+    val end = value.lastIndex
+    while (index < end) {
+        val ch = value[index]
+        if (ch == '"' || ch == '\'') {
+            index += 1
+            var closed = false
+            while (index < end) {
+                if (value[index] == '\\') {
+                    index += 2
+                } else if (value[index] == ch) {
+                    index += 1
+                    closed = true
+                    break
+                } else {
+                    index += 1
+                }
+            }
+            if (!closed) return false
+        } else {
+            index += 1
+        }
+    }
+    return true
+}
 
 private fun normalizeSensitivePath(path: String): String? {
     if (path.isBlank()) return null
@@ -446,6 +481,9 @@ private const val REDACTED_CREDENTIALS_TOKEN = "<redacted-credentials>@"
 private const val UNQUOTED_PATH_TAIL = """[^\r\n\t"<>;,|)\]}“”]*"""
 private const val AUTH_HEADER_DOUBLE_QUOTED_VALUE = """"(?:\\.|[^"\\\r\n])*"?"""
 private const val AUTH_HEADER_SINGLE_QUOTED_VALUE = """'(?:\\.|[^'\\\r\n])*'?"""
+private const val AUTH_HEADER_BRACKETED_VALUE = """\[(?:[^\]"'\r\n]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')*(?:\]|["'][^\r\n]*)?"""
+private const val AUTH_HEADER_QUOTED_OR_BRACKETED_VALUE =
+    "$AUTH_HEADER_DOUBLE_QUOTED_VALUE|$AUTH_HEADER_SINGLE_QUOTED_VALUE|$AUTH_HEADER_BRACKETED_VALUE"
 private const val AUTH_HEADER_DELIMITED_VALUE = """[^\r\n\t ,;\])}][^\r\n,;\])}]*"""
 private const val AUTH_HEADER_UNQUOTED_VALUE = """[^\r\n\t \])}][^\r\n\])}]*"""
 private val WINDOWS_ABSOLUTE_PATH = Regex("""(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]$UNQUOTED_PATH_TAIL""")
@@ -454,11 +492,11 @@ private val AUTH_HEADER =
     Regex(
         """(?i)(?<![A-Za-z0-9_-])(?:""" +
             """(?:"(?:Proxy-)?Authorization"|'(?:Proxy-)?Authorization')[ \t]*[:=][ \t]*""" +
-            """(?:$AUTH_HEADER_DOUBLE_QUOTED_VALUE|$AUTH_HEADER_SINGLE_QUOTED_VALUE|$AUTH_HEADER_DELIMITED_VALUE)""" +
+            """(?:$AUTH_HEADER_QUOTED_OR_BRACKETED_VALUE|$AUTH_HEADER_DELIMITED_VALUE)""" +
             """|(?:Proxy-)?Authorization[ \t]*=[ \t]*""" +
-            """(?:$AUTH_HEADER_DOUBLE_QUOTED_VALUE|$AUTH_HEADER_SINGLE_QUOTED_VALUE|$AUTH_HEADER_DELIMITED_VALUE)""" +
+            """(?:$AUTH_HEADER_QUOTED_OR_BRACKETED_VALUE|$AUTH_HEADER_DELIMITED_VALUE)""" +
             """|(?:Proxy-)?Authorization[ \t]*:[ \t]*""" +
-            """(?:$AUTH_HEADER_DOUBLE_QUOTED_VALUE|$AUTH_HEADER_SINGLE_QUOTED_VALUE|$AUTH_HEADER_UNQUOTED_VALUE)""" +
+            """(?:$AUTH_HEADER_QUOTED_OR_BRACKETED_VALUE|$AUTH_HEADER_UNQUOTED_VALUE)""" +
             """)""",
     )
 private val UNIX_ABSOLUTE_PATH = Regex("""(?<![A-Za-z0-9/\\])/$UNQUOTED_PATH_TAIL""")

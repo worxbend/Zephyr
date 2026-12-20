@@ -64,6 +64,7 @@ internal class UserDocumentFiles(
             move = move,
             deleteTemporary = deleteTemporary,
             enforceOwnerOnly = false,
+            createOwnerOnlyTemporary = original != null,
             beforeMove = {
                 val current = attributes(destination)
                 check(current.sameVersionAs(original)) { "The selected document changed; choose it again before replacing it." }

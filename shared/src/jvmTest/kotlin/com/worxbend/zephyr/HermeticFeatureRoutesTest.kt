@@ -373,7 +373,7 @@ class HermeticFeatureRoutesTest {
                 }
             }
             onNodeWithText("Verify outcome").assertIsNotEnabled().performClick()
-            onNodeWithText("Review remaining 1").assertIsNotEnabled().performClick()
+            onNodeWithText("Review remaining 1").assertDoesNotExist()
         }
 
     @Test
@@ -2501,6 +2501,159 @@ class HermeticFeatureRoutesTest {
                 onNodeWithText("native Kotlin SDKMAN API v2 core", substring = true).performScrollTo().assertExists()
                 onNodeWithText("\$SDKMAN_DIR interoperability", substring = true).assertExists()
                 onNodeWithText("delegates package management to SDKMAN", substring = true).assertDoesNotExist()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun actualToolchainProfilesAndWorkspacesHandleDuplicateAndBlankKeysSafely() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            val gradle =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("9.0", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "9.0",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val maven =
+                Candidate(
+                    name = "maven",
+                    displayName = "Maven",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("3.9.9", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "3.9.9",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            var route by mutableStateOf("profiles")
+            var settings by mutableStateOf(
+                AppSettings(
+                    toolchainProfiles =
+                        listOf(
+                            ToolchainProfile("", listOf(InstallTarget("gradle", "9.0"))),
+                            ToolchainProfile("", listOf(InstallTarget("maven", "3.9.9"))),
+                            ToolchainProfile("Backend", listOf(InstallTarget("gradle", "9.0"))),
+                            ToolchainProfile("Backend", listOf(InstallTarget("maven", "3.9.9"))),
+                        ),
+                    projectWorkspaces =
+                        listOf(
+                            ProjectWorkspaceReference("memory.sdkmanrc", "Workspace One"),
+                            ProjectWorkspaceReference("memory.sdkmanrc", "Workspace Duplicate"),
+                        ),
+                ),
+            )
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        if (route == "profiles") {
+                            ToolchainProfilesScreen(
+                                state = memoryReady(listOf(gradle, maven)),
+                                viewModel = viewModel,
+                                settings = settings,
+                                onSettingsChange = { transform -> settings = transform(settings) },
+                            )
+                        } else {
+                            ProjectWorkspacesScreen(
+                                state = memoryReady(listOf(gradle, maven)),
+                                onReviewMissing = {},
+                                settings = settings,
+                                onSettingsChange = { transform -> settings = transform(settings) },
+                            )
+                        }
+                    }
+                }
+
+                assertEquals(2, onAllNodesWithText("Backend").fetchSemanticsNodes().size)
+                assertEquals(4, onAllNodesWithText("Delete profile").fetchSemanticsNodes().size)
+
+                onAllNodesWithText("Delete profile")[3].performClick()
+                runOnIdle {
+                    assertEquals(3, settings.toolchainProfiles.size)
+                    assertEquals(
+                        listOf(
+                            ToolchainProfile("", listOf(InstallTarget("gradle", "9.0"))),
+                            ToolchainProfile("", listOf(InstallTarget("maven", "3.9.9"))),
+                            ToolchainProfile("Backend", listOf(InstallTarget("gradle", "9.0"))),
+                        ),
+                        settings.toolchainProfiles,
+                    )
+                }
+
+                runOnIdle { route = "workspaces" }
+                assertEquals(2, onAllNodesWithText("Remove").fetchSemanticsNodes().size)
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun actualUpdateCenterKeepsProgressVisibleWithPoliteLiveRegionWhenUpdatesBecomeEmpty() =
+        runDesktopComposeUiTest(width = 1100, height = 700) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            val gradleCurrent =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("9.0", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "9.0",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val catalog =
+                listOf(
+                    CandidateCatalogItem(
+                        name = "gradle",
+                        displayName = "Gradle",
+                        kind = CandidateKind.Sdk,
+                        description = "Build tool",
+                        stableVersion = "9.0",
+                        websiteUrl = null,
+                        isInstalled = true,
+                    ),
+                )
+            val progress =
+                listOf(
+                    SnapshotRestoreProgress(
+                        command = PlannedSdkmanCommand(SdkmanCommandAction.Install, "gradle", "9.0"),
+                        status = BatchItemStatus.Succeeded,
+                        outcome = "Installed gradle 9.0",
+                    ),
+                    SnapshotRestoreProgress(
+                        command = PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "gradle", "9.0"),
+                        status = BatchItemStatus.Indeterminate,
+                        outcome = "Outcome requires verification",
+                    ),
+                )
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        UpdateCenterScreen(
+                            state =
+                                memoryReady(listOf(gradleCurrent)).copy(
+                                    catalog = catalog,
+                                    updateActivationProgress = progress,
+                                ),
+                            viewModel = viewModel,
+                        )
+                    }
+                }
+                onNodeWithText("Toolchain is current").assertIsDisplayed()
+                onNodeWithText("Update progress").assertIsDisplayed()
+                onNodeWithText("Install: gradle 9.0").assertIsDisplayed()
+                onNodeWithText("Installed gradle 9.0").assertIsDisplayed()
+                onNodeWithText("Outcome requires verification").assertIsDisplayed()
+                onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertExists()
             } finally {
                 viewModel.close()
             }

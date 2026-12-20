@@ -41,9 +41,8 @@ internal class ViewModelReadCoordinator(
     private val currentOperationState: () -> OperationCoordinatorState,
     private val launchOperation: ((() -> Unit)?, suspend ((() -> Unit) -> Unit) -> Unit) -> Unit,
     private val launchQueuedOperation: (CoroutineStart, suspend ((() -> Unit) -> Unit) -> Unit) -> Job,
-    private val beginRefresh: () -> Long?,
+    private val beginRefresh: (dismissPendingReview: Boolean) -> Long?,
     private val releaseBusyToken: (Long) -> Unit,
-    private val onDismissPendingTransaction: () -> Unit,
     private val onCancelLocalOnlyAuditUpTo: (Long) -> Unit,
     private val onClearLocalOnlyBaseline: () -> Unit,
     private val onFail: (message: String, cause: Throwable?, shouldPublish: (ZephyrUiState.Ready) -> Boolean) -> Unit,
@@ -185,13 +184,10 @@ internal class ViewModelReadCoordinator(
                                 it.storageInventory?.copy(
                                     versions =
                                         it.storageInventory.versions.map { entry ->
-                                            if (entry.candidate == candidate && entry.version == version) {
-                                                entry.copy(
-                                                    isProtected = ProtectedVersion(candidate, version) in protectedVersions,
-                                                )
-                                            } else {
-                                                entry
-                                            }
+                                            entry.copy(
+                                                isProtected =
+                                                    ProtectedVersion(entry.candidate, entry.version) in protectedVersions,
+                                            )
                                         },
                                 ),
                             lastOutcome = outcome.message,
@@ -223,10 +219,8 @@ internal class ViewModelReadCoordinator(
                     state.tryUpdateReady<Pair<Long, Long>?>(default = null) { ready ->
                         val invalidated = ready.invalidateStorageInventory().invalidateLocalOnlyAudit()
                         invalidated
-                            .copy(
-                                candidates = candidates,
-                                catalog = invalidated.catalog.withInstalledCandidates(candidates),
-                            ).withClearedError() to
+                            .withSyncedCandidates(candidates)
+                            .withClearedError() to
                             (invalidated.storageInventoryGeneration to invalidated.localOnlyAuditGeneration)
                     }
                 if (invalidatedGenerations != null) {
@@ -248,9 +242,7 @@ internal class ViewModelReadCoordinator(
                 if (ready.hasActiveOrLiveOperation(currentOperationState().liveOperationIds)) {
                     ready to null
                 } else {
-                    ready
-                        .withClearedError()
-                        .copy(storageScanInProgress = true) to (ready.candidates to ready.storageInventoryGeneration)
+                    ready.copy(storageScanInProgress = true) to (ready.candidates to ready.storageInventoryGeneration)
                 }
             } ?: return
         val (candidates, storageGeneration) = claimed
@@ -271,7 +263,15 @@ internal class ViewModelReadCoordinator(
                 }
                 try {
                     try {
-                        if ((state.value as? ZephyrUiState.Ready)?.storageInventoryGeneration != storageGeneration) {
+                        val stillCurrent =
+                            state.tryUpdateReady(default = false) { ready ->
+                                if (ready.storageInventoryGeneration == storageGeneration) {
+                                    ready.withClearedError(ledgerFailure = currentOperationState().ledgerFailure) to true
+                                } else {
+                                    ready to false
+                                }
+                            }
+                        if (!stillCurrent) {
                             return@launch
                         }
                         runCatchingCancellable {
@@ -329,8 +329,7 @@ internal class ViewModelReadCoordinator(
         }
         val job =
             launchQueuedOperation(CoroutineStart.LAZY) { onAfterUnlock ->
-                if (!catalogReadSlot.isCurrent(generation)) return@launchQueuedOperation
-                val claim = claimCatalogLoad() ?: return@launchQueuedOperation
+                val claim = claimCatalogLoad(generation) ?: return@launchQueuedOperation
                 onAfterUnlock(clearCatalogBusy)
                 val current = claim.snapshot
                 if (!checkOnline()) {
@@ -420,7 +419,8 @@ internal class ViewModelReadCoordinator(
                     state.tryUpdateReady(default = false) { ready ->
                         if (ready.displaysCandidate(candidate) && detailReadSlot.isCurrent(generation)) {
                             val preserveExistingError =
-                                trigger is DetailLoadTrigger.PostMutation && !trigger.operationError.isNullOrBlank()
+                                trigger is DetailLoadTrigger.PairedNavigation ||
+                                    (trigger is DetailLoadTrigger.PostMutation && !trigger.operationError.isNullOrBlank())
                             val base = ready.copy(detailLoadingCandidate = candidate)
                             val updated =
                                 if (preserveExistingError) {
@@ -606,13 +606,16 @@ internal class ViewModelReadCoordinator(
     /**
      * Atomically decides how a navigation loads the catalog and marks the load busy before any repository call.
      *
-     * A metadata refresh runs the external `sdk update` mutation outside [OperationCoordinator] ownership, so it is
+     * A metadata refresh mutates local SDKMAN candidate metadata outside [OperationCoordinator] ownership, so it is
      * requested only while no reviewed operation is live, under review, or being submitted. Otherwise a non-empty
      * catalog is kept as is, and an empty one is read without a refresh and stays marked cached, so the next idle
      * navigation performs the deferred refresh.
      */
-    private fun claimCatalogLoad(): CatalogLoadClaim? =
+    private fun claimCatalogLoad(generation: Long): CatalogLoadClaim? =
         state.tryUpdateReady(default = null) { current ->
+            if (!catalogReadSlot.isCurrent(generation)) {
+                return@tryUpdateReady current to null
+            }
             val mayRefreshMetadata = current.allowsCatalogMetadataRefresh()
             when {
                 current.catalog.isNotEmpty() && !current.catalogIsCached -> {
@@ -650,14 +653,11 @@ internal class ViewModelReadCoordinator(
     ) {
         launchOperation(onRefused) { onAfterUnlock ->
             val token =
-                beginRefresh() ?: run {
+                beginRefresh(dismissPendingReview) ?: run {
                     onRefused?.invoke()
                     return@launchOperation
                 }
             onAfterUnlock { releaseBusyToken(token) }
-            if (dismissPendingReview) {
-                onDismissPendingTransaction()
-            }
             runCatchingCancellable { load() }
                 .onSuccess { result -> onSuccess(result) }
                 .onFailure { failure ->

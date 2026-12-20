@@ -237,13 +237,58 @@ class SdkmanCoreEndToEndContractTest {
         }
 
     @Test
-    fun checksumMismatchAndCorruptArchiveLeaveNoPartialInstallationOrStagingLeak() =
+    fun coexistingCliHomeWithSymlinkedExtSucceedsOnInstallAndRefreshMetadata() =
         runBlocking {
-            val root = sdkmanTestDirectory("sdkman-e2e-chaos-")
+            val root = sdkmanTestDirectory("sdkman-e2e-coexist-symlink-ext-")
+            try {
+                val home = root.resolve("sdkman")
+                val externalExt = root.resolve("dotfiles-sdkman-ext")
+                Files.createDirectories(externalExt)
+                Files.writeString(externalExt.resolve("sdkman-custom.sh"), "# dotfiles ext\n")
+
+                Files.createDirectories(home.resolve("bin"))
+                Files.writeString(home.resolve("bin/sdkman-init.sh"), "# legacy cli init\n")
+                Files.createDirectories(home.resolve("candidates"))
+                Files.createDirectories(home.resolve("var"))
+                Files.writeString(home.resolve("var/version"), "5.19.0\n")
+                Files.createDirectories(home.resolve("etc"))
+                Files.writeString(home.resolve("etc/config"), "sdkman_checksum_enable=true\n")
+                Files.createSymbolicLink(home.resolve("ext"), externalExt)
+
+                val repository =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home.toString().toPath() },
+                        apiClient = StubSdkmanApiClient(),
+                    )
+
+                assertTrue(repository.detect().isInstalled)
+
+                val refreshOutcome = repository.refreshCandidateMetadata()
+                assertTrue(refreshOutcome.success, refreshOutcome.message)
+                assertEquals("java,kotlin,gradle", Files.readString(home.resolve("var/candidates")))
+
+                val installOutcome = repository.install("kotlin", "2.5.0")
+                assertTrue(installOutcome.success, installOutcome.message)
+                assertTrue(Files.isDirectory(home.resolve("candidates/kotlin/2.5.0"), LinkOption.NOFOLLOW_LINKS))
+
+                // User's symlinked ext/ directory and contents remain completely untouched
+                assertTrue(Files.isSymbolicLink(home.resolve("ext")))
+                assertEquals(externalExt, Files.readSymbolicLink(home.resolve("ext")))
+                assertEquals("# dotfiles ext\n", Files.readString(externalExt.resolve("sdkman-custom.sh")))
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun checksumMismatchLeavesNoPartialInstallationOrStagingLeak() =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-e2e-checksum-mismatch-")
             try {
                 val home = root.resolve("sdkman")
                 Files.createDirectories(home.resolve("candidates"))
-                val corruptApi =
+                val mismatchApi =
                     object : FailingSdkmanApiClient() {
                         override suspend fun validateVersion(
                             candidate: String,
@@ -276,8 +321,74 @@ class SdkmanCoreEndToEndContractTest {
                             timeout: kotlin.time.Duration,
                             maxBytes: Long,
                         ): DownloadedArtifact {
-                            Files.writeString(destination, "corrupted-bytes")
-                            return DownloadedArtifact(destination, 15L, SdkmanArchiveType.Zip, spec.downloadUrl)
+                            val bytes = createZipArchive(mapOf("kotlin-2.5.0/bin/kotlinc" to "#!/bin/sh\n".toByteArray()))
+                            Files.write(destination, bytes)
+                            return DownloadedArtifact(destination, bytes.size.toLong(), SdkmanArchiveType.Zip, spec.downloadUrl)
+                        }
+                    }
+
+                val repository =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home.toString().toPath() },
+                        apiClient = mismatchApi,
+                    )
+                val outcome = repository.install("kotlin", "2.5.0")
+                assertFalse(outcome.success)
+                assertEquals(CommandOutcomeStatus.Failed, outcome.status)
+                assertTrue("checksum mismatch" in outcome.message.lowercase(), outcome.message)
+                assertFalse(Files.exists(home.resolve("candidates/kotlin/2.5.0")))
+                val stageChildren = Files.list(home.resolve("tmp/stage")).use { it.toList() }
+                assertTrue(stageChildren.isEmpty(), "Failed install must clean staging directory")
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun validChecksumCorruptArchiveLeavesNoPartialInstallationOrStagingLeak() =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-e2e-corrupt-archive-")
+            try {
+                val home = root.resolve("sdkman")
+                Files.createDirectories(home.resolve("candidates"))
+                val corruptBytes = "corrupted-zip-payload".toByteArray(StandardCharsets.UTF_8)
+                val validSha256 = sha256Hex(corruptBytes)
+                val corruptApi =
+                    object : FailingSdkmanApiClient() {
+                        override suspend fun validateVersion(
+                            candidate: String,
+                            version: String,
+                            platform: SdkmanPlatform,
+                            config: SdkmanConfig,
+                            timeout: kotlin.time.Duration,
+                        ): Boolean = true
+
+                        override suspend fun resolveBrokerDownload(
+                            candidate: String,
+                            version: String,
+                            platform: SdkmanPlatform,
+                            config: SdkmanConfig,
+                            timeout: kotlin.time.Duration,
+                        ): BrokerDownloadSpec =
+                            BrokerDownloadSpec(
+                                candidate = candidate,
+                                version = version,
+                                platform = platform,
+                                downloadUrl = "https://downloads.example.invalid/corrupt.zip",
+                                archiveType = SdkmanArchiveType.Zip,
+                                checksums = mapOf("SHA-256" to validSha256),
+                            )
+
+                        override suspend fun downloadArtifact(
+                            spec: BrokerDownloadSpec,
+                            destination: Path,
+                            config: SdkmanConfig,
+                            timeout: kotlin.time.Duration,
+                            maxBytes: Long,
+                        ): DownloadedArtifact {
+                            Files.write(destination, corruptBytes)
+                            return DownloadedArtifact(destination, corruptBytes.size.toLong(), SdkmanArchiveType.Zip, spec.downloadUrl)
                         }
                     }
 
@@ -290,9 +401,10 @@ class SdkmanCoreEndToEndContractTest {
                 val outcome = repository.install("kotlin", "2.5.0")
                 assertFalse(outcome.success)
                 assertEquals(CommandOutcomeStatus.Failed, outcome.status)
+                assertTrue("zip" in outcome.message.lowercase() || "corrupt" in outcome.message.lowercase(), outcome.message)
                 assertFalse(Files.exists(home.resolve("candidates/kotlin/2.5.0")))
                 val stageChildren = Files.list(home.resolve("tmp/stage")).use { it.toList() }
-                assertTrue(stageChildren.isEmpty(), "Failed install must clean staging directory")
+                assertTrue(stageChildren.isEmpty(), "Corrupt archive failure must clean staging directory")
             } finally {
                 root.toFile().deleteRecursively()
             }

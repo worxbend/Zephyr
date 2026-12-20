@@ -1,6 +1,7 @@
 package com.worxbend.zephyr.viewmodel
 
 import com.worxbend.zephyr.application.GenerationJobSlot
+import com.worxbend.zephyr.application.operation.OperationCoordinatorState
 import com.worxbend.zephyr.data.SdkmanRepository
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.LocalOnlyAudit
@@ -26,7 +27,7 @@ internal class LocalOnlyAuditCoordinator(
     private val workScope: CoroutineScope,
     private val operationMutex: Mutex,
     private val nextBusyToken: () -> Long,
-    private val currentLiveOperationIds: () -> Set<Long>,
+    private val currentOperationState: () -> OperationCoordinatorState,
     private val checkOnline: suspend (auditGeneration: Long?) -> Boolean,
     private val onCancelStorageReadUpTo: (Long) -> Unit,
     private val onFail: (message: String, cause: Throwable?, shouldPublish: (ZephyrUiState.Ready) -> Boolean) -> Unit,
@@ -111,14 +112,12 @@ internal class LocalOnlyAuditCoordinator(
                     current to null
                 }
 
-                current.hasActiveOrLiveOperation(currentLiveOperationIds()) -> {
+                current.hasActiveOrLiveOperation(currentOperationState().liveOperationIds) -> {
                     current to null
                 }
 
                 else -> {
-                    current
-                        .withClearedError()
-                        .copy(localOnlyScanInProgress = true) to current
+                    current.copy(localOnlyScanInProgress = true) to current
                 }
             }
         }
@@ -135,7 +134,15 @@ internal class LocalOnlyAuditCoordinator(
         }
         try {
             try {
-                if (!isCurrentLocalOnlyAudit(generation)) return
+                val stillCurrent =
+                    state.tryUpdateReady(default = false) { current ->
+                        if (current.localOnlyAuditGeneration == generation) {
+                            current.withClearedError(ledgerFailure = currentOperationState().ledgerFailure) to true
+                        } else {
+                            current to false
+                        }
+                    }
+                if (!stillCurrent) return
                 if (!checkOnline(generation)) {
                     onFail(
                         "Local-only scanning requires the SDKMAN service, but Zephyr is offline.",

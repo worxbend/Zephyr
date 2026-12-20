@@ -1,9 +1,17 @@
 package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.InMemoryPreferences
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeout
+import java.awt.Component
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.prefs.Preferences
+import javax.swing.JFileChooser
 import kotlin.io.path.createDirectories
 import kotlin.io.path.createFile
 import kotlin.io.path.deleteRecursively
@@ -12,7 +20,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class JvmSdkmanHomeConfigurationServiceTest {
     @OptIn(kotlin.io.path.ExperimentalPathApi::class)
@@ -182,5 +192,111 @@ class JvmSdkmanHomeConfigurationServiceTest {
                 Path.of("/opt/sdkman"),
                 service.resolveHome(environmentSdkmanDir = "/opt/tools/../sdkman", userHome = "/fallback/home"),
             )
+        }
+
+    @Test
+    fun sdkmanDirectoryChooserShowsHiddenDirectoriesAndHandlesNullSelectionSafely() {
+        val chooser = sdkmanDirectoryChooser()
+        assertEquals("Choose SDKMAN home", chooser.dialogTitle)
+        assertEquals(JFileChooser.DIRECTORIES_ONLY, chooser.fileSelectionMode)
+        assertFalse(chooser.isAcceptAllFileFilterUsed)
+        assertFalse(chooser.isFileHidingEnabled, "Hidden directories such as ~/.sdkman must be visible")
+
+        val nullApproved =
+            chooseSdkmanDirectory {
+                object : JFileChooser() {
+                    override fun showOpenDialog(parent: Component?): Int = APPROVE_OPTION
+
+                    override fun getSelectedFile(): File? = null
+                }
+            }
+        assertNull(nullApproved)
+
+        val expected = Path.of("/tmp/.sdkman")
+        val selectedApproved =
+            chooseSdkmanDirectory {
+                object : JFileChooser() {
+                    override fun showOpenDialog(parent: Component?): Int = APPROVE_OPTION
+
+                    override fun getSelectedFile(): File = expected.toFile()
+                }
+            }
+        assertEquals(expected, selectedApproved)
+    }
+
+    @Test
+    fun chooseAndSaveRejectsControlCharactersAndOversizedPaths() =
+        runBlocking {
+            val preferences = InMemoryPreferences()
+
+            val controlPaths =
+                listOf(
+                    Path.of("/tmp/sdkman\nline"),
+                    Path.of("/tmp/sdkman\rline"),
+                    Path.of("/tmp/sdkman\u007Fdir"),
+                )
+            controlPaths.forEach { badPath ->
+                val service = JvmSdkmanHomeConfigurationService(preferences, chooseDirectory = { badPath })
+                val result = assertNotNull(service.chooseAndSave())
+                assertFalse(result.success, "Expected control-character path to be rejected")
+                assertTrue(result.message.contains("control", ignoreCase = true), result.message)
+                assertNull(service.configuredPath())
+            }
+
+            val oversizedSegments = List(100) { "segment-${"a".repeat(90)}" }
+            val oversizedPath = Path.of("/", *oversizedSegments.toTypedArray())
+            assertTrue(oversizedPath.toString().length > Preferences.MAX_VALUE_LENGTH)
+            val oversizedService = JvmSdkmanHomeConfigurationService(preferences, chooseDirectory = { oversizedPath })
+            val oversizedResult = assertNotNull(oversizedService.chooseAndSave())
+            assertFalse(oversizedResult.success, "Expected path exceeding Preferences.MAX_VALUE_LENGTH to be rejected")
+            assertNull(oversizedService.configuredPath())
+            assertTrue(preferences.values.isEmpty())
+        }
+
+    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
+    @Test
+    fun chooseAndSaveKeepsDirectoryChooserOutsideMutexAndSerializesPreferenceSections() =
+        runBlocking {
+            val directory = Files.createTempDirectory("zephyr-sdkman-mutex-")
+            try {
+                directory.resolve("candidates").createDirectories()
+                val preferences = InMemoryPreferences()
+                val lock = Mutex()
+                val chooserEntered = CompletableDeferred<Unit>()
+                val releaseChooser = CompletableDeferred<Unit>()
+                val service =
+                    JvmSdkmanHomeConfigurationService(
+                        preferences = preferences,
+                        chooseDirectory = {
+                            chooserEntered.complete(Unit)
+                            runBlocking { releaseChooser.await() }
+                            directory
+                        },
+                        lock = lock,
+                    )
+
+                val saveJob = async { service.chooseAndSave() }
+                withTimeout(5.seconds) { chooserEntered.await() }
+
+                // Lock must NOT be held while the directory chooser is open.
+                assertFalse(lock.isLocked)
+                assertNull(withTimeout(5.seconds) { service.configuredPath() })
+                assertTrue(withTimeout(5.seconds) { service.clear() }.success)
+
+                // Holding the lock prevents the preference persistence critical section from completing until released.
+                lock.lock()
+                try {
+                    releaseChooser.complete(Unit)
+                    assertFalse(saveJob.isCompleted)
+                } finally {
+                    lock.unlock()
+                }
+
+                val saved = assertNotNull(withTimeout(5.seconds) { saveJob.await() })
+                assertTrue(saved.success)
+                assertEquals(directory.toAbsolutePath().normalize().toString(), service.configuredPath())
+            } finally {
+                directory.deleteRecursively()
+            }
         }
 }

@@ -92,7 +92,6 @@ class ZephyrViewModel(
             launchQueuedOperation = ::launchQueuedOperation,
             beginRefresh = ::beginRefresh,
             releaseBusyToken = ::releaseBusyToken,
-            onDismissPendingTransaction = { transactions.dismissTransaction() },
             onCancelLocalOnlyAuditUpTo = { audits.cancelUpTo(it) },
             onClearLocalOnlyBaseline = { audits.clearBaseline() },
             onFail = { message, cause, shouldPublish ->
@@ -107,7 +106,7 @@ class ZephyrViewModel(
             workScope = workScope,
             operationMutex = operationMutex,
             nextBusyToken = ::nextBusyToken,
-            currentLiveOperationIds = { transactions.liveOperationIds },
+            currentOperationState = { transactions.currentState },
             checkOnline = { auditGeneration -> reads.checkOnline(auditGeneration = auditGeneration) },
             onCancelStorageReadUpTo = { reads.cancelStorageReadUpTo(it) },
             onFail = { message, cause, shouldPublish ->
@@ -204,15 +203,43 @@ class ZephyrViewModel(
     fun navigate(route: ZephyrRoute) {
         if (_state.value !is ZephyrUiState.Ready) return
         reads.cancelDetailRead()
-        _state.updateReady { ready ->
-            ready
-                .copy(
-                    route = route,
-                    previousRoute = if (route is ZephyrRoute.JdkDetail || route is ZephyrRoute.SdkDetail) ready.route else null,
-                    selectedCandidate = null,
-                    detailLoadingCandidate = null,
-                ).withClearedError()
-        }
+        val updated =
+            _state.tryUpdateReady(default = false) { ready ->
+                ready
+                    .copy(
+                        route = route,
+                        previousRoute =
+                            if (route is ZephyrRoute.JdkDetail || route is ZephyrRoute.SdkDetail) {
+                                ready.route
+                            } else {
+                                null
+                            },
+                        selectedCandidate = null,
+                        detailLoadingCandidate = null,
+                    ).withClearedError() to true
+            }
+        if (!updated) return
+        triggerRouteLoads(route)
+    }
+
+    fun goBack() {
+        if (_state.value !is ZephyrUiState.Ready) return
+        reads.cancelDetailRead()
+        val targetRoute =
+            _state.tryUpdateReady<ZephyrRoute?>(default = null) { ready ->
+                val destination = ready.previousRoute ?: ZephyrRoute.Overview
+                ready
+                    .copy(
+                        route = destination,
+                        previousRoute = null,
+                        selectedCandidate = null,
+                        detailLoadingCandidate = null,
+                    ).withClearedError() to destination
+            } ?: return
+        triggerRouteLoads(targetRoute)
+    }
+
+    private fun triggerRouteLoads(route: ZephyrRoute) {
         when (route) {
             is ZephyrRoute.JdkDetail -> {
                 reads.loadDetail(route.candidate)
@@ -224,7 +251,7 @@ class ZephyrViewModel(
 
             ZephyrRoute.BrowseJdks -> {
                 reads.ensureCatalog()
-                reads.loadDetail("java")
+                reads.loadDetail("java", trigger = DetailLoadTrigger.PairedNavigation)
             }
 
             ZephyrRoute.BrowseSdks,
@@ -253,20 +280,6 @@ class ZephyrViewModel(
             ZephyrRoute.Settings,
             ZephyrRoute.About,
             -> {}
-        }
-    }
-
-    fun goBack() {
-        if (_state.value !is ZephyrUiState.Ready) return
-        reads.cancelDetailRead()
-        _state.updateReady { ready ->
-            ready
-                .copy(
-                    route = ready.previousRoute ?: ZephyrRoute.Overview,
-                    previousRoute = null,
-                    selectedCandidate = null,
-                    detailLoadingCandidate = null,
-                ).withClearedError()
         }
     }
 
@@ -390,6 +403,8 @@ class ZephyrViewModel(
                     invalidatedState.copy(
                         detailLoadingCandidate = null,
                         isCatalogLoading = false,
+                        pendingTransaction = null,
+                        pendingTransactionDiskImpact = null,
                         transactionPreviewLoading = false,
                         transactionPreviewGeneration = nextPreviewGeneration,
                         connectivityStatus = ready.connectivityStatus.restoreNonChecking(),
@@ -494,19 +509,43 @@ class ZephyrViewModel(
 
     private fun nextBusyToken(): Long = nextBusyTokenCounter.getAndUpdate { it + 1L }
 
-    private fun beginRefresh(): Long? {
+    private fun beginRefresh(dismissPendingReview: Boolean): Long? {
         val token = nextBusyToken()
-        return _state.tryUpdateReady(default = null) { ready ->
-            val liveIds = transactions.liveOperationIds
-            if (ready.hasActiveOrLiveOperation(liveIds)) {
-                ready to null
-            } else {
-                ready
-                    .withDerivedRefreshing(busyTokens = ready.viewModelBusyTokens + token, liveOperationIds = liveIds)
-                    .withClearedError()
-                    .copy(lastOutcome = null) to token
-            }
+        val claimed =
+            _state.tryUpdateReady<Pair<Long, Long?>?>(default = null) { ready ->
+                val operationState = transactions.currentState
+                val liveIds = operationState.liveOperationIds
+                if (ready.hasActiveOrLiveOperation(liveIds)) {
+                    ready to null
+                } else {
+                    val nextPreviewGeneration =
+                        if (dismissPendingReview) ready.transactionPreviewGeneration + 1L else null
+                    val base =
+                        ready
+                            .withDerivedRefreshing(
+                                busyTokens = ready.viewModelBusyTokens + token,
+                                liveOperationIds = liveIds,
+                            ).withClearedError(ledgerFailure = operationState.ledgerFailure)
+                            .copy(lastOutcome = null)
+                    val updated =
+                        if (nextPreviewGeneration != null) {
+                            base.copy(
+                                pendingTransaction = null,
+                                pendingTransactionDiskImpact = null,
+                                transactionPreviewLoading = false,
+                                transactionPreviewGeneration = nextPreviewGeneration,
+                            )
+                        } else {
+                            base
+                        }
+                    updated to (token to nextPreviewGeneration)
+                }
+            } ?: return null
+        val (claimedToken, cancelledPreviewGeneration) = claimed
+        if (cancelledPreviewGeneration != null) {
+            transactions.cancelPendingReviewWork(cancelledPreviewGeneration)
         }
+        return claimedToken
     }
 
     private fun releaseBusyToken(token: Long) {

@@ -7,7 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -110,7 +110,10 @@ internal fun ToolchainProfilesScreen(
             modifier = Modifier.fillMaxSize(),
             spacing = metrics.spacing,
         ) {
-            items(settings.toolchainProfiles, key = ToolchainProfile::name) { profile ->
+            itemsIndexed(
+                settings.toolchainProfiles,
+                key = { index, profile -> "$index:${profile.name}" },
+            ) { index, profile ->
                 val presentation =
                     remember(profile, state.candidates, installedByName) {
                         val validationIssue = profile.validationIssue()
@@ -275,7 +278,10 @@ internal fun ToolchainProfilesScreen(
                                 label = "Delete profile",
                                 onClick = {
                                     onSettingsChange {
-                                        it.copy(toolchainProfiles = it.toolchainProfiles - profile)
+                                        it.copy(
+                                            toolchainProfiles =
+                                                it.toolchainProfiles.filterIndexed { i, _ -> i != index },
+                                        )
                                     }
                                 },
                             )

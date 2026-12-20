@@ -6,15 +6,12 @@ import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.storage.AtomicDocumentStore
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
-import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
-import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.util.EnumSet
 import java.util.UUID
@@ -23,8 +20,9 @@ internal class SdkmanFilesystemManager(
     private val readSymbolicLink: (Path) -> Path = Files::readSymbolicLink,
 ) {
     /**
-     * Ensures [sdkmanHome] has the canonical SDKMAN directory layout (`candidates/`, `etc/`, `var/`,
-     * `var/metadata/`, `tmp/`, `ext/`) without touching any existing CLI files or user extensions.
+     * Initializes a new standalone [sdkmanHome] with the canonical SDKMAN directory layout
+     * (`candidates/`, `etc/`, `ext/`, `tmp/`, `var/`, `var/metadata/`) plus default `var/platform`
+     * and `etc/config` files when missing.
      */
     fun bootstrapStandaloneHome(
         sdkmanHome: Path,
@@ -44,7 +42,29 @@ internal class SdkmanFilesystemManager(
             throw IOException("Refusing to initialize symlinked SDKMAN home directory.")
         }
         val canonicalHome = normalizedHome.toRealPath()
-        for (dirName in listOf("candidates", "etc", "ext", "tmp", "var")) {
+        ensureSafeSubdirectory(canonicalHome, "ext")
+        ensureRuntimeLayoutInCanonicalHome(canonicalHome, platform)
+    }
+
+    /**
+     * Ensures an existing or coexisting [sdkmanHome] has the runtime directories and default
+     * metadata files Zephyr operates on (`candidates/`, `etc/`, `tmp/`, `var/`, `var/metadata/`,
+     * `var/platform`, `etc/config`) while leaving CLI/user directories such as `ext/`, `bin/`,
+     * `src/`, `libexec/`, and `contrib/` untouched per `docs/SDKMAN_CORE_SPEC.md` §4.2.
+     */
+    fun ensureRuntimeLayout(
+        sdkmanHome: Path,
+        platform: SdkmanPlatform,
+    ) {
+        val canonicalHome = requireCanonicalHome(sdkmanHome)
+        ensureRuntimeLayoutInCanonicalHome(canonicalHome, platform)
+    }
+
+    private fun ensureRuntimeLayoutInCanonicalHome(
+        canonicalHome: Path,
+        platform: SdkmanPlatform,
+    ) {
+        for (dirName in listOf("candidates", "etc", "tmp", "var")) {
             ensureSafeSubdirectory(canonicalHome, dirName)
         }
         val varDir = canonicalHome.resolve("var")
@@ -343,40 +363,34 @@ internal class SdkmanFilesystemManager(
             Files.deleteIfExists(root)
             return
         }
-        ensureOwnerDirectoryWritable(root)
-        Files.walkFileTree(
-            root,
-            object : SimpleFileVisitor<Path>() {
-                override fun preVisitDirectory(
-                    dir: Path,
-                    attrs: BasicFileAttributes,
-                ): FileVisitResult {
-                    if (attrs.isSymbolicLink || Files.isSymbolicLink(dir)) {
-                        Files.deleteIfExists(dir)
-                        return FileVisitResult.SKIP_SUBTREE
-                    }
-                    ensureOwnerDirectoryWritable(dir)
-                    return FileVisitResult.CONTINUE
+        val stack = ArrayDeque<Pair<Path, Boolean>>()
+        stack.addLast(root to false)
+        while (stack.isNotEmpty()) {
+            val (dir, visited) = stack.removeLast()
+            if (Files.isSymbolicLink(dir)) {
+                Files.deleteIfExists(dir)
+                continue
+            }
+            if (visited) {
+                Files.deleteIfExists(dir)
+                continue
+            }
+            ensureOwnerDirectoryWritable(dir)
+            stack.addLast(dir to true)
+            val children =
+                try {
+                    Files.list(dir).use { stream -> stream.toList() }
+                } catch (_: NoSuchFileException) {
+                    continue
                 }
-
-                override fun visitFile(
-                    file: Path,
-                    attrs: BasicFileAttributes,
-                ): FileVisitResult {
-                    Files.deleteIfExists(file)
-                    return FileVisitResult.CONTINUE
+            for (child in children) {
+                if (Files.isSymbolicLink(child) || !Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(child)
+                } else {
+                    stack.addLast(child to false)
                 }
-
-                override fun postVisitDirectory(
-                    dir: Path,
-                    exc: IOException?,
-                ): FileVisitResult {
-                    if (exc != null) throw exc
-                    Files.deleteIfExists(dir)
-                    return FileVisitResult.CONTINUE
-                }
-            },
-        )
+            }
+        }
     }
 
     private fun linkTargetsVersionDir(
@@ -393,7 +407,7 @@ internal class SdkmanFilesystemManager(
         if (resolved == versionDir) {
             return true
         }
-        if (resolved.fileName == versionDir.fileName && Files.exists(resolved)) {
+        if (Files.exists(resolved)) {
             val canonicalTarget =
                 try {
                     resolved.toRealPath()

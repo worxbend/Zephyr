@@ -1,5 +1,34 @@
 #!/bin/sh
 set -eu
 
-app_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+self=$0
+case $self in
+    */*) ;;
+    *)
+        if found=$(command -v -- "$self" 2>/dev/null); then
+            self=$found
+        fi
+        ;;
+esac
+
+if resolved=$(readlink -f -- "$self" 2>/dev/null); then
+    self=$resolved
+else
+    while [ -L "$self" ]; do
+        link_dir=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd -P)
+        target=$(readlink -- "$self")
+        case $target in
+            /*) self=$target ;;
+            *) self=$link_dir/$target ;;
+        esac
+    done
+fi
+
+app_dir=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd -P)
+if [ ! -x "$app_dir/usr/lib/zephyr/bin/com.worxbend.zephyr" ] && \
+   [ -n "${APPDIR-}" ] && \
+   [ -x "$APPDIR/usr/lib/zephyr/bin/com.worxbend.zephyr" ]; then
+    app_dir=$(CDPATH='' cd -- "$APPDIR" && pwd -P)
+fi
+
 exec "$app_dir/usr/lib/zephyr/bin/com.worxbend.zephyr" "$@"

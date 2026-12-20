@@ -2,6 +2,9 @@ package com.worxbend.zephyr.sdkman
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import com.sun.net.httpserver.HttpsConfigurator
+import com.sun.net.httpserver.HttpsParameters
+import com.sun.net.httpserver.HttpsServer
 import com.worxbend.zephyr.data.ProxyEnvironmentProvider
 import com.worxbend.zephyr.domain.ConnectivityOutcome
 import com.worxbend.zephyr.domain.ConnectivityRouteKind
@@ -12,6 +15,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.Authenticator
 import java.net.InetSocketAddress
@@ -20,12 +24,22 @@ import java.net.ServerSocket
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.Signature
+import java.security.cert.CertPathBuilderException
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -34,9 +48,12 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
+import kotlin.time.TimeSource
 
 class JdkHttpSdkmanApiClientTest {
     @Test
@@ -885,6 +902,467 @@ class JdkHttpSdkmanApiClientTest {
             }
         }
 
+    @Test
+    fun rejectsUntrustedSelfSignedTlsCertDoesNotRetryAndClassifiesConnectivityAsTls() =
+        runBlocking {
+            val tlsConnections = AtomicInteger(0)
+            withMockHttpsServer(
+                onTlsConfigure = { tlsConnections.incrementAndGet() },
+                handler = { exchange -> respondText(exchange, 200, "java,kotlin") },
+            ) { httpsBaseUrl ->
+                val client =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$httpsBaseUrl/2",
+                        brokerApiBase = "$httpsBaseUrl/2/broker",
+                    )
+                val insecureRetryConfig =
+                    SdkmanConfig(
+                        insecureSslRequested = true,
+                        retryCount = 3,
+                        retryMaxTimeSeconds = 10,
+                    )
+
+                val apiError =
+                    assertFailsWith<SdkmanApiException> {
+                        client.fetchCandidateIds(insecureRetryConfig, 5.seconds)
+                    }
+                assertTrue(
+                    causeChainContains(apiError) {
+                        it is SSLException || it is CertificateException || it is CertPathBuilderException
+                    },
+                    "Expected TLS exception in cause chain, got: ${causeChainSummary(apiError)}",
+                )
+                assertEquals(
+                    1,
+                    tlsConnections.get(),
+                    "Untrusted TLS failures must never be retried even when retryCount > 0 and insecureSslRequested = true",
+                )
+
+                val health = client.probeHealth(insecureRetryConfig, 5.seconds)
+                assertEquals(ConnectivityRouteKind.Direct, health.route)
+                assertEquals(ConnectivityOutcome.Tls, health.outcome)
+                assertEquals(
+                    2,
+                    tlsConnections.get(),
+                    "probeHealth must also not retry TLS failures",
+                )
+            }
+        }
+
+    @Test
+    fun failsClosedOnMalformedSchemelessOrUnsupportedProxySchemesWithoutLeakingCredentials() =
+        runBlocking {
+            val invalidProxyCases =
+                listOf(
+                    "http://alice:s3cr3t@[::bad",
+                    "proxy.corp.example:8080",
+                    "alice:s3cr3t@proxy.corp.example:8080",
+                    "https://alice:s3cr3t@proxy.corp.example:8443",
+                    "socks5://alice:s3cr3t@proxy.corp.example:1080",
+                    "http://:8080",
+                    "http://alice:s3cr3t@proxy.corp.example:0",
+                    "http://alice:s3cr3t@proxy.corp.example:",
+                    "http://alice:s3cr3t@proxy.corp.example:99999",
+                    "http://alice:bad%ZZs3cr3t@proxy.corp.example:8080",
+                    "http://alice:bad%2@proxy.corp.example:8080",
+                )
+
+            invalidProxyCases.forEach { rawProxy ->
+                val error =
+                    assertFailsWith<SdkmanApiException>("Expected fail-closed rejection for proxy: $rawProxy") {
+                        JdkHttpSdkmanApiClient.resolveProxy(mapOf("HTTPS_PROXY" to rawProxy))
+                    }
+                val combined = causeChainMessages(error)
+                assertFalse("s3cr3t" in combined, "Proxy error leaked password for $rawProxy: $combined")
+                assertFalse("alice" in combined, "Proxy error leaked username for $rawProxy: $combined")
+                assertFalse(rawProxy in combined, "Proxy error echoed raw URL for $rawProxy: $combined")
+            }
+
+            // When a configured proxy is invalid or unsupported, API calls fail closed without contacting origin
+            // and probeHealth reports ConnectivityRouteKind.Proxy.
+            val originHits = AtomicInteger(0)
+            withMockServer({ exchange ->
+                originHits.incrementAndGet()
+                respondText(exchange, 200, "000000000000000000000000")
+            }) { baseUrl ->
+                val brokenProxyClient =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$baseUrl/2",
+                        brokerApiBase = "$baseUrl/2/broker",
+                        proxyEnvironmentProvider =
+                            ProxyEnvironmentProvider {
+                                mapOf("HTTPS_PROXY" to "https://alice:s3cr3t@127.0.0.1:8443")
+                            },
+                    )
+                val apiFailure =
+                    assertFailsWith<SdkmanApiException> {
+                        brokenProxyClient.fetchCandidateIds(SdkmanConfig.Default, 5.seconds)
+                    }
+                assertFalse("s3cr3t" in causeChainMessages(apiFailure))
+                assertFalse("alice" in causeChainMessages(apiFailure))
+
+                val health = brokenProxyClient.probeHealth(SdkmanConfig.Default, 5.seconds)
+                assertEquals(ConnectivityRouteKind.Proxy, health.route)
+                assertNotEquals(ConnectivityOutcome.Online, health.outcome)
+                assertEquals(0, originHits.get(), "Origin must not be contacted when proxy resolution fails closed")
+            }
+        }
+
+    @Test
+    fun boundsHttpClientTeardownAfterTimedOutFirstAttempt() =
+        runBlocking {
+            val attempts = AtomicInteger(0)
+            val releaseHungFirstAttempt = CountDownLatch(1)
+            try {
+                withMockServer({ exchange ->
+                    val attempt = attempts.incrementAndGet()
+                    if (attempt == 1) {
+                        // Hold connection open far longer than the client teardown grace timeout.
+                        releaseHungFirstAttempt.await(30, TimeUnit.SECONDS)
+                        respondText(exchange, 200, "late-response")
+                    } else {
+                        respondText(exchange, 200, "25.0.5.1+2-tem")
+                    }
+                }) { baseUrl ->
+                    val client =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$baseUrl/2",
+                            brokerApiBase = "$baseUrl/2/broker",
+                        )
+                    val retryConfig = SdkmanConfig(retryCount = 1, retryMaxTimeSeconds = 10)
+                    val mark = TimeSource.Monotonic.markNow()
+                    val result =
+                        withTimeout(6.seconds) {
+                            client.fetchDefaultVersion("java", retryConfig, 250.milliseconds)
+                        }
+                    val elapsed = mark.elapsedNow()
+                    assertEquals("25.0.5.1+2-tem", result)
+                    assertEquals(2, attempts.get())
+                    assertTrue(
+                        elapsed < 5.seconds,
+                        "Expected bounded HttpClient teardown after hung first attempt, took $elapsed",
+                    )
+                }
+            } finally {
+                releaseHungFirstAttempt.countDown()
+            }
+        }
+
+    @Test
+    fun cancelsStalledStreamsOnSingleThreadedIoDispatcherWithoutDeadlock() =
+        runBlocking {
+            val metadataChunkSent = CountDownLatch(1)
+            val artifactChunkSent = CountDownLatch(1)
+            val releaseServer = CountDownLatch(1)
+            val singleThreadIo = Dispatchers.IO.limitedParallelism(1)
+            val tmpDir = sdkmanTestDirectory("sdkman-http-single-thread-cancel-")
+            try {
+                withMockServer({ exchange ->
+                    when (exchange.requestURI.rawPath) {
+                        "/2/candidates/all" -> {
+                            exchange.sendResponseHeaders(200, 0)
+                            exchange.responseBody.use { out ->
+                                out.write("java,".toByteArray(StandardCharsets.UTF_8))
+                                out.flush()
+                                metadataChunkSent.countDown()
+                                releaseServer.await(15, TimeUnit.SECONDS)
+                            }
+                        }
+
+                        "/stalled-single-thread" -> {
+                            exchange.sendResponseHeaders(200, 0)
+                            exchange.responseBody.use { out ->
+                                out.write(ByteArray(4096) { 0x33 })
+                                out.flush()
+                                artifactChunkSent.countDown()
+                                releaseServer.await(15, TimeUnit.SECONDS)
+                            }
+                        }
+
+                        else -> {
+                            respondText(exchange, 404, "")
+                        }
+                    }
+                }) { baseUrl ->
+                    val client =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$baseUrl/2",
+                            brokerApiBase = "$baseUrl/2/broker",
+                            ioDispatcher = singleThreadIo,
+                        )
+
+                    // 1. Stalled metadata readBoundedStream cancels cleanly on a 1-thread dispatcher.
+                    val metaJob =
+                        async(Dispatchers.Default) {
+                            client.fetchCandidateIds(SdkmanConfig.Default, 15.seconds)
+                        }
+                    assertTrue(metadataChunkSent.await(5, TimeUnit.SECONDS), "Metadata server did not send initial chunk")
+                    delay(50)
+                    metaJob.cancel(CancellationException("cancel metadata read"))
+                    withTimeout(3.seconds) {
+                        assertFailsWith<CancellationException> { metaJob.await() }
+                    }
+
+                    // 2. Stalled artifact streamToFile cancels cleanly on a 1-thread dispatcher and removes partial file.
+                    val dest = tmpDir.resolve("stalled-single.bin")
+                    val spec =
+                        BrokerDownloadSpec(
+                            candidate = "java",
+                            version = "21.0.5-tem",
+                            platform = SdkmanPlatform.LinuxX64,
+                            downloadUrl = "$baseUrl/stalled-single-thread",
+                            archiveType = SdkmanArchiveType.TarGz,
+                        )
+                    val dlJob =
+                        async(Dispatchers.Default) {
+                            client.downloadArtifact(spec, dest, SdkmanConfig.Default, 15.seconds)
+                        }
+                    assertTrue(artifactChunkSent.await(5, TimeUnit.SECONDS), "Artifact server did not send initial chunk")
+                    withTimeout(3.seconds) {
+                        while (!Files.exists(dest) || Files.size(dest) <= 0L) {
+                            delay(5)
+                        }
+                    }
+                    dlJob.cancel(CancellationException("cancel artifact download"))
+                    withTimeout(3.seconds) {
+                        assertFailsWith<CancellationException> { dlJob.await() }
+                    }
+                    assertFalse(Files.exists(dest), "Partial download must be removed after single-thread cancellation")
+                }
+            } finally {
+                releaseServer.countDown()
+                tmpDir.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun preservesArtifactRetryDeadlineAndStopsImmediatelyWhenRetryBudgetExpiresAfterBackoff() =
+        runBlocking {
+            val client = JdkHttpSdkmanApiClient()
+
+            // 1. Artifact download retries preserve the full 10-minute attemptTimeout instead of clamping to 60s retryMaxTimeSeconds.
+            val artifactTimeSource = TestTimeSource()
+            val observedArtifactDeadlines = mutableListOf<Duration>()
+            val artifactResult =
+                client.executeWithRetries(
+                    config = SdkmanConfig(retryCount = 2, retryMaxTimeSeconds = 60),
+                    attemptTimeout = 10.minutes,
+                    isArtifactDownload = true,
+                    timeSource = artifactTimeSource,
+                    delayFn = { backoff -> artifactTimeSource += backoff },
+                ) { attemptDeadline, _ ->
+                    observedArtifactDeadlines += attemptDeadline
+                    if (observedArtifactDeadlines.size == 1) {
+                        artifactTimeSource += 5.seconds
+                        throw JdkHttpSdkmanApiClient.RetryableRequestFailure(
+                            SdkmanApiException("Transient HTTP 503", statusCode = 503),
+                        )
+                    }
+                    "ok"
+                }
+            assertEquals("ok", artifactResult)
+            assertEquals(listOf(10.minutes, 10.minutes), observedArtifactDeadlines)
+
+            // 2. When remaining retry budget expires during backoff delay, immediately rethrow without launching another attempt.
+            val budgetTimeSource = TestTimeSource()
+            val budgetAttempts = AtomicInteger(0)
+            val expectedFailure = SdkmanApiException("Transient HTTP 503", statusCode = 503)
+            val thrown =
+                assertFailsWith<SdkmanApiException> {
+                    client.executeWithRetries(
+                        config = SdkmanConfig(retryCount = 3, retryMaxTimeSeconds = 2),
+                        attemptTimeout = 10.seconds,
+                        isArtifactDownload = false,
+                        timeSource = budgetTimeSource,
+                        delayFn = { _ ->
+                            // Simulate scheduler overshooting the remaining budget during backoff.
+                            budgetTimeSource += 600.milliseconds
+                        },
+                    ) { _, _ ->
+                        budgetAttempts.incrementAndGet()
+                        budgetTimeSource += 1500.milliseconds
+                        throw JdkHttpSdkmanApiClient.RetryableRequestFailure(expectedFailure)
+                    }
+                }
+            assertEquals(expectedFailure.message, thrown.message)
+            assertEquals(503, thrown.statusCode)
+            assertEquals(1, budgetAttempts.get(), "Must not launch another attempt after retry budget expires during backoff")
+        }
+
+    @Test
+    fun classifiesProbeHealthOnRetryExhausted503NonHttpsRedirectAndOversizedResponseAsService() =
+        runBlocking {
+            val exhausted503Hits = AtomicInteger(0)
+            withMockServer({ exchange ->
+                when (exchange.requestURI.rawPath) {
+                    "/exhausted503/2/healthcheck" -> {
+                        exhausted503Hits.incrementAndGet()
+                        respondText(exchange, 503, "Service Unavailable")
+                    }
+
+                    "/portal-redirect/2/healthcheck" -> {
+                        exchange.responseHeaders.add("Location", "http://portal/login")
+                        exchange.sendResponseHeaders(302, -1)
+                        exchange.close()
+                    }
+
+                    "/oversized/2/healthcheck" -> {
+                        exchange.responseHeaders.add("Content-Length", (SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES + 1024L).toString())
+                        exchange.sendResponseHeaders(200, SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES + 1024L)
+                        exchange.close()
+                    }
+
+                    else -> {
+                        respondText(exchange, 404, "")
+                    }
+                }
+            }) { baseUrl ->
+                val exhaustedClient =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$baseUrl/exhausted503/2",
+                        brokerApiBase = "$baseUrl/exhausted503/2/broker",
+                    )
+                val exhaustedHealth =
+                    exhaustedClient.probeHealth(
+                        SdkmanConfig(retryCount = 1, retryMaxTimeSeconds = 5),
+                        5.seconds,
+                    )
+                assertEquals(2, exhausted503Hits.get())
+                assertEquals(ConnectivityOutcome.Service, exhaustedHealth.outcome)
+
+                val portalClient =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$baseUrl/portal-redirect/2",
+                        brokerApiBase = "$baseUrl/portal-redirect/2/broker",
+                    )
+                val portalHealth = portalClient.probeHealth(SdkmanConfig.Default, 5.seconds)
+                assertEquals(ConnectivityOutcome.Service, portalHealth.outcome)
+
+                val oversizedClient =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$baseUrl/oversized/2",
+                        brokerApiBase = "$baseUrl/oversized/2/broker",
+                    )
+                val oversizedHealth = oversizedClient.probeHealth(SdkmanConfig.Default, 5.seconds)
+                assertEquals(ConnectivityOutcome.Service, oversizedHealth.outcome)
+            }
+        }
+
+    @Test
+    fun parsesRfc6266And5987ContentDispositionAndFailsClosedOnUnrecognizedArchiveHeader() =
+        runBlocking {
+            assertEquals(
+                "jdk-21.0.5.tar.gz",
+                SdkmanArchiveType.parseContentDispositionFilename(
+                    "attachment; filename=\"jdk-21.0.5.tar.gz\"; creation-date=\"Wed, 12 Feb 1997 16:29:51 -0500\"",
+                ),
+            )
+            assertEquals(
+                "kotlin-2.5.0.zip",
+                SdkmanArchiveType.parseContentDispositionFilename("attachment; filename=kotlin-2.5.0.zip; size=42"),
+            )
+            assertEquals(
+                "jdk;21.tar.gz",
+                SdkmanArchiveType.parseContentDispositionFilename("attachment; filename=\"jdk;21.tar.gz\"; size=10"),
+            )
+            assertEquals(
+                "jdk-25.0.5.1+2-tem.tar.gz",
+                SdkmanArchiveType.parseContentDispositionFilename(
+                    "attachment; filename=\"fallback.zip\"; filename*=UTF-8''jdk-25.0.5.1%2B2-tem.tar.gz",
+                ),
+            )
+            assertEquals(
+                "kotlin 2.5.0.zip",
+                SdkmanArchiveType.parseContentDispositionFilename(
+                    "attachment; filename*=utf-8'en'kotlin%202.5.0.zip",
+                ),
+            )
+            assertNull(
+                SdkmanArchiveType.parseContentDispositionFilename("inline; comment=\"not-a-filename.zip\""),
+            )
+
+            // Multi-parameter Content-Disposition & filename* resolve archive type properly.
+            assertEquals(
+                SdkmanArchiveType.TarGz,
+                SdkmanArchiveType.fromHeaderOrUrl(
+                    headerValue = null,
+                    url = "https://cdn.example/download/42",
+                    contentDisposition = "attachment; filename=\"jdk-21.0.5.tar.gz\"; size=12345",
+                ),
+            )
+            assertEquals(
+                SdkmanArchiveType.TarGz,
+                SdkmanArchiveType.fromHeaderOrUrl(
+                    headerValue = null,
+                    url = "https://cdn.example/download/42",
+                    contentDisposition = "attachment; filename=\"fallback.zip\"; filename*=UTF-8''real%20jdk.tar.gz",
+                ),
+            )
+            assertEquals(
+                SdkmanArchiveType.Unknown,
+                SdkmanArchiveType.fromHeaderOrUrl(
+                    headerValue = null,
+                    url = "https://cdn.example/download/42",
+                    contentDisposition = "inline; comment=\"fake.zip\"",
+                ),
+            )
+
+            // Explicit unrecognized X-Sdkman-ArchiveType (including bare "gz") fails closed to Unknown
+            // and cannot be overridden by Content-Disposition or URL suffix.
+            assertEquals(
+                SdkmanArchiveType.Unknown,
+                SdkmanArchiveType.fromHeaderOrUrl(
+                    headerValue = "gz",
+                    url = "https://cdn.example/file.zip",
+                    contentDisposition = "attachment; filename=\"file.tar.gz\"",
+                ),
+            )
+            assertEquals(
+                SdkmanArchiveType.Unknown,
+                SdkmanArchiveType.fromHeaderOrUrl(
+                    headerValue = "7z",
+                    url = "https://cdn.example/file.zip",
+                    contentDisposition = "attachment; filename=\"file.zip\"",
+                ),
+            )
+
+            // End-to-end broker resolve + downloadArtifact preserves Unknown for explicit unrecognized X-Sdkman-ArchiveType.
+            val tmpDir = sdkmanTestDirectory("sdkman-http-archive-header-")
+            try {
+                withMockServer({ exchange ->
+                    when (exchange.requestURI.rawPath) {
+                        "/2/broker/download/kotlin/2.5.0/linuxx64" -> {
+                            exchange.responseHeaders.add("Location", "/cdn/kotlin-2.5.0.zip")
+                            exchange.responseHeaders.add("X-Sdkman-ArchiveType", "7z")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        "/cdn/kotlin-2.5.0.zip" -> {
+                            exchange.responseHeaders.add("Content-Disposition", "attachment; filename=\"kotlin-2.5.0.zip\"; size=4")
+                            respondText(exchange, 200, "data")
+                        }
+
+                        else -> {
+                            respondText(exchange, 404, "")
+                        }
+                    }
+                }) { baseUrl ->
+                    val client =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$baseUrl/2",
+                            brokerApiBase = "$baseUrl/2/broker",
+                        )
+                    val spec = client.resolveBrokerDownload("kotlin", "2.5.0", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                    assertEquals(SdkmanArchiveType.Unknown, spec.archiveType)
+                    val downloaded = client.downloadArtifact(spec, tmpDir.resolve("pkg.bin"), SdkmanConfig.Default, 5.seconds)
+                    assertEquals(SdkmanArchiveType.Unknown, downloaded.resolvedArchiveType)
+                }
+            } finally {
+                tmpDir.toFile().deleteRecursively()
+            }
+        }
+
     private suspend fun withMockServer(
         handler: (HttpExchange) -> Unit,
         block: suspend (String) -> Unit,
@@ -900,6 +1378,162 @@ class JdkHttpSdkmanApiClientTest {
             server.stop(0)
             executor.shutdownNow()
         }
+    }
+
+    private suspend fun withMockHttpsServer(
+        onTlsConfigure: () -> Unit = {},
+        handler: (HttpExchange) -> Unit,
+        block: suspend (String) -> Unit,
+    ) {
+        val sslContext = createSelfSignedLoopbackSslContext()
+        val server = HttpsServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val executor = Executors.newCachedThreadPool()
+        server.executor = executor
+        server.httpsConfigurator =
+            object : HttpsConfigurator(sslContext) {
+                override fun configure(params: HttpsParameters) {
+                    onTlsConfigure()
+                    super.configure(params)
+                }
+            }
+        server.createContext("/") { exchange -> handler(exchange) }
+        server.start()
+        try {
+            block("https://127.0.0.1:${server.address.port}")
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
+
+    private fun createSelfSignedLoopbackSslContext(): SSLContext {
+        val keyPair =
+            KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        val sha256WithRsaOid =
+            derTlv(0x06, byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B))
+        val sigAlg = derSequence(sha256WithRsaOid, derTlv(0x05, ByteArray(0)))
+        val cnOid = derTlv(0x06, byteArrayOf(0x55, 0x04, 0x03))
+        val cnValue = derTlv(0x0C, "localhost".toByteArray(StandardCharsets.UTF_8))
+        val name = derSequence(derTlv(0x31, derSequence(cnOid, cnValue)))
+        val validity =
+            derSequence(
+                derTlv(0x17, "200101000000Z".toByteArray(StandardCharsets.US_ASCII)),
+                derTlv(0x17, "491231235959Z".toByteArray(StandardCharsets.US_ASCII)),
+            )
+        val sanOid = derTlv(0x06, byteArrayOf(0x55, 0x1D, 0x11))
+        val sanValue =
+            derSequence(
+                derTlv(0x82, "localhost".toByteArray(StandardCharsets.US_ASCII)),
+                derTlv(0x87, byteArrayOf(127, 0, 0, 1)),
+            )
+        val extensions = derTlv(0xA3, derSequence(derSequence(sanOid, derTlv(0x04, sanValue))))
+        val tbsCert =
+            derSequence(
+                derTlv(0xA0, derTlv(0x02, byteArrayOf(0x02))),
+                derTlv(0x02, byteArrayOf(0x01)),
+                sigAlg,
+                name,
+                validity,
+                name,
+                keyPair.public.encoded,
+                extensions,
+            )
+        val signatureBytes =
+            Signature.getInstance("SHA256withRSA").run {
+                initSign(keyPair.private)
+                update(tbsCert)
+                sign()
+            }
+        val certDer = derSequence(tbsCert, sigAlg, derTlv(0x03, byteArrayOf(0x00) + signatureBytes))
+        val cert =
+            CertificateFactory
+                .getInstance("X.509")
+                .generateCertificate(ByteArrayInputStream(certDer)) as X509Certificate
+
+        val password = "changeit".toCharArray()
+        val keyStore =
+            KeyStore.getInstance("PKCS12").apply {
+                load(null, null)
+                setKeyEntry("loopback", keyPair.private, password, arrayOf(cert))
+            }
+        val kmf =
+            KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(keyStore, password)
+            }
+        return SSLContext.getInstance("TLS").apply {
+            init(kmf.keyManagers, null, null)
+        }
+    }
+
+    private fun derSequence(vararg elements: ByteArray): ByteArray {
+        val content = ByteArrayOutputStream()
+        elements.forEach { content.write(it) }
+        return derTlv(0x30, content.toByteArray())
+    }
+
+    private fun derTlv(
+        tag: Int,
+        value: ByteArray,
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(tag)
+        val len = value.size
+        when {
+            len < 0x80 -> {
+                out.write(len)
+            }
+
+            len <= 0xFF -> {
+                out.write(0x81)
+                out.write(len)
+            }
+
+            else -> {
+                out.write(0x82)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+        }
+        out.write(value)
+        return out.toByteArray()
+    }
+
+    private fun causeChainContains(
+        error: Throwable,
+        predicate: (Throwable) -> Boolean,
+    ): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth <= 12) {
+            if (predicate(current)) return true
+            current = current.cause
+            depth += 1
+        }
+        return false
+    }
+
+    private fun causeChainMessages(error: Throwable): String {
+        val builder = StringBuilder()
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth <= 12) {
+            builder.append(current.message.orEmpty()).append('\n')
+            current = current.cause
+            depth += 1
+        }
+        return builder.toString()
+    }
+
+    private fun causeChainSummary(error: Throwable): String {
+        val types = mutableListOf<String>()
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth <= 12) {
+            types += "${current.javaClass.name}: ${current.message}"
+            current = current.cause
+            depth += 1
+        }
+        return types.joinToString(" -> ")
     }
 
     private fun respondText(

@@ -46,11 +46,19 @@ fi
         self.image = self.root / "desktopApp/build/compose/binaries/main/app/com.worxbend.zephyr"
         self.launcher = self.image / "bin/com.worxbend.zephyr"
         self.jvm = self.image / "lib/runtime/lib/server/libjvm.so"
+        self.skiko_x64 = self.image / "lib/app/libskiko-linux-x64.so"
         self.binary(self.launcher, 62)
         self.binary(self.jvm, 62)
+        self.binary(self.skiko_x64, 62)
         self.config = self.image / "lib/app/com.worxbend.zephyr.cfg"
-        self.config.parent.mkdir(parents=True)
+        self.config.parent.mkdir(parents=True, exist_ok=True)
         self.config.write_text("[JavaOptions]\njava-options=-Djpackage.app-version=1.1.0\n")
+        self.runtime_release = self.image / "lib/runtime/release"
+        self.runtime_release.parent.mkdir(parents=True, exist_ok=True)
+        self.runtime_release.write_text(
+            'JAVA_VERSION="21.0.11"\n'
+            'MODULES="java.base java.datatransfer java.xml java.prefs java.desktop java.logging java.net.http jdk.crypto.ec"\n'
+        )
         gradle = self.root / "gradlew"
         gradle.write_text('#!/usr/bin/env bash\nprintf "GRADLE SHOULD NOT RUN\\n" >> "$CALLS"\nexit 99\n')
         gradle.chmod(0o755)
@@ -92,33 +100,103 @@ fi
         self.assertTrue((self.root / "dist/Zephyr-1.1.0-linux-amd64.flatpak").is_file())
 
     def test_arm64_bundle_contract(self):
+        self.skiko_x64.unlink()
+        skiko_arm64 = self.image / "lib/app/libskiko-linux-arm64.so"
+        self.binary(self.launcher, 183)
+        self.binary(self.jvm, 183)
+        self.binary(skiko_arm64, 183)
         for arch in ("aarch64", "arm64"):
             with self.subTest(arch=arch):
                 self.env["TEST_ARCH"] = arch
-                self.binary(self.launcher, 183)
-                self.binary(self.jvm, 183)
                 result = self.run_build()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("--arch=aarch64", self.log.read_text())
                 self.assertTrue((self.root / "dist/Zephyr-1.1.0-linux-arm64.flatpak").is_file())
 
-    def test_rejects_version_path_and_empty_version(self):
-        for version in ("", "../1.1.0", "v1.1.0", "1.1.0\n1.2.0"):
+    def test_accepts_files_without_trailing_newlines(self):
+        (self.root / "gradle.properties").write_text("zephyrVersion=1.1.0")
+        self.config.write_text("[JavaOptions]\njava-options=-Djpackage.app-version=1.1.0")
+        self.runtime_release.write_text(
+            'JAVA_VERSION="21.0.11"\n'
+            'MODULES="java.base java.prefs java.desktop java.net.http jdk.crypto.ec"'
+        )
+        result = self.run_build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rejects_version_path_leading_zero_and_empty_version(self):
+        for version in ("", "../1.1.0", "v1.1.0", "01.1.0", "1.01.0", "1.1.00", "1.1.0-rc1", "1.1.0\n1.2.0"):
             with self.subTest(version=version):
                 self.env["ZEPHYR_VERSION"] = version
                 self.reject("numeric major.minor.patch")
 
-    def test_rejects_stale_image_version(self):
+    def test_rejects_missing_or_duplicate_gradle_version(self):
+        (self.root / "gradle.properties").unlink()
+        self.reject("gradle.properties is missing")
+        for content in ("# no version\n", "zephyrVersion=1.1.0\nzephyrVersion=1.2.0\n"):
+            with self.subTest(content=content):
+                (self.root / "gradle.properties").write_text(content)
+                self.reject("exactly one zephyrVersion")
+
+    def test_rejects_stale_or_duplicate_image_version(self):
         self.env["ZEPHYR_VERSION"] = "1.2.0"
         self.reject("does not match requested")
+        self.env.pop("ZEPHYR_VERSION", None)
+        self.config.write_text(
+            "java-options=-Djpackage.app-version=1.1.0\n"
+            "java-options=-Djpackage.app-version=1.1.0\n"
+        )
+        self.reject("does not match requested")
 
-    def test_rejects_foreign_launcher(self):
-        self.binary(self.launcher, 183)
-        self.reject("architecture does not match")
+    def test_rejects_foreign_launcher_jvm_and_skiko(self):
+        for name, target in (("launcher", self.launcher), ("jvm", self.jvm), ("skiko", self.skiko_x64)):
+            with self.subTest(binary=name):
+                self.binary(target, 183)
+                self.reject("architecture does not match")
+                self.binary(target, 62)
 
-    def test_rejects_foreign_jvm(self):
-        self.binary(self.jvm, 183)
-        self.reject("architecture does not match")
+    def test_rejects_missing_or_non_elf_skiko(self):
+        self.skiko_x64.unlink()
+        self.reject("Compose image is incomplete")
+        self.skiko_x64.write_text("not an elf\n")
+        self.reject("Not a little-endian ELF64")
+
+    def test_rejects_missing_runtime_release_or_required_modules(self):
+        self.runtime_release.unlink()
+        self.reject("runtime release file is missing")
+
+        all_modules = ("java.net.http", "java.prefs", "java.desktop", "jdk.crypto.ec")
+        for missing in all_modules:
+            with self.subTest(missing=missing):
+                present = " ".join(m for m in ("java.base", *all_modules) if m != missing)
+                self.runtime_release.write_text(f'JAVA_VERSION="21.0.11"\nMODULES="{present}"\n')
+                self.reject(missing)
+
+        self.runtime_release.write_text('JAVA_VERSION="21.0.11"\n')
+        self.reject("Expected one MODULES entry")
+
+        self.runtime_release.write_text(
+            'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
+            'MODULES="java.base"\n'
+        )
+        self.reject("Expected one MODULES entry")
+
+    def test_rejects_escaping_or_dangling_symlink_and_allows_internal_symlink(self):
+        internal_link = self.image / "lib/app/internal-link"
+        internal_link.symlink_to("com.worxbend.zephyr.cfg")
+        result = self.run_build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.log.unlink()
+
+        outside = Path(self.temp.name) / "outside-secret"
+        outside.write_text("secret")
+        escape_link = self.image / "lib/app/escape-link"
+        escape_link.symlink_to(outside)
+        self.reject("symlink escapes image root")
+        escape_link.unlink()
+
+        dangling_link = self.image / "lib/app/dangling-link"
+        dangling_link.symlink_to("../../../../../../nonexistent-outside-target")
+        self.reject("symlink escapes image root")
 
     def test_rejects_missing_launcher(self):
         self.launcher.unlink()

@@ -167,19 +167,21 @@ internal inline fun writeFileAtomically(
     noinline move: (Path, Path) -> Unit,
     noinline deleteTemporary: (Path) -> Boolean = Files::deleteIfExists,
     enforceOwnerOnly: Boolean = true,
+    createOwnerOnlyTemporary: Boolean = enforceOwnerOnly,
     beforeMove: () -> Unit = {},
 ) {
+    val ownerOnlyTemporary = enforceOwnerOnly || createOwnerOnlyTemporary
     val temporary =
-        if (enforceOwnerOnly) {
+        if (ownerOnlyTemporary) {
             Files.createTempFile(resolvedDirectory, temporaryPrefix, ".tmp")
         } else {
-            // createTempFile is always 0600 on POSIX; user documents get the umask default instead.
+            // createTempFile is always 0600 on POSIX; brand-new user documents get the umask default instead.
             createUmaskTemporaryFile(resolvedDirectory, temporaryPrefix)
         }
     var moved = false
     var primaryFailure: Throwable? = null
     try {
-        if (enforceOwnerOnly) {
+        if (ownerOnlyTemporary) {
             ownerOnly(temporary, directory = false)
         }
         FileChannel

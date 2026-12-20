@@ -2,6 +2,7 @@ package com.worxbend.zephyr.domain
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 
@@ -225,5 +226,129 @@ class OperationJournalTest {
             )
         assertEquals(listOf(setDefaultJava17), restoreEntry.resumableCommands())
         assertEquals(SdkmanTransaction.SnapshotRestore(listOf(setDefaultJava17)), restoreEntry.resumeTransaction())
+    }
+
+    @Test
+    fun enforcesStepAndJournalEntryInvariants() {
+        val installJava = PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem")
+        val setDefaultJava = PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem")
+        val batch =
+            SdkmanTransaction.SnapshotRestore(
+                listOf(installJava, setDefaultJava),
+            )
+
+        assertFailsWith<IllegalArgumentException> {
+            OperationStep(index = -1, command = installJava)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OperationStep(index = 0, command = installJava, completedAtEpochMillis = -1)
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            OperationJournalEntry(id = 0, transaction = batch, startedAtEpochMillis = 100)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OperationJournalEntry(id = -3, transaction = batch, startedAtEpochMillis = 100)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OperationJournalEntry(id = 1, transaction = batch, startedAtEpochMillis = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OperationJournalEntry(
+                id = 1,
+                transaction = batch,
+                startedAtEpochMillis = 100,
+                completedAtEpochMillis = 99,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OperationJournalEntry(
+                id = 1,
+                transaction = batch,
+                startedAtEpochMillis = 100,
+                steps =
+                    listOf(
+                        OperationStep(0, installJava),
+                        OperationStep(2, setDefaultJava),
+                    ),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OperationJournalEntry(
+                id = 1,
+                transaction = batch,
+                startedAtEpochMillis = 100,
+                steps =
+                    listOf(
+                        OperationStep(1, setDefaultJava),
+                        OperationStep(0, installJava),
+                    ),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OperationJournalEntry(
+                id = 1,
+                transaction = batch,
+                startedAtEpochMillis = 100,
+                steps = listOf(OperationStep(0, installJava)),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OperationJournalEntry(
+                id = 1,
+                transaction = batch,
+                startedAtEpochMillis = 100,
+                steps =
+                    listOf(
+                        OperationStep(0, setDefaultJava),
+                        OperationStep(1, installJava),
+                    ),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OperationJournalEntry(
+                id = 1,
+                transaction = batch,
+                startedAtEpochMillis = 100,
+                steps =
+                    listOf(
+                        OperationStep(0, installJava, OperationStepStatus.Succeeded, completedAtEpochMillis = 99),
+                        OperationStep(1, setDefaultJava, OperationStepStatus.Pending),
+                    ),
+            )
+        }
+    }
+
+    @Test
+    fun runningJournalEntryNeverExposesResumableCommands() {
+        val transaction =
+            SdkmanTransaction.UpdateActivation(
+                listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = true)),
+            )
+        val runningEntry =
+            OperationJournalEntry(
+                id = 20,
+                transaction = transaction,
+                startedAtEpochMillis = 1_000,
+                status = OperationStatus.Running,
+                steps =
+                    listOf(
+                        OperationStep(0, transaction.commands[0], OperationStepStatus.Running),
+                        OperationStep(1, transaction.commands[1], OperationStepStatus.Pending),
+                    ),
+            )
+        val runningWithFailedStep =
+            runningEntry.copy(
+                steps =
+                    listOf(
+                        OperationStep(0, transaction.commands[0], OperationStepStatus.Failed),
+                        OperationStep(1, transaction.commands[1], OperationStepStatus.Skipped),
+                    ),
+            )
+
+        assertEquals(emptyList(), runningEntry.resumableCommands())
+        assertNull(runningEntry.resumeTransaction())
+        assertEquals(emptyList(), runningWithFailedStep.resumableCommands())
+        assertNull(runningWithFailedStep.resumeTransaction())
     }
 }

@@ -49,6 +49,8 @@ class JvmTerminalLauncherTest {
         val process = requireNotNull(started)
         val command = process.command()
         assertFalse(command.last().contains("21.0.5-tem"))
+        assertEquals("/tmp/sdkman home", process.environment()["SDKMAN_DIR"])
+        assertEquals("/tmp/sdkman home", process.environment()["ZEPHYR_SDKMAN_DIR"])
         assertEquals("java", process.environment()["ZEPHYR_SDKMAN_CANDIDATE"])
         assertEquals("21.0.5-tem", process.environment()["ZEPHYR_SDKMAN_VERSION"])
         assertDetachedStdio(process)
@@ -112,6 +114,8 @@ class JvmTerminalLauncherTest {
             assertTrue(result.launched)
             val process = requireNotNull(started)
             assertEquals(project.toRealPath().toFile(), process.directory())
+            assertEquals("/tmp/sdkman home", process.environment()["SDKMAN_DIR"])
+            assertEquals("/tmp/sdkman home", process.environment()["ZEPHYR_SDKMAN_DIR"])
             assertEquals("2", process.environment()["ZEPHYR_SDKMAN_TARGET_COUNT"])
             assertEquals("java", process.environment()["ZEPHYR_SDKMAN_CANDIDATE_0"])
             assertEquals("21.0.5-tem", process.environment()["ZEPHYR_SDKMAN_VERSION_0"])
@@ -380,6 +384,7 @@ class JvmTerminalLauncherTest {
                 ProcessBuilder(realBash.absolutePath, "-c", singleScript)
                     .apply {
                         environment()["SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
                         environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "7zip"
                         environment()["ZEPHYR_SDKMAN_VERSION"] = "24.09"
                         environment()["SHELL"] = envDumpShell.absolutePath
@@ -401,6 +406,7 @@ class JvmTerminalLauncherTest {
                 ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
                     .apply {
                         environment()["SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
                         environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "2"
                         environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = "7zip"
                         environment()["ZEPHYR_SDKMAN_VERSION_0"] = "24.09"
@@ -425,11 +431,134 @@ class JvmTerminalLauncherTest {
                 ProcessBuilder(realBash.absolutePath, "-c", singleScript)
                     .apply {
                         environment()["SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
                         environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "java"
                         environment()["ZEPHYR_SDKMAN_VERSION"] = "21-tem"
                         environment()["SHELL"] = envDumpShell.absolutePath
                     }.start()
             assertEquals(1, rejectedProcess.waitFor())
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun activationScriptsRestoreSdkmanDirAvoidEmptyPathTrailingColonValidateTargetCountAndUnsetHandoffVars() {
+        val realBash = File("/usr/bin/bash")
+        assertTrue(realBash.canExecute(), "Expected /usr/bin/bash to be executable")
+        val root = Files.createTempDirectory("zephyr-terminal-hardening-")
+        try {
+            val sdkmanHome = Files.createDirectory(root.resolve("sdkman"))
+            val javaBinDir = Files.createDirectories(sdkmanHome.resolve("candidates/java/21.0.5-tem/bin"))
+            val gradleBinDir = Files.createDirectories(sdkmanHome.resolve("candidates/gradle/9.0/bin"))
+            val poisonedHome = Files.createDirectory(root.resolve("poisoned-sdkman"))
+            val linkedHome = Files.createSymbolicLink(root.resolve("linked-sdkman"), sdkmanHome)
+
+            val envDumpShell =
+                writeScratchExecutable(
+                    root,
+                    "dump-env",
+                    "printf 'SDKMAN_DIR=%s\\n' \"\$SDKMAN_DIR\"\n" +
+                        "printf 'PATH=%s\\n' \"\$PATH\"\n" +
+                        "printf 'JAVA_HOME=%s\\n' \"\$JAVA_HOME\"\n" +
+                        "printf 'ZEPHYR_VARS=%s\\n' \"\${!ZEPHYR_SDKMAN_@}\"\n",
+                ).toFile()
+
+            val singleScript = terminalCommand(executable, realBash).last()
+            val workspaceScript = workspaceTerminalCommand(executable, realBash).last()
+
+            // Single activation restores SDKMAN_DIR from ZEPHYR_SDKMAN_DIR and unsets handoff vars.
+            val singleRestored =
+                ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                    .apply {
+                        environment()["SDKMAN_DIR"] = poisonedHome.toString()
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "java"
+                        environment()["ZEPHYR_SDKMAN_VERSION"] = "21.0.5-tem"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            val singleOut = singleRestored.inputStream.bufferedReader().readText()
+            assertEquals(0, singleRestored.waitFor())
+            assertTrue(singleOut.contains("SDKMAN_DIR=$sdkmanHome\n"), singleOut)
+            assertTrue(singleOut.contains("JAVA_HOME=${javaBinDir.parent}\n"), singleOut)
+            assertTrue(singleOut.contains("ZEPHYR_VARS=\n"), singleOut)
+
+            // Single activation with empty PATH never appends a trailing colon (CWD '.').
+            val singleEmptyPath =
+                ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                    .apply {
+                        environment()["PATH"] = ""
+                        environment()["SDKMAN_DIR"] = poisonedHome.toString()
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "java"
+                        environment()["ZEPHYR_SDKMAN_VERSION"] = "21.0.5-tem"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            val singleEmptyPathOut = singleEmptyPath.inputStream.bufferedReader().readText()
+            assertEquals(0, singleEmptyPath.waitFor())
+            assertTrue(singleEmptyPathOut.contains("PATH=$javaBinDir\n"), singleEmptyPathOut)
+            assertFalse(singleEmptyPathOut.contains("PATH=$javaBinDir:\n"), singleEmptyPathOut)
+
+            // Workspace activation restores SDKMAN_DIR, avoids trailing colon on empty PATH, and unsets all handoff vars.
+            val workspaceEmptyPath =
+                ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
+                    .apply {
+                        environment()["PATH"] = ""
+                        environment()["SDKMAN_DIR"] = poisonedHome.toString()
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "2"
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = "java"
+                        environment()["ZEPHYR_SDKMAN_VERSION_0"] = "21.0.5-tem"
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE_1"] = "gradle"
+                        environment()["ZEPHYR_SDKMAN_VERSION_1"] = "9.0"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            val workspaceOut = workspaceEmptyPath.inputStream.bufferedReader().readText()
+            assertEquals(0, workspaceEmptyPath.waitFor())
+            assertTrue(workspaceOut.contains("SDKMAN_DIR=$sdkmanHome\n"), workspaceOut)
+            assertTrue(workspaceOut.contains("PATH=$gradleBinDir:$javaBinDir\n"), workspaceOut)
+            assertFalse(workspaceOut.contains("PATH=$gradleBinDir:$javaBinDir:\n"), workspaceOut)
+            assertTrue(workspaceOut.contains("ZEPHYR_VARS=\n"), workspaceOut)
+
+            // Both scripts reject empty and symlinked ZEPHYR_SDKMAN_DIR.
+            for (badDir in listOf("", linkedHome.toString(), root.resolve("missing").toString())) {
+                val badSingle =
+                    ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                        .apply {
+                            environment()["SDKMAN_DIR"] = sdkmanHome.toString()
+                            environment()["ZEPHYR_SDKMAN_DIR"] = badDir
+                            environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "java"
+                            environment()["ZEPHYR_SDKMAN_VERSION"] = "21.0.5-tem"
+                            environment()["SHELL"] = envDumpShell.absolutePath
+                        }.start()
+                assertEquals(1, badSingle.waitFor(), "Expected single script to reject ZEPHYR_SDKMAN_DIR='$badDir'")
+
+                val badWorkspace =
+                    ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
+                        .apply {
+                            environment()["SDKMAN_DIR"] = sdkmanHome.toString()
+                            environment()["ZEPHYR_SDKMAN_DIR"] = badDir
+                            environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "1"
+                            environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = "java"
+                            environment()["ZEPHYR_SDKMAN_VERSION_0"] = "21.0.5-tem"
+                            environment()["SHELL"] = envDumpShell.absolutePath
+                        }.start()
+                assertEquals(1, badWorkspace.waitFor(), "Expected workspace script to reject ZEPHYR_SDKMAN_DIR='$badDir'")
+            }
+
+            // Workspace script rejects non-numeric, empty, zero, and negative target counts.
+            for (badCount in listOf("", "0", "-1", "abc", "1; echo pwned")) {
+                val badCountProcess =
+                    ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
+                        .apply {
+                            environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                            environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = badCount
+                            environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = "java"
+                            environment()["ZEPHYR_SDKMAN_VERSION_0"] = "21.0.5-tem"
+                            environment()["SHELL"] = envDumpShell.absolutePath
+                        }.start()
+                assertEquals(1, badCountProcess.waitFor(), "Expected workspace script to reject count='$badCount'")
+            }
         } finally {
             root.toFile().deleteRecursively()
         }
@@ -528,7 +657,9 @@ class JvmTerminalLauncherTest {
             assertEquals(listOf("/tmp/sdkman", "/tmp/sdkman"), validatedPaths)
             assertEquals(2, startedProcesses.size)
             assertEquals("/tmp/sdkman", startedProcesses[0].environment()["SDKMAN_DIR"])
+            assertEquals("/tmp/sdkman", startedProcesses[0].environment()["ZEPHYR_SDKMAN_DIR"])
             assertEquals("/tmp/sdkman", startedProcesses[1].environment()["SDKMAN_DIR"])
+            assertEquals("/tmp/sdkman", startedProcesses[1].environment()["ZEPHYR_SDKMAN_DIR"])
         } finally {
             project.toFile().deleteRecursively()
         }

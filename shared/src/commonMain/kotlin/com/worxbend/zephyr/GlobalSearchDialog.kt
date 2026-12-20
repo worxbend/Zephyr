@@ -97,7 +97,7 @@ internal fun GlobalSearchDialog(
             }
         }
     }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(mode) {
         focusRequester.requestFocus()
     }
 

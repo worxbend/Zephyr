@@ -21,6 +21,7 @@ import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -84,7 +85,7 @@ internal class VersionTerminalLaunchController(
         launchingKeys = launchingKeys + key
         val job =
             try {
-                coroutineScope.launch {
+                coroutineScope.launch(start = CoroutineStart.LAZY) {
                     try {
                         val result = terminalLauncher.launchSafely(sdkmanHome, candidateName, version)
                         currentCoroutineContext().ensureActive()
@@ -97,8 +98,18 @@ internal class VersionTerminalLaunchController(
                 launchingKeys = launchingKeys - key
                 throw failure
             }
-        if (job.isCancelled) {
-            launchingKeys = launchingKeys - key
+        job.invokeOnCompletion {
+            if (key in launchingKeys) {
+                launchingKeys = launchingKeys - key
+            }
+        }
+        try {
+            job.start()
+        } catch (failure: Throwable) {
+            if (key in launchingKeys) {
+                launchingKeys = launchingKeys - key
+            }
+            throw failure
         }
     }
 

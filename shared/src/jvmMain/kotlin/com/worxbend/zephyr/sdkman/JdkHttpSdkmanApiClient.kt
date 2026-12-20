@@ -5,20 +5,18 @@ import com.worxbend.zephyr.domain.ConnectivityDiagnostic
 import com.worxbend.zephyr.domain.ConnectivityOutcome
 import com.worxbend.zephyr.domain.ConnectivityRouteKind
 import com.worxbend.zephyr.domain.boundedConnectivityLatencyMillis
+import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.await
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayOutputStream
@@ -46,6 +44,10 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
+import java.security.cert.CertPathBuilderException
+import java.security.cert.CertificateException
+import java.util.concurrent.CompletionException
+import java.util.concurrent.ExecutionException
 import javax.net.ssl.SSLException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -141,7 +143,11 @@ class JdkHttpSdkmanApiClient(
             val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
             ensureSuccessText(response, "fetch candidate catalog")
             if (looksLikeHtml(response.body)) {
-                throw SdkmanApiException("SDKMAN candidates/list returned an unexpected HTML response.", response.statusCode)
+                throw SdkmanApiException(
+                    "SDKMAN candidates/list returned an unexpected HTML response.",
+                    response.statusCode,
+                    cause = ServiceRejectionCause(ServiceRejectionCause.Reason.CaptivePortal, "Unexpected HTML catalog response."),
+                )
             }
             response.body
         }
@@ -202,7 +208,11 @@ class JdkHttpSdkmanApiClient(
             val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
             ensureSuccessText(response, "fetch all versions for $candidate")
             if (looksLikeHtml(response.body)) {
-                throw SdkmanApiException("SDKMAN versions/all returned an unexpected HTML response.", response.statusCode)
+                throw SdkmanApiException(
+                    "SDKMAN versions/all returned an unexpected HTML response.",
+                    response.statusCode,
+                    cause = ServiceRejectionCause(ServiceRejectionCause.Reason.CaptivePortal, "Unexpected HTML versions response."),
+                )
             }
             SdkmanApiResponseParser.parseVersionsCsvStrict(response.body)
                 ?: throw SdkmanApiException(
@@ -231,7 +241,11 @@ class JdkHttpSdkmanApiClient(
             val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
             ensureSuccessText(response, "fetch version list for $candidate")
             if (looksLikeHtml(response.body)) {
-                throw SdkmanApiException("SDKMAN versions/list returned an unexpected HTML response.", response.statusCode)
+                throw SdkmanApiException(
+                    "SDKMAN versions/list returned an unexpected HTML response.",
+                    response.statusCode,
+                    cause = ServiceRejectionCause(ServiceRejectionCause.Reason.CaptivePortal, "Unexpected HTML version list response."),
+                )
             }
             response.body
         }
@@ -298,7 +312,7 @@ class JdkHttpSdkmanApiClient(
                                 statusCode = status,
                                 context = "resolving broker download for $candidate $version",
                             )
-                        validateTargetUri(resolvedTarget)
+                        validateTargetUri(resolvedTarget, redirectStatusCode = status)
 
                         val headersMap = response.headers().map()
                         val rawSdkmanHeaders = extractSdkmanHeaders(headersMap)
@@ -342,6 +356,7 @@ class JdkHttpSdkmanApiClient(
                 executeWithRetries(
                     config = config,
                     attemptTimeout = requestTimeout,
+                    isArtifactDownload = true,
                     onRetryCleanup = { runCatching { Files.deleteIfExists(destination) } },
                 ) { attemptDeadline, canRetry ->
                     withRequestDeadline(attemptDeadline, operation) {
@@ -399,7 +414,7 @@ class JdkHttpSdkmanApiClient(
                                             statusCode = status,
                                             context = "downloading ${spec.candidate} ${spec.version}",
                                         )
-                                    validateTargetUri(currentUri)
+                                    validateTargetUri(currentUri, redirectStatusCode = status)
                                     continue
                                 }
                                 if (status !in HTTP_OK_RANGE) {
@@ -423,16 +438,25 @@ class JdkHttpSdkmanApiClient(
                                         "Artifact for ${spec.candidate} ${spec.version} exceeds maximum allowed " +
                                             "download size ($maxBytes bytes).",
                                         statusCode = status,
+                                        cause =
+                                            ServiceRejectionCause(
+                                                ServiceRejectionCause.Reason.OversizedResponse,
+                                                "Advertised artifact size exceeded limit.",
+                                            ),
                                     )
                                 }
                                 val contentDisposition = response.headers().firstValue("Content-Disposition").orElse(null)
                                 val safeFinalUrl = sanitizeUri(currentUri)
+                                val explicitBrokerArchiveHeader =
+                                    spec.rawSdkmanHeaders.entries
+                                        .firstOrNull { it.key.equals("X-Sdkman-ArchiveType", ignoreCase = true) }
+                                        ?.value
                                 val resolvedType =
                                     if (spec.archiveType != SdkmanArchiveType.Unknown) {
                                         spec.archiveType
                                     } else {
                                         SdkmanArchiveType.fromHeaderOrUrl(
-                                            headerValue = null,
+                                            headerValue = explicitBrokerArchiveHeader,
                                             url = safeFinalUrl,
                                             contentDisposition = contentDisposition,
                                         )
@@ -513,7 +537,7 @@ class JdkHttpSdkmanApiClient(
                                         statusCode = status,
                                         context = "querying SDKMAN API",
                                     )
-                                validateTargetUri(currentUri)
+                                validateTargetUri(currentUri, redirectStatusCode = status)
                                 continue
                             }
                             if (canRetry && status in RETRYABLE_HTTP_STATUS_CODES) {
@@ -524,6 +548,20 @@ class JdkHttpSdkmanApiClient(
                                         "SDKMAN API returned transient HTTP $status while attempting to $operation.",
                                         statusCode = status,
                                     ),
+                                )
+                            }
+                            val advertisedLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L)
+                            if (advertisedLength > SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES) {
+                                response.body().closeQuietly()
+                                bodyHandled = true
+                                throw SdkmanApiException(
+                                    "SDKMAN response exceeded safety limit (${SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES} bytes).",
+                                    statusCode = status,
+                                    cause =
+                                        ServiceRejectionCause(
+                                            ServiceRejectionCause.Reason.OversizedResponse,
+                                            "Advertised response size exceeded limit.",
+                                        ),
                                 )
                             }
                             bodyHandled = true
@@ -563,15 +601,30 @@ class JdkHttpSdkmanApiClient(
             try {
                 val created = client
                 if (created != null) {
-                    if (completedNormally) {
-                        created.close()
-                    } else {
-                        created.shutdownNow()
-                    }
+                    closeHttpClientBounded(created, graceful = completedNormally)
                 }
             } finally {
                 resolvedProxy?.wipePassword()
             }
+        }
+    }
+
+    private fun closeHttpClientBounded(
+        client: HttpClient,
+        graceful: Boolean,
+    ) {
+        if (!graceful) {
+            client.shutdownNow()
+            return
+        }
+        client.shutdown()
+        try {
+            if (!client.awaitTermination(CLOSE_GRACE_TIMEOUT.toJavaDuration())) {
+                client.shutdownNow()
+            }
+        } catch (_: InterruptedException) {
+            client.shutdownNow()
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -580,6 +633,8 @@ class JdkHttpSdkmanApiClient(
             resolveProxy(proxyEnvironmentProvider.environmentAsync())
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (apiFailure: SdkmanApiException) {
+            throw apiFailure
         } catch (failure: IllegalStateException) {
             ZephyrLogger.warn("Unable to resolve configured proxy credentials (${failure.javaClass.simpleName}).")
             throw SdkmanApiException(
@@ -588,31 +643,39 @@ class JdkHttpSdkmanApiClient(
             )
         }
 
-    private suspend fun <T> executeWithRetries(
+    internal suspend fun <T> executeWithRetries(
         config: SdkmanConfig,
         attemptTimeout: Duration,
+        isArtifactDownload: Boolean = false,
         onRetryCleanup: () -> Unit = {},
+        timeSource: TimeSource = TimeSource.Monotonic,
+        delayFn: suspend (Duration) -> Unit = { delay(it) },
         block: suspend (attemptDeadline: Duration, canRetry: Boolean) -> T,
     ): T {
         val maxRetries = config.retryCount.coerceIn(0, MAX_RETRY_COUNT)
         val retryBudget = config.retryMaxTimeSeconds.coerceAtLeast(1).seconds
-        val retryStart = TimeSource.Monotonic.markNow()
+        val retryStart = timeSource.markNow()
         var attempt = 0
+        var lastRetryableFailure: RetryableRequestFailure? = null
         while (true) {
             currentCoroutineContext().ensureActive()
             val remainingBudget = retryBudget - retryStart.elapsedNow()
+            if (remainingBudget <= Duration.ZERO) {
+                lastRetryableFailure?.let { throw it.apiException }
+            }
             val hasMoreAttempts = attempt < maxRetries && remainingBudget > Duration.ZERO
             val effectiveAttemptDeadline =
-                if (attempt == 0) {
-                    attemptTimeout
-                } else {
-                    minOf(attemptTimeout, remainingBudget).coerceAtLeast(MIN_EFFECTIVE_TIMEOUT)
+                when {
+                    attempt == 0 -> attemptTimeout
+                    isArtifactDownload -> attemptTimeout
+                    else -> minOf(attemptTimeout, remainingBudget).coerceAtLeast(MIN_EFFECTIVE_TIMEOUT)
                 }
             try {
                 return block(effectiveAttemptDeadline, hasMoreAttempts)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (retryable: RetryableRequestFailure) {
+                lastRetryableFailure = retryable
                 onRetryCleanup()
                 val remainingAfterFailure = retryBudget - retryStart.elapsedNow()
                 if (attempt >= maxRetries || remainingAfterFailure <= Duration.ZERO) {
@@ -623,7 +686,10 @@ class JdkHttpSdkmanApiClient(
                 if (backoff >= remainingAfterFailure) {
                     throw retryable.apiException
                 }
-                delay(backoff)
+                delayFn(backoff)
+                if (retryBudget - retryStart.elapsedNow() <= Duration.ZERO) {
+                    throw retryable.apiException
+                }
             }
         }
     }
@@ -686,18 +752,22 @@ class JdkHttpSdkmanApiClient(
                 SdkmanApiException("SDKMAN request timed out while attempting to $operation.", timedOut = true, cause = timeout),
             )
         } catch (exception: Exception) {
-            val root = unwrapCause(exception)
-            if (isTimeoutThrowable(root) || isTimeoutThrowable(exception)) {
+            val unwrapped = unwrapAsyncWrapper(exception)
+            if (isTimeoutThrowable(unwrapped)) {
                 throw RetryableRequestFailure(
-                    SdkmanApiException("SDKMAN request timed out while attempting to $operation.", timedOut = true, cause = root),
+                    SdkmanApiException(
+                        "SDKMAN request timed out while attempting to $operation.",
+                        timedOut = true,
+                        cause = unwrapped,
+                    ),
                 )
             }
             val apiException =
                 SdkmanApiException(
-                    "SDKMAN network request failed while attempting to $operation: ${root.javaClass.simpleName}",
-                    cause = root,
+                    "SDKMAN network request failed while attempting to $operation: ${unwrapped.javaClass.simpleName}",
+                    cause = unwrapped,
                 )
-            if (isRetryableNetworkFailure(root)) {
+            if (isRetryableNetworkFailure(unwrapped)) {
                 throw RetryableRequestFailure(apiException)
             }
             throw apiException
@@ -708,146 +778,161 @@ class JdkHttpSdkmanApiClient(
         stream: InputStream,
         maxBytes: Long,
         operation: String,
-    ): ByteArray =
-        coroutineScope {
-            val closeOnCancel =
-                launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        stream.closeQuietly()
-                    }
+    ): ByteArray {
+        val cancelJob = Job(parent = currentCoroutineContext()[Job])
+        val cancelHandle =
+            cancelJob.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    stream.closeQuietly()
                 }
-            try {
-                stream.use { input ->
-                    val output = ByteArrayOutputStream()
-                    val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                    var total = 0L
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read =
-                            try {
-                                input.read(buffer)
-                            } catch (io: IOException) {
-                                currentCoroutineContext().ensureActive()
-                                throw wrapStreamIoException(io, operation, retryable = true)
-                            }
-                        if (read < 0) break
-                        total += read
-                        if (total > maxBytes) {
-                            throw SdkmanApiException("SDKMAN response exceeded safety limit ($maxBytes bytes).")
-                        }
-                        output.write(buffer, 0, read)
-                    }
-                    currentCoroutineContext().ensureActive()
-                    output.toByteArray()
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (api: SdkmanApiException) {
-                throw api
-            } catch (retryable: RetryableRequestFailure) {
-                throw retryable
-            } catch (io: IOException) {
-                currentCoroutineContext().ensureActive()
-                throw wrapStreamIoException(io, operation, retryable = true)
-            } finally {
-                closeOnCancel.cancel()
             }
+        return try {
+            currentCoroutineContext().ensureActive()
+            stream.use { input ->
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                var total = 0L
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read =
+                        try {
+                            input.read(buffer)
+                        } catch (io: IOException) {
+                            currentCoroutineContext().ensureActive()
+                            throw wrapStreamIoException(io, operation, retryable = true)
+                        }
+                    if (read < 0) break
+                    total += read
+                    if (total > maxBytes) {
+                        throw SdkmanApiException(
+                            "SDKMAN response exceeded safety limit ($maxBytes bytes).",
+                            cause =
+                                ServiceRejectionCause(
+                                    ServiceRejectionCause.Reason.OversizedResponse,
+                                    "Response exceeded safety limit.",
+                                ),
+                        )
+                    }
+                    output.write(buffer, 0, read)
+                }
+                currentCoroutineContext().ensureActive()
+                output.toByteArray()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (api: SdkmanApiException) {
+            throw api
+        } catch (retryable: RetryableRequestFailure) {
+            throw retryable
+        } catch (io: IOException) {
+            currentCoroutineContext().ensureActive()
+            throw wrapStreamIoException(io, operation, retryable = true)
+        } finally {
+            cancelHandle.dispose()
+            cancelJob.complete()
         }
+    }
 
     private suspend fun streamToFile(
         stream: InputStream,
         destination: Path,
         maxBytes: Long,
         operation: String,
-    ): Long =
-        coroutineScope {
-            var total = 0L
-            val closeOnCancel =
-                launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        stream.closeQuietly()
-                    }
+    ): Long {
+        var total = 0L
+        val cancelJob = Job(parent = currentCoroutineContext()[Job])
+        val cancelHandle =
+            cancelJob.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    stream.closeQuietly()
                 }
-            try {
-                stream.use { input ->
-                    Files
-                        .newOutputStream(
-                            destination,
-                            StandardOpenOption.CREATE,
-                            StandardOpenOption.TRUNCATE_EXISTING,
-                            StandardOpenOption.WRITE,
-                        ).use { output ->
-                            val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val read =
-                                    try {
-                                        input.read(buffer)
-                                    } catch (io: IOException) {
-                                        currentCoroutineContext().ensureActive()
-                                        throw wrapStreamIoException(io, operation, retryable = true)
-                                    }
-                                if (read < 0) break
-                                total += read
-                                if (total > maxBytes) {
-                                    throw SdkmanApiException("Downloaded archive exceeded safety limit ($maxBytes bytes).")
-                                }
-                                output.write(buffer, 0, read)
-                            }
-                            currentCoroutineContext().ensureActive()
-                            output.flush()
-                        }
-                }
-                total
-            } catch (failure: Throwable) {
-                runCatching { Files.deleteIfExists(destination) }
-                when (failure) {
-                    is CancellationException,
-                    is SdkmanApiException,
-                    is RetryableRequestFailure,
-                    -> {
-                        throw failure
-                    }
-
-                    is IOException -> {
-                        currentCoroutineContext().ensureActive()
-                        throw wrapStreamIoException(failure, operation, retryable = false)
-                    }
-
-                    else -> {
-                        throw failure
-                    }
-                }
-            } finally {
-                closeOnCancel.cancel()
             }
+        return try {
+            currentCoroutineContext().ensureActive()
+            stream.use { input ->
+                Files
+                    .newOutputStream(
+                        destination,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.TRUNCATE_EXISTING,
+                        StandardOpenOption.WRITE,
+                    ).use { output ->
+                        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read =
+                                try {
+                                    input.read(buffer)
+                                } catch (io: IOException) {
+                                    currentCoroutineContext().ensureActive()
+                                    throw wrapStreamIoException(io, operation, retryable = true)
+                                }
+                            if (read < 0) break
+                            total += read
+                            if (total > maxBytes) {
+                                throw SdkmanApiException(
+                                    "Downloaded archive exceeded safety limit ($maxBytes bytes).",
+                                    cause =
+                                        ServiceRejectionCause(
+                                            ServiceRejectionCause.Reason.OversizedResponse,
+                                            "Download exceeded safety limit.",
+                                        ),
+                                )
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                        currentCoroutineContext().ensureActive()
+                        output.flush()
+                    }
+            }
+            total
+        } catch (failure: Throwable) {
+            runCatching { Files.deleteIfExists(destination) }
+            when (failure) {
+                is CancellationException,
+                is SdkmanApiException,
+                is RetryableRequestFailure,
+                -> {
+                    throw failure
+                }
+
+                is IOException -> {
+                    currentCoroutineContext().ensureActive()
+                    throw wrapStreamIoException(failure, operation, retryable = false)
+                }
+
+                else -> {
+                    throw failure
+                }
+            }
+        } finally {
+            cancelHandle.dispose()
+            cancelJob.complete()
         }
+    }
 
     private fun wrapStreamIoException(
         io: IOException,
         operation: String,
         retryable: Boolean,
     ): Exception {
-        val root = unwrapCause(io)
-        val timedOut = isTimeoutThrowable(root) || isTimeoutThrowable(io)
+        val unwrapped = unwrapAsyncWrapper(io)
+        val timedOut = isTimeoutThrowable(unwrapped)
         val apiException =
             if (timedOut) {
                 SdkmanApiException(
                     "SDKMAN request timed out while reading response for $operation.",
                     timedOut = true,
-                    cause = root,
+                    cause = unwrapped,
                 )
             } else {
                 SdkmanApiException(
-                    "SDKMAN stream read failed while attempting to $operation: ${root.javaClass.simpleName}",
-                    cause = root,
+                    "SDKMAN stream read failed while attempting to $operation: ${unwrapped.javaClass.simpleName}",
+                    cause = unwrapped,
                 )
             }
-        return if (retryable) RetryableRequestFailure(apiException) else apiException
+        val shouldRetry = retryable && (timedOut || isRetryableNetworkFailure(unwrapped))
+        return if (shouldRetry) RetryableRequestFailure(apiException) else apiException
     }
 
     private fun buildHttpClient(
@@ -898,18 +983,33 @@ class JdkHttpSdkmanApiClient(
             )
         }
 
-    private fun validateTargetUri(uri: URI) {
+    private fun validateTargetUri(
+        uri: URI,
+        redirectStatusCode: Int? = null,
+    ) {
         if (uri.rawUserInfo != null) {
-            throw SdkmanApiException("Refusing SDKMAN URL containing embedded credentials.")
+            throw SdkmanApiException(
+                "Refusing SDKMAN URL containing embedded credentials.",
+                statusCode = redirectStatusCode,
+                cause = ServiceRejectionCause(ServiceRejectionCause.Reason.UnsafeRedirect, "URL contained embedded credentials."),
+            )
         }
         val scheme = uri.scheme?.lowercase().orEmpty()
         val host = uri.host?.lowercase().orEmpty()
         if (host.isEmpty()) {
-            throw SdkmanApiException("Refusing SDKMAN URL without a valid host.")
+            throw SdkmanApiException(
+                "Refusing SDKMAN URL without a valid host.",
+                statusCode = redirectStatusCode,
+                cause = ServiceRejectionCause(ServiceRejectionCause.Reason.UnsafeRedirect, "URL lacked a valid host."),
+            )
         }
         if (scheme == "https") return
         if (scheme == "http" && allowLoopbackHttp && isLoopbackHost(host)) return
-        throw SdkmanApiException("Refusing non-HTTPS SDKMAN endpoint scheme '$scheme'.")
+        throw SdkmanApiException(
+            "Refusing non-HTTPS SDKMAN endpoint scheme '$scheme'.",
+            statusCode = redirectStatusCode,
+            cause = ServiceRejectionCause(ServiceRejectionCause.Reason.UnsafeRedirect, "Refusing non-HTTPS endpoint scheme."),
+        )
     }
 
     private fun ensureSuccessText(
@@ -944,47 +1044,58 @@ class JdkHttpSdkmanApiClient(
         }
 
     private fun classifyConnectivityException(exception: Exception): ConnectivityOutcome {
-        val root = unwrapCause(exception)
-        val combinedMessage = "${exception.message.orEmpty()} ${root.message.orEmpty()}".lowercase()
+        val apiException = findCause<SdkmanApiException>(exception)
         return when {
-            exception is SdkmanApiException && exception.statusCode == HTTP_PROXY_AUTH_REQUIRED -> {
+            apiException?.statusCode == HTTP_PROXY_AUTH_REQUIRED -> {
                 ConnectivityOutcome.ProxyAuthentication
             }
 
-            exception is SdkmanApiException && exception.timedOut -> {
+            apiException?.timedOut == true || isTimeoutThrowable(exception) -> {
                 ConnectivityOutcome.Timeout
             }
 
-            isTimeoutThrowable(root) -> {
-                ConnectivityOutcome.Timeout
-            }
-
-            "407" in combinedMessage ||
-                "proxy authentication" in combinedMessage ||
-                "proxy credential" in combinedMessage ||
-                "too many authentication attempts" in combinedMessage ||
-                "no credentials provided" in combinedMessage -> {
+            isProxyAuthThrowable(exception) -> {
                 ConnectivityOutcome.ProxyAuthentication
             }
 
-            root is SSLException -> {
+            isTlsThrowable(exception) -> {
                 ConnectivityOutcome.Tls
             }
 
-            root is UnknownHostException || root is ConnectException -> {
+            apiException?.statusCode != null -> {
+                ConnectivityOutcome.Service
+            }
+
+            findCause<ServiceRejectionCause>(exception) != null -> {
+                ConnectivityOutcome.Service
+            }
+
+            anyCause(exception) { it is UnknownHostException || it is ConnectException } -> {
                 ConnectivityOutcome.Service
             }
 
             else -> {
-                ZephyrLogger.warn("SDKMAN healthcheck failed with ${root.javaClass.simpleName}.")
+                val unwrapped = unwrapAsyncWrapper(exception)
+                ZephyrLogger.warn("SDKMAN healthcheck failed with ${unwrapped.javaClass.simpleName}.")
                 ConnectivityOutcome.Indeterminate
             }
         }
     }
 
-    private class RetryableRequestFailure(
+    internal class RetryableRequestFailure(
         val apiException: SdkmanApiException,
     ) : Exception(apiException.message, apiException)
+
+    internal class ServiceRejectionCause(
+        val reason: Reason,
+        message: String,
+    ) : Exception(message) {
+        enum class Reason {
+            CaptivePortal,
+            UnsafeRedirect,
+            OversizedResponse,
+        }
+    }
 
     private data class TextHttpResponse(
         val statusCode: Int,
@@ -1092,7 +1203,9 @@ class JdkHttpSdkmanApiClient(
         private const val HTTP_BAD_REQUEST = 400
         private const val HTTP_NOT_FOUND = 404
         private const val HTTP_PROXY_AUTH_REQUIRED = 407
+        private const val MAX_CAUSE_DEPTH = 12
         private const val NANOS_PER_MILLISECOND = 1_000_000L
+        private val CLOSE_GRACE_TIMEOUT = 1.seconds
         private val MIN_EFFECTIVE_TIMEOUT = 100.milliseconds
         private val MAX_ARTIFACT_DOWNLOAD_TIMEOUT = 60.minutes
         private val HTTP_OK_RANGE = 200..299
@@ -1120,24 +1233,31 @@ class JdkHttpSdkmanApiClient(
         }
 
         internal fun resolveProxy(environment: Map<String, String>): ResolvedProxy? {
-            val rawUrl =
+            val (envKey, rawUrl) =
                 sequenceOf("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
-                    .mapNotNull { key -> environment[key]?.trim()?.takeIf(String::isNotEmpty) }
-                    .firstOrNull()
+                    .mapNotNull { key ->
+                        environment[key]?.trim()?.takeIf(String::isNotEmpty)?.let { value -> key to value }
+                    }.firstOrNull()
                     ?: return null
+            if (rawUrl.containsControlCharacters()) {
+                throw SdkmanApiException("Configured proxy in $envKey is not a valid URI.")
+            }
             val uri =
                 try {
                     URI.create(rawUrl)
                 } catch (_: IllegalArgumentException) {
-                    return null
+                    throw SdkmanApiException("Configured proxy in $envKey is not a valid URI.")
                 }
-            val host = uri.host?.trim()?.takeIf(String::isNotEmpty) ?: return null
-            val port =
-                when {
-                    uri.port in 1..65535 -> uri.port
-                    uri.scheme.equals("https", ignoreCase = true) -> 443
-                    else -> 80
-                }
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "http") {
+                throw SdkmanApiException(
+                    "Configured proxy in $envKey must use the 'http' scheme; missing or other proxy schemes are unsupported.",
+                )
+            }
+            val host =
+                uri.host?.trim()?.takeIf(String::isNotEmpty)
+                    ?: throw SdkmanApiException("Configured proxy in $envKey does not specify a valid host.")
+            val port = parseProxyPort(uri, envKey)
             val rawUserInfo = uri.rawUserInfo
             val (username, password) =
                 try {
@@ -1154,7 +1274,7 @@ class JdkHttpSdkmanApiClient(
                         null to null
                     }
                 } catch (_: IllegalArgumentException) {
-                    return null
+                    throw SdkmanApiException("Configured proxy in $envKey contains invalid percent-encoded userinfo.")
                 }
             val noProxy =
                 sequenceOf("NO_PROXY", "no_proxy")
@@ -1170,6 +1290,30 @@ class JdkHttpSdkmanApiClient(
                 password = password,
                 noProxyHosts = noProxy,
             )
+        }
+
+        private fun parseProxyPort(
+            uri: URI,
+            envKey: String,
+        ): Int {
+            val rawAuthority = uri.rawAuthority.orEmpty()
+            val hostPort = rawAuthority.substringAfter('@', rawAuthority)
+            val hasExplicitColon =
+                if (hostPort.startsWith('[')) {
+                    hostPort.substringAfter(']', "").startsWith(':')
+                } else {
+                    ':' in hostPort
+                }
+            if (hasExplicitColon) {
+                if (uri.port !in 1..65535) {
+                    throw SdkmanApiException("Configured proxy in $envKey does not specify a valid port.")
+                }
+                return uri.port
+            }
+            if (uri.port != -1 && uri.port !in 1..65535) {
+                throw SdkmanApiException("Configured proxy in $envKey does not specify a valid port.")
+            }
+            return if (uri.port in 1..65535) uri.port else 80
         }
 
         internal fun extractSdkmanHeaders(headers: Map<String, List<String>>): Map<String, String> {
@@ -1212,32 +1356,84 @@ class JdkHttpSdkmanApiClient(
             return "<html" in lower || "<!doctype html" in lower || "<body" in lower
         }
 
-        private fun isTimeoutThrowable(error: Throwable): Boolean =
-            error is HttpConnectTimeoutException ||
-                error is HttpTimeoutException ||
-                error is SocketTimeoutException
-
-        private fun isRetryableNetworkFailure(root: Throwable): Boolean {
-            if (root is SSLException) return false
-            val msg = root.message.orEmpty().lowercase()
-            if ("407" in msg ||
-                "proxy authentication" in msg ||
-                "too many authentication attempts" in msg ||
-                "no credentials provided" in msg
-            ) {
-                return false
+        private inline fun <reified T : Throwable> findCause(error: Throwable): T? {
+            var current: Throwable? = error
+            val visited = ArrayList<Throwable>(MAX_CAUSE_DEPTH + 1)
+            var depth = 0
+            while (current != null && depth <= MAX_CAUSE_DEPTH) {
+                if (current is T) return current
+                visited.add(current)
+                val next = current.cause
+                if (next == null || visited.any { it === next }) break
+                current = next
+                depth += 1
             }
-            return root is IOException
+            return null
         }
 
-        private fun unwrapCause(error: Throwable): Throwable {
-            var current: Throwable = error
+        private fun anyCause(
+            error: Throwable,
+            predicate: (Throwable) -> Boolean,
+        ): Boolean {
+            var current: Throwable? = error
+            val visited = ArrayList<Throwable>(MAX_CAUSE_DEPTH + 1)
             var depth = 0
-            while (current.cause != null && current.cause !== current && depth < 12) {
-                current = current.cause!!
+            while (current != null && depth <= MAX_CAUSE_DEPTH) {
+                if (predicate(current)) return true
+                visited.add(current)
+                val next = current.cause
+                if (next == null || visited.any { it === next }) break
+                current = next
+                depth += 1
+            }
+            return false
+        }
+
+        private fun unwrapAsyncWrapper(error: Throwable): Throwable {
+            var current = error
+            val visited = ArrayList<Throwable>(MAX_CAUSE_DEPTH + 1)
+            var depth = 0
+            while ((current is CompletionException || current is ExecutionException) && depth < MAX_CAUSE_DEPTH) {
+                visited.add(current)
+                val next = current.cause ?: break
+                if (visited.any { it === next }) break
+                current = next
                 depth += 1
             }
             return current
+        }
+
+        private fun isTlsThrowable(error: Throwable): Boolean =
+            anyCause(error) { cause ->
+                cause is SSLException ||
+                    cause is CertificateException ||
+                    cause is CertPathBuilderException
+            }
+
+        private fun isTimeoutThrowable(error: Throwable): Boolean =
+            anyCause(error) { cause ->
+                cause is HttpConnectTimeoutException ||
+                    cause is HttpTimeoutException ||
+                    cause is SocketTimeoutException
+            }
+
+        private fun isProxyAuthThrowable(error: Throwable): Boolean =
+            anyCause(error) { cause ->
+                if (cause is SdkmanApiException && cause.statusCode == HTTP_PROXY_AUTH_REQUIRED) {
+                    return@anyCause true
+                }
+                val msg = cause.message.orEmpty().lowercase()
+                "407" in msg ||
+                    "proxy authentication" in msg ||
+                    "proxy credential" in msg ||
+                    "too many authentication attempts" in msg ||
+                    "no credentials provided" in msg
+            }
+
+        private fun isRetryableNetworkFailure(error: Throwable): Boolean {
+            if (isTlsThrowable(error)) return false
+            if (isProxyAuthThrowable(error)) return false
+            return anyCause(error) { it is IOException && it !is SdkmanApiException }
         }
 
         private fun InputStream.closeQuietly() {

@@ -328,15 +328,18 @@ internal fun ZephyrScreen(
         }
     }
 
-    val overlayOpen =
-        activeSearchMode != null ||
-            state.activityCenterOpen ||
-            navigationOverlayOpen ||
-            state.pendingTransaction != null
+    val higherPriorityDialogOpen = state.pendingTransaction != null || activeSearchMode != null
+    val modalOverlayOpen = state.activityCenterOpen || higherPriorityDialogOpen
+    val overlayOpen = modalOverlayOpen || navigationOverlayOpen
     var hadOverlayOpen by remember { mutableStateOf(overlayOpen) }
     LaunchedEffect(Unit) {
         if (!overlayOpen) {
             shellFocusRequester.requestFocus()
+        }
+    }
+    LaunchedEffect(modalOverlayOpen, navigationOverlayOpen) {
+        if (modalOverlayOpen && navigationOverlayOpen) {
+            navigationOverlayOpen = false
         }
     }
     LaunchedEffect(overlayOpen) {
@@ -347,6 +350,7 @@ internal fun ZephyrScreen(
     }
 
     LaunchedEffect(state.route) {
+        navigationOverlayOpen = false
         val candidate =
             when (val route = state.route) {
                 is ZephyrRoute.JdkDetail -> route.candidate
@@ -466,6 +470,7 @@ internal fun ZephyrScreen(
                     compactHeader = compactHeader,
                     darkTheme = darkTheme,
                     onBack = {
+                        navigationOverlayOpen = false
                         viewModel.goBack()
                         if (!overlayOpen) {
                             shellFocusRequester.requestFocus()
@@ -473,13 +478,22 @@ internal fun ZephyrScreen(
                     },
                     onToggleNavigation = { navigationOverlayOpen = !navigationOverlayOpen },
                     onOpenSearch = { openSearch(SearchOverlayMode.GlobalSearch) },
-                    onToggleActivity = viewModel::toggleActivityCenter,
+                    onToggleActivity = {
+                        navigationOverlayOpen = false
+                        viewModel.toggleActivityCenter()
+                    },
                     onToggleTheme = onToggleTheme,
                     onRefresh = viewModel::refreshInstalled,
                     onRefreshConnectivity = viewModel::refreshConnectivity,
-                    onRefreshMetadata = { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) },
+                    onRefreshMetadata = {
+                        navigationOverlayOpen = false
+                        viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
+                    },
                     onScan = viewModel::scanLocalOnly,
-                    onCheckUpdates = { viewModel.requestTransaction(SdkmanTransaction.SelfUpdate) },
+                    onCheckUpdates = {
+                        navigationOverlayOpen = false
+                        viewModel.requestTransaction(SdkmanTransaction.SelfUpdate)
+                    },
                 )
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -518,7 +532,7 @@ internal fun ZephyrScreen(
                         onRetrySettingsSave = onRetrySettingsSave,
                     )
                 }
-                if (shellLayout == ShellLayout.Narrow && navigationOverlayOpen) {
+                if (shellLayout == ShellLayout.Narrow && navigationOverlayOpen && !modalOverlayOpen) {
                     val drawerFocusRequester = remember { FocusRequester() }
                     LaunchedEffect(Unit) {
                         drawerFocusRequester.requestFocus()
@@ -590,6 +604,7 @@ internal fun ZephyrScreen(
             onDismissEvent = viewModel::dismissActivity,
             onAction = viewModel::handleActivityAction,
             onClose = viewModel::toggleActivityCenter,
+            obscuredByDialog = higherPriorityDialogOpen,
         )
     }
 }
@@ -988,16 +1003,20 @@ internal fun ActivityCenterPanel(
     onDismissEvent: (Long) -> Unit,
     onAction: (ActivityAction) -> Unit,
     onClose: () -> Unit,
+    obscuredByDialog: Boolean = false,
 ) {
     val metrics = LocalZephyrMetrics.current
     val closeButtonFocusRequester = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        closeButtonFocusRequester.requestFocus()
+    LaunchedEffect(obscuredByDialog) {
+        if (!obscuredByDialog) {
+            closeButtonFocusRequester.requestFocus()
+        }
     }
     Box(
         modifier =
             Modifier
                 .fillMaxSize()
+                .isolateBackgroundFocus(obscuredByDialog)
                 .onPreviewKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
                         onClose()

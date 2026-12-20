@@ -3,6 +3,7 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
+import com.worxbend.zephyr.domain.installedStateByName
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.domain.planInstallThenDefault
@@ -52,25 +53,26 @@ fun captureEnvironmentSnapshot(
         capturedAtEpochMillis = capturedAtEpochMillis,
         candidates =
             candidates
+                .installedStateByName()
+                .values
                 .asSequence()
-                .filter { isValidSdkmanCandidateName(it.name) }
-                .map { candidate ->
+                .filter { isValidSdkmanCandidateName(it.candidate) }
+                .map { state ->
                     val installedVersions =
-                        candidate.installedVersions
+                        state.installedVersions
                             .asSequence()
-                            .filter { it.isInstalled }
-                            .map { it.version }
                             .filter(::isValidSdkmanVersion)
-                            .distinct()
                             .sorted()
                             .toList()
                     SnapshotCandidate(
-                        candidate = candidate.name,
-                        defaultVersion = candidate.defaultVersion?.takeIf { it in installedVersions },
+                        candidate = state.candidate,
+                        defaultVersion =
+                            state.defaultVersion
+                                ?.takeIf(::isValidSdkmanVersion)
+                                ?.takeIf { it in installedVersions },
                         installedVersions = installedVersions,
                     )
                 }.filter { it.installedVersions.isNotEmpty() }
-                .distinctBy(SnapshotCandidate::candidate)
                 .sortedBy(SnapshotCandidate::candidate)
                 .toList(),
     )
@@ -136,6 +138,9 @@ fun renderEnvironmentSnapshot(snapshot: EnvironmentSnapshot): String {
     require(snapshot.schemaVersion == CURRENT_SNAPSHOT_SCHEMA) {
         "Unsupported Zephyr snapshot schema: ${snapshot.schemaVersion}."
     }
+    require(snapshot.capturedAtEpochMillis >= 0) {
+        "Snapshot capture timestamp cannot be negative."
+    }
     val seenCandidates = linkedSetOf<String>()
     val validatedCandidates =
         snapshot.candidates
@@ -179,12 +184,14 @@ fun parseEnvironmentSnapshot(content: String): EnvironmentSnapshot {
         "Unsupported or missing Zephyr snapshot schema."
     }
     val capturedAt =
-        lines
-            .getOrNull(1)
-            ?.removePrefix("captured-at-epoch-millis=")
-            ?.takeIf { lines[1].startsWith("captured-at-epoch-millis=") }
-            ?.toLongOrNull()
-            ?: error("Snapshot capture timestamp is missing or invalid.")
+        requireNotNull(
+            lines
+                .getOrNull(1)
+                ?.removePrefix("captured-at-epoch-millis=")
+                ?.takeIf { lines[1].startsWith("captured-at-epoch-millis=") }
+                ?.toLongOrNull(),
+        ) { "Snapshot capture timestamp is missing or invalid." }
+    require(capturedAt >= 0) { "Snapshot capture timestamp cannot be negative." }
     val candidates =
         lines.drop(2).mapIndexed { index, line ->
             require(line.startsWith("candidate=")) { "Line ${index + 3}: expected a candidate entry." }

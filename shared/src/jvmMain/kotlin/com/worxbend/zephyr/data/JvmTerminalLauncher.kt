@@ -76,6 +76,7 @@ internal class JvmTerminalLauncher(
         return try {
             val process = ProcessBuilder(terminalCommand(terminal, bash))
             process.environment()["SDKMAN_DIR"] = normalizedSdkmanHome
+            process.environment()["ZEPHYR_SDKMAN_DIR"] = normalizedSdkmanHome
             process.environment()["ZEPHYR_SDKMAN_CANDIDATE"] = candidate
             process.environment()["ZEPHYR_SDKMAN_VERSION"] = version
             processStarter(process.detachedStdio())
@@ -131,6 +132,7 @@ internal class JvmTerminalLauncher(
             val process = ProcessBuilder(workspaceTerminalCommand(terminal, bash))
             process.directory(directory)
             process.environment()["SDKMAN_DIR"] = normalizedSdkmanHome
+            process.environment()["ZEPHYR_SDKMAN_DIR"] = normalizedSdkmanHome
             process.environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = targets.size.toString()
             targets.forEachIndexed { index, target ->
                 process.environment()["ZEPHYR_SDKMAN_CANDIDATE_$index"] = target.candidate
@@ -191,9 +193,13 @@ private fun terminalCommandSeparator(terminal: File): List<String> =
     }
 
 private const val ACTIVATION_SCRIPT =
-    """export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
+    """export SDKMAN_DIR="${'$'}ZEPHYR_SDKMAN_DIR"
+[ -n "${'$'}SDKMAN_DIR" ] && [ ! -L "${'$'}SDKMAN_DIR" ] && [ -d "${'$'}SDKMAN_DIR" ] || exit 1
+export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
 candidate="${'$'}ZEPHYR_SDKMAN_CANDIDATE"
-candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}ZEPHYR_SDKMAN_VERSION"
+version="${'$'}ZEPHYR_SDKMAN_VERSION"
+[ -n "${'$'}candidate" ] && [ -n "${'$'}version" ] || exit 1
+candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}version"
 [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR" ] && [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate" ] && [ ! -L "${'$'}candidate_dir" ] && [ -d "${'$'}candidate_dir" ] || exit 1
 [ ! -L "${'$'}candidate_dir/bin" ] || exit 1
 upper_candidate="${'$'}(printf '%s' "${'$'}candidate" | LC_ALL=C tr 'a-z-' 'A-Z_')"
@@ -202,22 +208,31 @@ case "${'$'}upper_candidate" in
   *) export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir" ;;
 esac
 if [ ! -L "${'$'}candidate_dir/bin" ] && [ -d "${'$'}candidate_dir/bin" ]; then
-  PATH="${'$'}candidate_dir/bin:${'$'}PATH"
+  PATH="${'$'}candidate_dir/bin${'$'}{PATH:+:${'$'}PATH}"
 else
-  PATH="${'$'}candidate_dir:${'$'}PATH"
+  PATH="${'$'}candidate_dir${'$'}{PATH:+:${'$'}PATH}"
 fi
 export PATH
+unset ZEPHYR_SDKMAN_DIR ZEPHYR_SDKMAN_CANDIDATE ZEPHYR_SDKMAN_VERSION
 exec "${'$'}{SHELL:-/bin/bash}" -i"""
 
 private const val WORKSPACE_ACTIVATION_SCRIPT =
-    """export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
+    """export SDKMAN_DIR="${'$'}ZEPHYR_SDKMAN_DIR"
+[ -n "${'$'}SDKMAN_DIR" ] && [ ! -L "${'$'}SDKMAN_DIR" ] && [ -d "${'$'}SDKMAN_DIR" ] || exit 1
+export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
 [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR" ] || exit 1
+case "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" in
+  ""|*[!0123456789]*) exit 1 ;;
+esac
+[ "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" -gt 0 ] || exit 1
 i=0
 while [ "${'$'}i" -lt "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" ]; do
   candidate_var="ZEPHYR_SDKMAN_CANDIDATE_${'$'}i"
   version_var="ZEPHYR_SDKMAN_VERSION_${'$'}i"
   candidate="${'$'}{!candidate_var}"
   version="${'$'}{!version_var}"
+  unset "${'$'}candidate_var" "${'$'}version_var"
+  [ -n "${'$'}candidate" ] && [ -n "${'$'}version" ] || exit 1
   candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}version"
   [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate" ] && [ ! -L "${'$'}candidate_dir" ] && [ -d "${'$'}candidate_dir" ] || exit 1
   [ ! -L "${'$'}candidate_dir/bin" ] || exit 1
@@ -227,13 +242,14 @@ while [ "${'$'}i" -lt "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" ]; do
     *) export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir" ;;
   esac
   if [ ! -L "${'$'}candidate_dir/bin" ] && [ -d "${'$'}candidate_dir/bin" ]; then
-    PATH="${'$'}candidate_dir/bin:${'$'}PATH"
+    PATH="${'$'}candidate_dir/bin${'$'}{PATH:+:${'$'}PATH}"
   else
-    PATH="${'$'}candidate_dir:${'$'}PATH"
+    PATH="${'$'}candidate_dir${'$'}{PATH:+:${'$'}PATH}"
   fi
   i=${'$'}((i + 1))
 done
 export PATH
+unset ZEPHYR_SDKMAN_DIR ZEPHYR_SDKMAN_TARGET_COUNT
 exec "${'$'}{SHELL:-/bin/bash}" -i"""
 
 private val DEFAULT_SDKMAN_HOME_VALIDATOR: (String) -> String? = ::validateNativeSdkmanHome

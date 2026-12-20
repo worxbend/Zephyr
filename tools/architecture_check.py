@@ -17,7 +17,9 @@ import sys
 
 PACKAGE = "com.worxbend.zephyr"
 COMMON = Path("shared/src/commonMain/kotlin")
-SDKMAN_CORE = Path("shared/src/jvmMain/kotlin/com/worxbend/zephyr/sdkman")
+JVM_MAIN = Path("shared/src/jvmMain/kotlin")
+SDKMAN_PACKAGE = PACKAGE + ".sdkman"
+SDKMAN_CORE = JVM_MAIN / "com/worxbend/zephyr/sdkman"
 SDKMAN_NATIVE_FORBIDDEN_NAMES = {"ProcessBuilder", "Process", "ProcessHandle", "Runtime"}
 SDKMAN_NATIVE_FORBIDDEN_PREFIXES = ("org.apache.commons.exec",)
 # Stable platform factories, supplemented by expect declarations found in source.
@@ -261,10 +263,36 @@ def _is_import_directive(tokens, index, brace_depth):
     return nxt not in {"(", "="} and _is_identifier(nxt)
 
 
+def _extract_package(tokens):
+    """Return (package_name, package_token) for the file's package directive."""
+    brace_depth = 0
+    for i, token in enumerate(tokens[:-1]):
+        if token.text == "{":
+            brace_depth += 1
+            continue
+        if token.text == "}":
+            brace_depth = max(0, brace_depth - 1)
+            continue
+        if brace_depth != 0 or token.text != "package":
+            continue
+        if i > 0:
+            prev = tokens[i - 1].text
+            if prev in {".", "fun", "val", "var", "="}:
+                continue
+            if i >= 2 and tokens[i - 2].text == ":" and prev == ":":
+                continue
+        if not _is_identifier(tokens[i + 1].text):
+            continue
+        package, _ = qualified(tokens, i + 1)
+        return package, token
+    # A missing header is Kotlin's default package; report it at the top.
+    return "", Token("", 0)
+
+
 def check_source(path, source, factories=None):
     """Return violations for one commonMain or sdkman core file, using path AND package scopes."""
     path = Path(path)
-    if SDKMAN_CORE in path.parents:
+    if JVM_MAIN in path.parents:
         tokens, literals = _lex(source)
         return _check_sdkman_core_native(path, source, tokens, literals)
     if COMMON not in path.parents:
@@ -274,16 +302,28 @@ def check_source(path, source, factories=None):
 
 def _check_sdkman_core_native(path, source, tokens, literals):
     path = Path(path)
-    if SDKMAN_CORE not in path.parents:
+    package, package_token = _extract_package(tokens)
+    in_sdkman_dir = SDKMAN_CORE in path.parents
+    in_sdkman_pkg = inside(package, SDKMAN_PACKAGE)
+    if not (in_sdkman_dir or (JVM_MAIN in path.parents and in_sdkman_pkg)):
         return []
     violations = set()
     imports = set()
     aliases = set()
 
-    def report(offset, detail):
+    def report(offset, detail, rule="SDKMAN_CORE_NATIVE"):
         violations.add(
-            Violation(path.as_posix(), source.count("\n", 0, offset) + 1, "SDKMAN_CORE_NATIVE", detail)
+            Violation(path.as_posix(), source.count("\n", 0, offset) + 1, rule, detail)
         )
+
+    if JVM_MAIN in path.parents:
+        directory_package = ".".join(path.relative_to(JVM_MAIN).parts[:-1])
+        if package != directory_package:
+            report(
+                package_token.offset,
+                f"package {package or '<default>'} does not match directory; declare {directory_package or '<default>'}",
+                rule="PACKAGE_DIRECTORY",
+            )
 
     brace_depth = 0
     for i, token in enumerate(tokens):
@@ -297,18 +337,20 @@ def _check_sdkman_core_native(path, source, tokens, literals):
             continue
         name, end = qualified(tokens, i + 1)
         imports.update(range(i, end))
-        imported = name.rsplit(".", 1)[-1]
+        segments = name.split(".")
+        imported = segments[-1]
         alias = None
         if end + 1 < len(tokens) and tokens[end].text == "as":
             alias = tokens[end + 1].text
             imports.update((end, end + 1))
-        if imported in SDKMAN_NATIVE_FORBIDDEN_NAMES:
-            if alias:
-                aliases.add(alias)
+        bound_name = alias or imported
+        if any(seg in SDKMAN_NATIVE_FORBIDDEN_NAMES for seg in segments):
+            if _is_identifier(bound_name):
+                aliases.add(bound_name)
             report(token.offset, f"process/runtime import {name} violates native SDKMAN core")
         if any(inside(name, prefix) for prefix in SDKMAN_NATIVE_FORBIDDEN_PREFIXES):
-            if alias:
-                aliases.add(alias)
+            if _is_identifier(bound_name):
+                aliases.add(bound_name)
             report(token.offset, f"external process library import {name} violates native SDKMAN core")
 
     for i, token in enumerate(tokens):
@@ -335,14 +377,7 @@ def _check_tokens(path, source, tokens, factories=None):
     path = Path(path)
     if COMMON not in path.parents:
         return []
-    package = ""
-    # A missing header is Kotlin's default package; report it at the top.
-    package_token = Token("", 0)
-    for i, token in enumerate(tokens[:-1]):
-        if token.text == "package":
-            package, _ = qualified(tokens, i + 1)
-            package_token = token
-            break
+    package, package_token = _extract_package(tokens)
     relative = path.relative_to(COMMON)
     package_parts = tuple(PACKAGE.split("."))
     dir_parts = relative.parts[:-1]
@@ -355,12 +390,14 @@ def _check_tokens(path, source, tokens, factories=None):
         if layer_root == layer or inside(package, PACKAGE + "." + layer)
     ]
     core = bool(matched_layers)
-    presenter = (layer_root == "features" or inside(package, PACKAGE + ".features")) and path.name.endswith("Presenter.kt")
+    in_features = layer_root == "features" or inside(package, PACKAGE + ".features")
+    presenter = in_features and path.name.endswith("Presenter.kt")
+    feature_nonvisual = in_features and not path.name.endswith(("Screen.kt", "Screens.kt"))
     nonvisual = any(
         layer_root == layer or inside(package, PACKAGE + "." + layer)
         for layer in NONVISUAL_LAYERS
     )
-    isolated = core or presenter or nonvisual
+    isolated = core or feature_nonvisual or nonvisual
     allowed_core = (
         tuple(
             PACKAGE + "." + target
@@ -371,7 +408,9 @@ def _check_tokens(path, source, tokens, factories=None):
     )
     contract = inside(package, PACKAGE + ".data") or inside(package, PACKAGE + ".settings")
     factories = set(FACTORIES if factories is None else factories)
-    aliases = set()
+    factory_aliases = set()
+    adapter_aliases = set()
+    lifecycle_aliases = set()
     violations = set()
 
     def report(token, rule, detail):
@@ -400,20 +439,26 @@ def _check_tokens(path, source, tokens, factories=None):
             continue
         name, end = qualified(tokens, i + 1)
         imports.update(range(i, end))
-        imported = name.rsplit(".", 1)[-1]
+        segments = name.split(".")
+        imported = segments[-1]
         alias = None
         if end + 1 < len(tokens) and tokens[end].text == "as":
             alias = tokens[end + 1].text
             imports.update((end, end + 1))
-        if imported.startswith("Jvm") or imported in ADAPTER_NAMES or any(
+        bound_name = alias or imported
+        if any(seg.startswith("Jvm") or seg in ADAPTER_NAMES for seg in segments) or any(
             inside(name, prefix) for prefix in (PACKAGE + ".sdkman", PACKAGE + ".storage")
         ):
+            if _is_identifier(bound_name):
+                adapter_aliases.add(bound_name)
             report(token, "COMMON_ADAPTER", f"concrete adapter import {name}; inject its common contract")
-        if imported in PROCESS_NAMES:
+        if any(seg in PROCESS_NAMES for seg in segments):
+            if _is_identifier(bound_name):
+                lifecycle_aliases.add(bound_name)
             report(token, "COMMON_LIFECYCLE", f"{name} bypasses platform/scoped ownership")
-        if imported in factories:
-            if alias:
-                aliases.add(alias)
+        if any(seg in factories for seg in segments):
+            if _is_identifier(bound_name):
+                factory_aliases.add(bound_name)
             report(token, "COMMON_FACTORY", f"platform factory import {name}; inject a port from desktopApp")
         if any(inside(name, prefix) for prefix in PLATFORM_PREFIXES):
             report(token, "COMMON_PLATFORM", f"platform dependency {name} belongs in jvmMain")
@@ -436,14 +481,14 @@ def _check_tokens(path, source, tokens, factories=None):
             continue
         name = token.text
         full, _ = qualified(tokens, i)
-        if name in factories or name in aliases:
+        if name in factories or name in factory_aliases:
             if not (contract and expect_factory(tokens, i)):
                 report(token, "COMMON_FACTORY", f"platform factory reference {name}; construct it in desktopApp")
-        if name.startswith("Jvm") or name in ADAPTER_NAMES or any(
+        if name.startswith("Jvm") or name in ADAPTER_NAMES or name in adapter_aliases or any(
             inside(full, prefix) for prefix in (PACKAGE + ".sdkman", PACKAGE + ".storage")
         ):
             report(token, "COMMON_ADAPTER", f"concrete adapter reference {name}; inject its common contract")
-        if name in PROCESS_NAMES:
+        if name in PROCESS_NAMES or name in lifecycle_aliases:
             report(token, "COMMON_LIFECYCLE", f"{name} bypasses platform/scoped ownership")
         member = full.split(".", 2)[1] if "." in full else ""
         if name == "System" and member in SYSTEM_MEMBERS:
@@ -478,6 +523,11 @@ def check_repository(root):
     }
     if not tokenized:
         raise ValueError(f"no Kotlin production files in {directory}")
+    sdkman_dir = root / SDKMAN_CORE
+    if not sdkman_dir.is_dir():
+        raise ValueError(f"missing SDKMAN core source directory: {sdkman_dir}")
+    if not any(sdkman_dir.rglob("*.kt")):
+        raise ValueError(f"no Kotlin production files in {sdkman_dir}")
     factories = set(FACTORIES)
     for _, tokens in tokenized.values():
         factories.update(token.text for i, token in enumerate(tokens)
@@ -487,13 +537,17 @@ def check_repository(root):
         for path, (source, tokens) in tokenized.items()
         for violation in _check_tokens(path, source, tokens, factories)
     }
-    sdkman_dir = root / SDKMAN_CORE
-    if sdkman_dir.is_dir():
-        for path in sorted(sdkman_dir.rglob("*.kt")):
-            source = path.read_text(encoding="utf-8")
-            tokens, literals = _lex(source)
-            violations.update(_check_sdkman_core_native(path.relative_to(root), source, tokens, literals))
-    return sorted(violations), len(tokenized)
+    sdkman_count = 0
+    jvm_dir = root / JVM_MAIN
+    for path in sorted(jvm_dir.rglob("*.kt")):
+        rel = path.relative_to(root)
+        source = path.read_text(encoding="utf-8")
+        tokens, literals = _lex(source)
+        package, _ = _extract_package(tokens)
+        if SDKMAN_CORE in rel.parents or inside(package, SDKMAN_PACKAGE):
+            sdkman_count += 1
+            violations.update(_check_sdkman_core_native(rel, source, tokens, literals))
+    return sorted(violations), len(tokenized), sdkman_count
 
 
 def main(argv=None):
@@ -501,13 +555,16 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args(argv)
     try:
-        violations, count = check_repository(args.root)
+        violations, common_count, sdkman_count = check_repository(args.root)
     except (OSError, ValueError) as failure:
         print(f"architecture check failed: {failure}", file=sys.stderr)
         return 2
     for violation in violations:
         print(violation)
-    print(f"Architecture check: {count} commonMain Kotlin files, {len(violations)} violations.")
+    print(
+        f"Architecture check: {common_count} commonMain Kotlin files, "
+        f"{sdkman_count} sdkman Kotlin files, {len(violations)} violations."
+    )
     return 1 if violations else 0
 
 

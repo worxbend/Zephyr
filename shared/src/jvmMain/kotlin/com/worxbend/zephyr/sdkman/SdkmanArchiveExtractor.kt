@@ -198,6 +198,7 @@ private fun verifySingleSymlinkContained(
 
 internal class SdkmanArchiveExtractor(
     private val limits: ExtractionLimits = ExtractionLimits(),
+    private val resolveSegment: (Path, String) -> Path = Path::resolve,
 ) {
     suspend fun extract(
         archive: Path,
@@ -449,13 +450,27 @@ internal class SdkmanArchiveExtractor(
                         chargeDecompressedBytes(effectiveSize)
                         chargeDecompressedBytes(entryPadding)
 
-                        val isFilesystemType =
-                            typeFlag == '5' || typeFlag == '2' || typeFlag == '1' || typeFlag == '0' || typeFlag == '\u0000'
-                        if (!isFilesystemType) {
-                            // Skip non-filesystem metadata headers (e.g. 'V' volume header, 'D'/'M') safely.
+                        if (typeFlag == 'V') {
+                            // Benign non-filesystem TAR volume header; skip bounded by maxUncompressedBytes.
                             skipExactBytes(gzip, effectiveSize)
                             skipExactBytes(gzip, entryPadding)
                             continue
+                        }
+                        val isFilesystemType =
+                            typeFlag == '5' ||
+                                typeFlag == '2' ||
+                                typeFlag == '1' ||
+                                typeFlag == '0' ||
+                                typeFlag == '\u0000' ||
+                                typeFlag == '7'
+                        if (!isFilesystemType) {
+                            val typeLabel =
+                                if (typeFlag in ' '..'~') {
+                                    "'$typeFlag'"
+                                } else {
+                                    "0x${(typeFlag.code and 0xFF).toString(16)}"
+                                }
+                            throw SdkmanArchiveException("Unsupported TAR entry type $typeLabel: $rawName")
                         }
 
                         if (rawName.isEmpty()) {
@@ -524,7 +539,7 @@ internal class SdkmanArchiveExtractor(
                                 skipExactBytes(gzip, effectiveSize)
                             }
 
-                            '0', '\u0000' -> {
+                            '0', '\u0000', '7' -> {
                                 ensureSafeParentDirectories(canonicalDest, target.parent)
                                 if (Files.isSymbolicLink(target) || Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
                                     throw SdkmanArchiveException("TAR file entry collides with symlink or directory: $rawName")
@@ -541,6 +556,8 @@ internal class SdkmanArchiveExtractor(
             throw exception
         } catch (exception: IOException) {
             throw SdkmanArchiveException("Corrupt or unreadable TAR.GZ archive: ${exception.message ?: "I/O error"}", exception)
+        } catch (exception: IllegalArgumentException) {
+            throw SdkmanArchiveException("Invalid TAR.GZ entry metadata: ${exception.message ?: "invalid data"}", exception)
         }
 
         if (entries == 0) {
@@ -573,7 +590,7 @@ internal class SdkmanArchiveExtractor(
         }
         var resolved = canonicalDest
         for (segment in segments) {
-            resolved = resolved.resolve(segment)
+            resolved = resolveSegment(resolved, segment)
         }
         val normalized = resolved.normalize()
         if (!normalized.startsWith(canonicalDest)) {
@@ -765,12 +782,11 @@ internal class SdkmanArchiveExtractor(
         if (modeBits and 0b010_000_000 != 0) result += PosixFilePermission.OWNER_WRITE
         if (modeBits and 0b001_000_000 != 0) result += PosixFilePermission.OWNER_EXECUTE
         if (modeBits and 0b000_100_000 != 0) result += PosixFilePermission.GROUP_READ
-        if (modeBits and 0b000_010_000 != 0) result += PosixFilePermission.GROUP_WRITE
         if (modeBits and 0b000_001_000 != 0) result += PosixFilePermission.GROUP_EXECUTE
         if (modeBits and 0b000_000_100 != 0) result += PosixFilePermission.OTHERS_READ
-        if (modeBits and 0b000_000_010 != 0) result += PosixFilePermission.OTHERS_WRITE
         if (modeBits and 0b000_000_001 != 0) result += PosixFilePermission.OTHERS_EXECUTE
-        // Keep extracted entries readable/writable by the owning user so cleanup & normalization work reliably.
+        // Keep extracted entries readable/writable by the owning user so cleanup & normalization work reliably,
+        // and mask out group/world write bits so upstream 0777/0666 archives cannot bypass process umask.
         result += PosixFilePermission.OWNER_READ
         result += PosixFilePermission.OWNER_WRITE
         if (isDirectory) result += PosixFilePermission.OWNER_EXECUTE
@@ -1157,10 +1173,10 @@ internal class SdkmanArchiveExtractor(
             val recordLen =
                 lenStr.toIntOrNull()
                     ?: throw SdkmanArchiveException("PAX header record length out of range: $lenStr")
-            val recordEnd = pos + recordLen
-            if (recordLen <= (space - pos) + 1 || recordEnd > bytes.size) {
+            if (recordLen <= (space - pos) + 1 || recordLen > bytes.size - pos) {
                 throw SdkmanArchiveException("Malformed PAX header record length ($recordLen).")
             }
+            val recordEnd = pos + recordLen
             if (bytes[recordEnd - 1] != '\n'.code.toByte()) {
                 throw SdkmanArchiveException("Malformed PAX header record: missing trailing newline.")
             }

@@ -44,7 +44,9 @@ import okio.FileSystem
 import okio.Path
 import okio.Path.Companion.toPath
 import java.io.IOException
+import java.nio.file.Files
 import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -431,7 +433,11 @@ class JvmSdkmanRepository internal constructor(
                 val homeNio = requireHomeNio(env.home)
                 val platform = resolvePlatform(homeNio, config)
                 withContext(ioDispatcher) {
-                    filesystemManager.bootstrapStandaloneHome(homeNio, platform)
+                    if (!Files.exists(homeNio, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(homeNio)) {
+                        filesystemManager.bootstrapStandaloneHome(homeNio, platform)
+                    } else {
+                        filesystemManager.ensureRuntimeLayout(homeNio, platform)
+                    }
                     val refreshedEnv = refreshEnvironment()
                     val canonicalHomeNio = requireHomeNio(refreshedEnv.home)
                     sweepAbandonedArtifactsBestEffort(canonicalHomeNio)
@@ -483,9 +489,9 @@ class JvmSdkmanRepository internal constructor(
         invalidCommandInput(candidate, version)?.let { return it }
         return operationMutex.withLock {
             invalidateCatalogCache()
+            var env = ensureEnvironment()
+            var home = env.home
             try {
-                var env = ensureEnvironment()
-                var home = env.home
                 var homeNio = requireHomeNio(home)
                 var bootstrapped = false
                 var config: SdkmanConfig? = null
@@ -498,7 +504,11 @@ class JvmSdkmanRepository internal constructor(
                         val initialConfig = loadConfig(home)
                         val initialPlatform = resolvePlatform(homeNio, initialConfig)
                         withContext(ioDispatcher) {
-                            filesystemManager.bootstrapStandaloneHome(homeNio, initialPlatform)
+                            if (!Files.exists(homeNio, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(homeNio)) {
+                                filesystemManager.bootstrapStandaloneHome(homeNio, initialPlatform)
+                            } else {
+                                filesystemManager.ensureRuntimeLayout(homeNio, initialPlatform)
+                            }
                             env = refreshEnvironment()
                         }
                         home = env.home
@@ -537,7 +547,7 @@ class JvmSdkmanRepository internal constructor(
                 val activePlatform = platform ?: resolvePlatform(homeNio, activeConfig)
                 withContext(ioDispatcher) {
                     if (!bootstrapped) {
-                        filesystemManager.bootstrapStandaloneHome(homeNio, activePlatform)
+                        filesystemManager.ensureRuntimeLayout(homeNio, activePlatform)
                     }
                     sweepAbandonedArtifactsBestEffort(homeNio)
                 }
@@ -628,10 +638,18 @@ class JvmSdkmanRepository internal constructor(
                 )
             } catch (exception: IOException) {
                 ZephyrLogger.warn("SDKMAN filesystem failure while installing $candidate $version.", exception)
-                CommandOutcome(
-                    success = false,
-                    message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Filesystem error while installing $version." },
-                )
+                val postcondition =
+                    withContext(ioDispatcher) { versionPathState(home, versionPath(home, candidate, version)) }
+                if (postcondition == PathPostcondition.Unsatisfied) {
+                    CommandOutcome(
+                        success = false,
+                        message = redactErrorOutput(exception.message.orEmpty()).ifBlank { "Filesystem error while installing $version." },
+                    )
+                } else {
+                    indeterminate(
+                        "Install encountered an I/O error and the resulting state of $version could not be confirmed.",
+                    )
+                }
             } finally {
                 invalidateCatalogCache()
             }
@@ -850,6 +868,27 @@ class JvmSdkmanRepository internal constructor(
                     sweepAbandonedArtifactsBestEffort(homeNio)
                 }
                 eligible.forEach { version ->
+                    val currentProtected =
+                        try {
+                            protectedVersions()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (exception: Exception) {
+                            ZephyrLogger.warn(
+                                "Unable to re-verify protected SDKMAN versions before cleaning $candidate $version.",
+                                exception,
+                            )
+                            outcomes +=
+                                failedPreDispatchOutcome(
+                                    "Unable to verify protected versions before cleaning $version",
+                                    exception,
+                                )
+                            return@forEach
+                        }
+                    if (ProtectedVersion(candidate, version) in currentProtected) {
+                        outcomes += CommandOutcome(false, "Unpin $version before cleaning it.")
+                        return@forEach
+                    }
                     val target = versionPath(env.home, candidate, version)
                     when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
                         PathPostcondition.Unsatisfied -> {
@@ -1258,16 +1297,19 @@ class JvmSdkmanRepository internal constructor(
 
     private fun locateHome(): ResolvedSdkmanEnvironment {
         val configuredHome = sdkmanHomeResolver()
-        val home =
-            try {
-                fileSystem.canonicalize(configuredHome)
-            } catch (_: IOException) {
-                configuredHome
-            }
-        return ResolvedSdkmanEnvironment(
-            configuredHome = configuredHome,
-            home = home,
-        )
+        return try {
+            ResolvedSdkmanEnvironment(
+                configuredHome = configuredHome,
+                home = fileSystem.canonicalize(configuredHome),
+                isCanonical = true,
+            )
+        } catch (_: IOException) {
+            ResolvedSdkmanEnvironment(
+                configuredHome = configuredHome,
+                home = configuredHome,
+                isCanonical = false,
+            )
+        }
     }
 
     private fun refreshEnvironment(): ResolvedSdkmanEnvironment =
@@ -1323,14 +1365,23 @@ class JvmSdkmanRepository internal constructor(
     }
 
     private fun resolvedEnvironment(): ResolvedSdkmanEnvironment {
-        environment.get()?.let { return it }
+        environment.get()?.takeIf { it.isCanonical }?.let { return it }
         return synchronized(environmentLock) {
-            environment.get() ?: locateHome().also(environment::set)
+            val cached = environment.get()
+            if (cached != null && cached.isCanonical) {
+                return@synchronized cached
+            }
+            val resolved = locateHome()
+            environment.set(resolved)
+            if (cached != null && cached.home != resolved.home) {
+                invalidateCatalogCache()
+            }
+            resolved
         }
     }
 
     private suspend fun ensureEnvironment(): ResolvedSdkmanEnvironment =
-        environment.get() ?: withContext(ioDispatcher) { resolvedEnvironment() }
+        environment.get()?.takeIf { it.isCanonical } ?: withContext(ioDispatcher) { resolvedEnvironment() }
 
     private fun redactErrorOutput(text: String): String {
         val env = environment.get()
@@ -1383,6 +1434,7 @@ class JvmSdkmanRepository internal constructor(
     private data class ResolvedSdkmanEnvironment(
         val configuredHome: Path,
         val home: Path,
+        val isCanonical: Boolean,
     )
 
     private data class CatalogCacheEntry(

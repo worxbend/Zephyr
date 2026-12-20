@@ -279,27 +279,35 @@ object SdkmanApiResponseParser {
             for (index in 0 until max) {
                 val leftPart = leftParts.getOrNull(index) ?: ""
                 val rightPart = rightParts.getOrNull(index) ?: ""
-                val leftNum =
-                    numericPrefix
-                        .find(leftPart)
-                        ?.groupValues
-                        ?.get(1)
-                        ?.toLongOrNull()
-                val rightNum =
-                    numericPrefix
-                        .find(rightPart)
-                        ?.groupValues
-                        ?.get(1)
-                        ?.toLongOrNull()
+                val leftDigits = numericPrefix.find(leftPart)?.groupValues?.get(1)
+                val rightDigits = numericPrefix.find(rightPart)?.groupValues?.get(1)
+                val numericComparison =
+                    if (leftDigits != null && rightDigits != null) {
+                        compareDigitStrings(rightDigits, leftDigits)
+                    } else {
+                        0
+                    }
                 val comparison =
-                    when {
-                        leftNum != null && rightNum != null && leftNum != rightNum -> rightNum.compareTo(leftNum)
-                        else -> rightPart.compareTo(leftPart)
+                    if (numericComparison != 0) {
+                        numericComparison
+                    } else {
+                        rightPart.compareTo(leftPart)
                     }
                 if (comparison != 0) return@Comparator comparison
             }
             right.version.compareTo(left.version)
         }
+
+    private fun compareDigitStrings(
+        leftDigits: String,
+        rightDigits: String,
+    ): Int {
+        val leftTrimmed = leftDigits.trimStart('0')
+        val rightTrimmed = rightDigits.trimStart('0')
+        val lengthCmp = leftTrimmed.length.compareTo(rightTrimmed.length)
+        if (lengthCmp != 0) return lengthCmp
+        return leftTrimmed.compareTo(rightTrimmed)
+    }
 
     private fun candidateBlock(
         lines: List<String>,
@@ -343,12 +351,14 @@ object SdkmanApiResponseParser {
         return ParsedCandidateHeader(title = title, websiteUrl = website)
     }
 
-    private fun isValidWebsiteUrl(raw: String): Boolean {
+    internal fun isValidWebsiteUrl(raw: String): Boolean {
         if (raw.containsControlCharacters() || raw.length > MAX_URL_LENGTH) return false
         return try {
             val uri = URI(raw)
             val scheme = uri.scheme?.lowercase()
-            (scheme == "https" || scheme == "http") && !uri.host.isNullOrBlank()
+            (scheme == "https" || scheme == "http") &&
+                !uri.host.isNullOrBlank() &&
+                uri.rawUserInfo == null
         } catch (_: Exception) {
             false
         }

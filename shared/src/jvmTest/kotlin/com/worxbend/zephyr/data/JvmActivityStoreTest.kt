@@ -169,6 +169,106 @@ class JvmActivityStoreTest {
     }
 
     @Test
+    fun invalidEventsFailBeforeWritingWithoutPoisoningStoreAndTrimBeforeTruncating() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-activity-invalid-write-")
+            try {
+                val destination = directory.resolve("activity.ledger")
+                val store = JvmActivityStore(destination, sensitivePaths = { emptyList() })
+                val initial = ActivityEvent(1, 100, ActivitySeverity.Info, "Installed Java")
+                store.save(listOf(initial))
+                val originalContent = Files.readString(destination)
+
+                val invalidBatches =
+                    listOf(
+                        listOf(ActivityEvent(-1, 100, ActivitySeverity.Info, "Negative id")),
+                        listOf(ActivityEvent(2, -1, ActivitySeverity.Info, "Negative timestamp")),
+                        listOf(
+                            ActivityEvent(2, 100, ActivitySeverity.Info, "First"),
+                            ActivityEvent(2, 200, ActivitySeverity.Warning, "Duplicate id"),
+                        ),
+                        listOf(ActivityEvent(2, 100, ActivitySeverity.Info, "   \t\n  ")),
+                    )
+                invalidBatches.forEach { batch ->
+                    assertFailsWith<IllegalArgumentException> { store.save(batch) }
+                    assertEquals(originalContent, Files.readString(destination))
+                    assertEquals(listOf(initial), store.load())
+                }
+
+                // Trimming must happen before taking MAX_PERSISTED_ACTIVITY_MESSAGE_LENGTH so leading spaces do not blank the message.
+                val padded =
+                    ActivityEvent(
+                        id = 2,
+                        timestampEpochMillis = 200,
+                        severity = ActivitySeverity.Success,
+                        message = " ".repeat(1_050) + "  Recovered message  ",
+                    )
+                val trailingSpacesAtCut =
+                    ActivityEvent(
+                        id = 3,
+                        timestampEpochMillis = 300,
+                        severity = ActivitySeverity.Info,
+                        message = "A" + " ".repeat(999) + "B",
+                    )
+                store.save(listOf(initial, padded, trailingSpacesAtCut))
+
+                assertEquals(
+                    listOf(
+                        trailingSpacesAtCut.copy(message = "A"),
+                        padded.copy(message = "Recovered message"),
+                        initial,
+                    ),
+                    store.load(),
+                )
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun rejectsTruncatedBlankLineDuplicateIdAndNonCanonicalBase64Ledgers() =
+        runBlocking {
+            val valid =
+                renderActivityLedger(
+                    listOf(ActivityEvent(1, 100, ActivitySeverity.Info, "Installed Java")),
+                )
+            val rejectedLedgers =
+                listOf(
+                    "",
+                    "ZEPHYR_ACTIVITY_CENTER\t1",
+                    valid.dropLast(1),
+                    "ZEPHYR_ACTIVITY_CENTER\t1\n\n",
+                    "ZEPHYR_ACTIVITY_CENTER\t1\n   \n",
+                    "ZEPHYR_ACTIVITY_CENTER\t1\n\n1\t100\tInfo\tfalse\t\tZm9v\n",
+                    valid + "\n",
+                    "ZEPHYR_ACTIVITY_CENTER\t1\n1\t100\tInfo\tfalse\t\tZm9v\n1\t200\tInfo\tfalse\t\tYmFy\n",
+                    "ZEPHYR_ACTIVITY_CENTER\t1\n1\t100\tInfo\tfalse\t\tYQ==\n",
+                    "ZEPHYR_ACTIVITY_CENTER\t1\n1\t100\tInfo\tfalse\t\tZm8=\n",
+                    "ZEPHYR_ACTIVITY_CENTER\t1\n1\t100\tInfo\tfalse\t\tYR\n",
+                    "ZEPHYR_ACTIVITY_CENTER\t1\n1\t100\tInfo\tfalse\t\tZm9\n",
+                )
+            rejectedLedgers.forEach { ledger ->
+                assertFailsWith<IllegalArgumentException>("Expected rejection for ledger: ${ledger.replace("\n", "\\n")}") {
+                    parseActivityLedger(ledger)
+                }
+            }
+
+            val directory = operationTestDirectory("zephyr-activity-strict-parse-")
+            try {
+                val truncatedPath = directory.resolve("truncated.ledger")
+                Files.writeString(truncatedPath, valid.dropLast(1))
+                assertFailsWith<IllegalArgumentException> { JvmActivityStore(truncatedPath).load() }
+
+                val nonCanonicalPath = directory.resolve("noncanonical.ledger")
+                Files.writeString(nonCanonicalPath, "ZEPHYR_ACTIVITY_CENTER\t1\n1\t100\tInfo\tfalse\t\tYQ==\n")
+                assertFailsWith<IllegalArgumentException> { JvmActivityStore(nonCanonicalPath).load() }
+                Unit
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
     fun rejectsMalformedRowsInsteadOfSilentlyDroppingThemAndPreservesOriginalOnSave() =
         runBlocking {
             val directory = Files.createTempDirectory("zephyr-activity-corrupt-")

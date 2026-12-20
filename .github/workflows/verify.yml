@@ -37,6 +37,7 @@ jobs:
           python3 packaging/release.py source
           python3 -m unittest discover -s packaging -p 'test_*.py' -v
           python3 -m unittest discover -s packaging/flatpak -p 'test_*.py' -v
+          python3 -m unittest discover -s packaging/appimage -p 'test_*.py' -v
           /usr/bin/python3 -m unittest discover -s packaging/snap -p 'test_*.py' -v
 
       - name: Install package inspection tools

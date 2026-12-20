@@ -34,6 +34,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.dragAndDrop
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -67,6 +68,9 @@ import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.ConnectivityDiagnostic
+import com.worxbend.zephyr.domain.ConnectivityOutcome
+import com.worxbend.zephyr.domain.ConnectivityRouteKind
 import com.worxbend.zephyr.domain.ConnectivityState
 import com.worxbend.zephyr.domain.ConnectivityStatus
 import com.worxbend.zephyr.domain.DiskImpactEstimate
@@ -954,9 +958,12 @@ class ZephyrShellUiTest {
                 }
                 waitForIdle()
                 onNodeWithText("Update progress").assertExists()
+                onNodeWithText("Completed step 12").performScrollTo().assertExists()
 
-                onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
-                    .performScrollToNode(hasText("Release notes"))
+                onNode(
+                    SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) and
+                        hasAnyDescendant(hasText("SDK updates")),
+                ).performScrollToNode(hasText("Release notes"))
                 waitForIdle()
                 onNodeWithText("Gradle").assertExists()
 
@@ -1649,7 +1656,179 @@ class ZephyrShellUiTest {
             }
         }
 
-    private fun readyViewModel(): ZephyrViewModel {
+    @Test
+    fun narrowDrawerDismissesOnModalToolbarActionsRouteChangeAndActivityRefocusesAfterDialog() =
+        runDesktopComposeUiTest(width = 500, height = 800) {
+            val viewModel =
+                readyViewModel(
+                    connectivityStatus =
+                        ConnectivityStatus.from(
+                            ConnectivityDiagnostic(
+                                route = ConnectivityRouteKind.Direct,
+                                checkedAtEpochMillis = 1_000L,
+                                latencyMillis = 12L,
+                                outcome = ConnectivityOutcome.Online,
+                            ),
+                        ),
+                )
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                runOnIdle { viewModel.navigate(ZephyrRoute.SdkDetail("gradle")) }
+                waitForIdle()
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertExists()
+
+                onNodeWithContentDescription("More actions").performClick()
+                waitForIdle()
+                onNode(
+                    hasText("Activity") and !SemanticsMatcher.keyIsDefined(SemanticsProperties.StateDescription),
+                ).performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertDoesNotExist()
+                onNode(hasText("Activity") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertExists()
+                onNodeWithText("Close").assertIsFocused()
+
+                runOnIdle { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) }
+                waitForIdle()
+                onNodeWithText("Typed command plan").assertExists()
+
+                onNodeWithText("Cancel").performClick()
+                waitForIdle()
+                onNodeWithText("Typed command plan").assertDoesNotExist()
+                onNode(hasText("Activity") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertExists()
+                onNodeWithText("Close").assertIsFocused()
+
+                onRoot().performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+                assertFalse((viewModel.state.value as ZephyrUiState.Ready).activityCenterOpen)
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertExists()
+
+                onNodeWithContentDescription("More actions").performClick()
+                waitForIdle()
+                onNodeWithText("Refresh metadata · ", substring = true).performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertDoesNotExist()
+                onNodeWithText("Typed command plan").assertExists()
+                onNodeWithText("Cancel").performClick()
+                waitForIdle()
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertExists()
+
+                onNodeWithContentDescription("More actions").performClick()
+                waitForIdle()
+                onNodeWithText("Check SDKMAN update", substring = true).performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertDoesNotExist()
+                onNodeWithText("Typed command plan").assertExists()
+                onNodeWithText("Cancel").performClick()
+                waitForIdle()
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertExists()
+
+                onNodeWithContentDescription("Back").performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertDoesNotExist()
+                assertEquals(ZephyrRoute.Overview, (viewModel.state.value as ZephyrUiState.Ready).route)
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+                onNode(hasSetTextAction()).performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+
+                onNodeWithContentDescription("Open navigation").performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertExists()
+
+                runOnIdle { viewModel.navigate(ZephyrRoute.History) }
+                waitForIdle()
+                onNodeWithContentDescription("Close navigation").assertDoesNotExist()
+                assertEquals(ZephyrRoute.History, (viewModel.state.value as ZephyrUiState.Ready).route)
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun globalSearchModeSwitchFromFocusedResultRowRestoresFocusToSearchField() =
+        runDesktopComposeUiTest(width = 1000, height = 800) {
+            var mode by mutableStateOf(SearchOverlayMode.GlobalSearch)
+            setContent {
+                ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                    GlobalSearchDialog(
+                        state = memoryReady(),
+                        mode = mode,
+                        onDismiss = {},
+                        onSelect = {},
+                        onSwitchMode = { mode = it },
+                    )
+                }
+            }
+            waitForIdle()
+
+            val overviewRow = onNodeWithText("Overview")
+            overviewRow.performSemanticsAction(SemanticsActions.RequestFocus)
+            waitForIdle()
+            overviewRow.assertIsFocused()
+
+            overviewRow.performKeyInput {
+                withKeyDown(Key.CtrlLeft) {
+                    withKeyDown(Key.ShiftLeft) {
+                        pressKey(Key.P)
+                    }
+                }
+            }
+            waitForIdle()
+            assertEquals(SearchOverlayMode.CommandPalette, mode)
+            onNode(hasSetTextAction()).assertIsFocused()
+
+            val commandRow = onNodeWithText("Overview")
+            commandRow.performSemanticsAction(SemanticsActions.RequestFocus)
+            waitForIdle()
+            commandRow.assertIsFocused()
+
+            commandRow.performKeyInput {
+                withKeyDown(Key.CtrlLeft) {
+                    pressKey(Key.K)
+                }
+            }
+            waitForIdle()
+            assertEquals(SearchOverlayMode.GlobalSearch, mode)
+            onNode(hasSetTextAction()).assertIsFocused()
+        }
+
+    private fun readyViewModel(connectivityStatus: ConnectivityStatus = ConnectivityStatus(ConnectivityState.Unknown)): ZephyrViewModel {
         val repository =
             repositoryCalls.repository { method, _ ->
                 when (method) {
@@ -1658,7 +1837,8 @@ class ZephyrShellUiTest {
                     "installedCandidates" -> emptyList<Any>()
                     "cachedCatalog" -> null
                     "catalog" -> emptyList<Any>()
-                    "checkConnectivity" -> ConnectivityStatus(ConnectivityState.Unknown)
+                    "checkConnectivity" -> connectivityStatus
+                    "mergedCandidate" -> null
                     "integrityChecks" -> emptyList<Any>()
                     "protectedVersions" -> emptySet<Any>()
                     "estimateDiskImpact" -> DiskImpactEstimate(DiskImpactKind.None, null, null, EstimateConfidence.Exact, "No disk change")

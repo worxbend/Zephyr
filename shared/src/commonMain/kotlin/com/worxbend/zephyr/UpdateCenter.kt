@@ -118,6 +118,7 @@ internal fun stableCandidateTargets(
             )
         }.sortedWith(
             compareBy<CandidateUpdate> { it.kind.ordinal }
-                .thenBy { it.displayName.lowercase() },
+                .thenBy { it.displayName.lowercase() }
+                .thenBy(CandidateUpdate::candidate),
         )
 }

@@ -125,7 +125,10 @@ internal class JvmProxyConfigurationService(
             committed = true
             val remaining = next.pendingCleanup.filterNot { deleteVerified(it) }
             if (remaining.isNotEmpty()) {
-                // Initial commit retains every cleanup address until absence is verified.
+                if (remaining.size < next.pendingCleanup.size) {
+                    persist(next.copy(pendingCleanup = remaining))
+                }
+                // Retain unverified cleanup addresses until absence is verified.
                 return ProxySaveResult(
                     false,
                     "Proxy settings saved, but previous password clearance could not be verified.",
@@ -228,6 +231,20 @@ internal class JvmProxyConfigurationService(
                 val bindings = (snapshot.pendingCleanup + listOfNotNull(snapshot.binding)).distinct()
                 val remaining = bindings.filterNot { deleteVerified(it) }
                 if (remaining.isNotEmpty()) {
+                    if (remaining.size < bindings.size) {
+                        val updatedSnapshot =
+                            snapshot.copy(
+                                binding = snapshot.binding?.takeIf { it in remaining },
+                                pendingCleanup = remaining.filterNot { it == snapshot.binding },
+                            )
+                        try {
+                            persist(updatedSnapshot)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            logProxyFailure("clear-persist-partial-snapshot", failure)
+                        }
+                    }
                     return@withLock ProxySaveResult(
                         false,
                         "Stored proxy password clearance could not be verified.",

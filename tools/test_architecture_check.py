@@ -9,17 +9,32 @@ import unittest
 from unittest import mock
 
 import architecture_check
-from architecture_check import COMMON, PACKAGE, SDKMAN_CORE, check_repository, check_source, tokenize
+from architecture_check import COMMON, JVM_MAIN, PACKAGE, SDKMAN_CORE, check_repository, check_source, tokenize
 
 
 LAYOUT = "PACKAGE_DIRECTORY"
 
 
 class ArchitectureCheckTest(unittest.TestCase):
+    @staticmethod
+    def write_sdkman_fixture(root, filename="NativeClient.kt", content=None):
+        sdkman_dir = root / SDKMAN_CORE
+        sdkman_dir.mkdir(parents=True, exist_ok=True)
+        path = sdkman_dir / filename
+        path.write_text(
+            content if content is not None else f"package {PACKAGE}.sdkman\nval ok = 1\n",
+            encoding="utf-8",
+        )
+        return path
+
     def check(self, source, suffix="domain/Plan.kt", layout=False):
         # Dependency fixtures omit package headers; layout has dedicated tests.
         path = COMMON / "com/worxbend/zephyr" / suffix
         return [item for item in check_source(path, source) if layout or item.rule != LAYOUT]
+
+    def check_sdkman(self, source, path=None, layout=False):
+        target = SDKMAN_CORE / "ViolationFixture.kt" if path is None else path
+        return [item for item in check_source(target, source) if layout or item.rule != LAYOUT]
 
     def rules(self, source, suffix="domain/Plan.kt", layout=False):
         return {item.rule for item in self.check(source, suffix, layout)}
@@ -50,7 +65,7 @@ import kotlinx.coroutines.sync.Mutex
             with self.subTest(target=target):
                 self.assertIn("CORE_DEPENDENCY", self.rules(f"import {PACKAGE}.{target}", "application/Execute.kt"))
 
-    def test_compose_imports_are_forbidden_in_core_and_presenters(self):
+    def test_compose_imports_are_forbidden_in_core_presenters_and_non_screen_feature_helpers(self):
         for suffix in (
             "domain/Plan.kt",
             "application/Execute.kt",
@@ -59,12 +74,88 @@ import kotlinx.coroutines.sync.Mutex
             "data/Port.kt",
             "settings/Model.kt",
             "features/settings/SettingsPresenter.kt",
+            "features/PresenterWorkRunner.kt",
+            "features/maintenance/CleanupPresentation.kt",
+            "features/toolchains/SnapshotRestoreRun.kt",
+            "features/catalog/CatalogActions.kt",
             "runtime/Policy.kt",
             "viewmodel/Facade.kt",
         ):
             for target in ("androidx.compose.runtime.*", "org.jetbrains.compose.resources.DrawableResource"):
-                with self.subTest(suffix=suffix, target=target):
+                with self.subTest(suffix=suffix, target=target, form="import"):
                     self.assertIn("CORE_DEPENDENCY", self.rules(f"import {target}", suffix))
+            with self.subTest(suffix=suffix, form="qualified"):
+                self.assertIn("CORE_DEPENDENCY", self.rules("@androidx.compose.runtime.Composable fun f() {}", suffix))
+
+    def test_non_screen_feature_helpers_allow_non_compose_feature_imports(self):
+        source = f"""package {PACKAGE}.features.maintenance
+import {PACKAGE}.domain.Candidate
+import {PACKAGE}.features.PresenterWorkRunner
+import kotlinx.coroutines.flow.StateFlow
+fun helper(c: Candidate) = c
+"""
+        self.assertEqual([], self.check(source, "features/maintenance/CleanupPresentation.kt", layout=True))
+
+    def test_static_member_imports_with_and_without_alias_cannot_bypass_common_rules(self):
+        cases = (
+            (
+                "lifecycle_runtime_member",
+                "import java.lang.Runtime.getRuntime\nval rt = getRuntime()",
+                "COMMON_LIFECYCLE",
+                [1, 2],
+            ),
+            (
+                "lifecycle_runtime_member_alias",
+                "import java.lang.Runtime.getRuntime as rt\nval r = rt()",
+                "COMMON_LIFECYCLE",
+                [1, 2],
+            ),
+            (
+                "lifecycle_global_scope_member",
+                "import kotlinx.coroutines.GlobalScope.coroutineContext\nval ctx = coroutineContext",
+                "COMMON_LIFECYCLE",
+                [1, 2],
+            ),
+            (
+                "lifecycle_global_scope_member_alias",
+                "import kotlinx.coroutines.GlobalScope.coroutineContext as ctx\nval c = ctx",
+                "COMMON_LIFECYCLE",
+                [1, 2],
+            ),
+            (
+                "adapter_redactor_member",
+                f"import {PACKAGE}.logging.SensitiveTextRedactor.redact\nval s = redact(input)",
+                "COMMON_ADAPTER",
+                [1, 2],
+            ),
+            (
+                "adapter_redactor_member_alias",
+                f"import {PACKAGE}.logging.SensitiveTextRedactor.redact as scrub\nval s = scrub(input)",
+                "COMMON_ADAPTER",
+                [1, 2],
+            ),
+            (
+                "adapter_jvm_member",
+                f"import {PACKAGE}.data.JvmClipboardService.Companion\nval c = Companion",
+                "COMMON_ADAPTER",
+                [1, 2],
+            ),
+            (
+                "adapter_jvm_member_alias",
+                f"import {PACKAGE}.data.JvmClipboardService.Companion as Clip\nval c = Clip",
+                "COMMON_ADAPTER",
+                [1, 2],
+            ),
+        )
+        for label, source, expected_rule, expected_lines in cases:
+            with self.subTest(case=label):
+                violations = [item for item in self.check(source, "FutureScreen.kt") if item.rule == expected_rule]
+                self.assertEqual(expected_lines, [item.line for item in violations])
+
+    def test_wildcard_forbidden_import_does_not_flag_multiplication(self):
+        source = "import java.lang.Runtime.*\nval product = a * b\n"
+        lifecycle = [item for item in self.check(source, "FutureScreen.kt") if item.rule == "COMMON_LIFECYCLE"]
+        self.assertEqual([1], [item.line for item in lifecycle])
 
     def test_runtime_and_viewmodel_reject_compose_and_features_while_allowing_nonvisual_deps(self):
         for suffix, pkg in (
@@ -359,8 +450,13 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             ("process_type", "fun inspect(proc: Process) = proc", [1]),
             ("process_handle", "fun current() = ProcessHandle.current()", [1]),
             ("runtime_exec", 'fun run() = Runtime.getRuntime().exec("sh")', [1]),
+            ("runtime_member_import", 'import java.lang.Runtime.getRuntime\nfun run() = getRuntime().exec("sh")', [1, 2]),
+            ("runtime_member_alias", 'import java.lang.Runtime.getRuntime as rt\nfun run() = rt().exec("sh")', [1, 2]),
+            ("process_handle_member", "import java.lang.ProcessHandle.current\nfun cur() = current()", [1, 2]),
             ("process_builder_alias", 'import java.lang.ProcessBuilder as PB\nfun run() = PB("sh")', [1, 2]),
             ("commons_exec_import", "import org.apache.commons.exec.DefaultExecutor", [1]),
+            ("commons_exec_member", 'import org.apache.commons.exec.CommandLine.parse\nval c = parse("sh")', [1, 2]),
+            ("commons_exec_member_alias", 'import org.apache.commons.exec.CommandLine.parse as p\nval c = p("sh")', [1, 2]),
             ("commons_exec_qualified", 'val cmd = org.apache.commons.exec.CommandLine.parse("sh")', [1]),
             ("template_process_builder", 'val text = "${ProcessBuilder("bash")}"', [1]),
             ("hooks_string", 'val url = "https://api.sdkman.io/2/hooks/post/java/21/linuxx64"', [1]),
@@ -370,9 +466,28 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
         )
         for label, source, expected_lines in cases:
             with self.subTest(case=label):
-                violations = check_source(SDKMAN_CORE / "ViolationFixture.kt", source)
+                violations = self.check_sdkman(source)
                 self.assertEqual(expected_lines, [item.line for item in violations])
                 self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+
+    def test_sdkman_core_enforces_package_directory_and_relocated_sdkman_package(self):
+        wrong_pkg = check_source(SDKMAN_CORE / "WrongPkg.kt", f"package {PACKAGE}.data\nval ok = 1\n")
+        self.assertEqual([(1, LAYOUT)], [(item.line, item.rule) for item in wrong_pkg])
+
+        missing_pkg = check_source(SDKMAN_CORE / "NoPkg.kt", "val ok = 1\n")
+        self.assertEqual([(1, LAYOUT)], [(item.line, item.rule) for item in missing_pkg])
+
+        subpkg_ok = check_source(SDKMAN_CORE / "sub/Helper.kt", f"package {PACKAGE}.sdkman.sub\nval ok = 1\n")
+        self.assertEqual([], subpkg_ok)
+
+        for relocated_pkg in (f"{PACKAGE}.sdkman", f"{PACKAGE}.sdkman.internal"):
+            with self.subTest(relocated_pkg=relocated_pkg):
+                relocated_path = JVM_MAIN / "com/worxbend/zephyr/data/Relocated.kt"
+                violations = check_source(
+                    relocated_path,
+                    f'package {relocated_pkg}\nfun run() = ProcessBuilder("sh")\n',
+                )
+                self.assertEqual([(1, LAYOUT), (2, "SDKMAN_CORE_NATIVE")], [(item.line, item.rule) for item in violations])
 
     def test_cli_checks_sdkman_core_native_rule(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
@@ -380,12 +495,10 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             common_dir = root / COMMON / "com/worxbend/zephyr/domain"
             common_dir.mkdir(parents=True)
             (common_dir / "Plan.kt").write_text(f"package {PACKAGE}.domain\nval ok = 1\n", encoding="utf-8")
-            sdkman_dir = root / SDKMAN_CORE
-            sdkman_dir.mkdir(parents=True)
-            native_file = sdkman_dir / "ApiClient.kt"
-            native_file.write_text(
+            native_file = self.write_sdkman_fixture(
+                root,
+                "ApiClient.kt",
                 f'package {PACKAGE}.sdkman\nval endpoint = "$base/hooks/post/$candidate"\n',
-                encoding="utf-8",
             )
             command = [sys.executable, str(Path(__file__).with_name("architecture_check.py")), "--root", str(root)]
             result = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -397,6 +510,28 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             )
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(0, result.returncode, result.stdout)
+            self.assertIn("1 commonMain Kotlin files, 1 sdkman Kotlin files, 0 violations", result.stdout)
+
+    def test_repository_scans_relocated_sdkman_package_files_in_jvm_main(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            common_dir = root / COMMON / "com/worxbend/zephyr/domain"
+            common_dir.mkdir(parents=True)
+            (common_dir / "Plan.kt").write_text(f"package {PACKAGE}.domain\nval ok = 1\n", encoding="utf-8")
+            self.write_sdkman_fixture(root)
+            other_dir = root / JVM_MAIN / "com/worxbend/zephyr/other"
+            other_dir.mkdir(parents=True)
+            (other_dir / "Sneaky.kt").write_text(
+                f'package {PACKAGE}.sdkman.sneaky\nimport java.lang.Runtime.getRuntime\nval rt = getRuntime()\n',
+                encoding="utf-8",
+            )
+            violations, common_count, sdkman_count = check_repository(root)
+            self.assertEqual(1, common_count)
+            self.assertEqual(2, sdkman_count)
+            self.assertEqual(
+                [(1, LAYOUT), (2, "SDKMAN_CORE_NATIVE"), (3, "SDKMAN_CORE_NATIVE")],
+                [(item.line, item.rule) for item in violations],
+            )
 
     def test_jvm_desktop_and_tests_are_outside_scope(self):
         for path in ("shared/src/jvmMain/kotlin/Adapter.kt", "desktopApp/src/main/kotlin/main.kt", "shared/src/commonTest/kotlin/PlanTest.kt"):
@@ -410,9 +545,11 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             directory.mkdir(parents=True)
             (directory / "NewService.kt").write_text(f"package {PACKAGE}.data\nexpect fun createFutureService(): FutureService", encoding="utf-8")
             (directory.parent / "Screen.kt").write_text(f"package {PACKAGE}\nval service = createFutureService()\nfun createPureModel() = Model()", encoding="utf-8")
+            self.write_sdkman_fixture(root)
             with mock.patch.object(architecture_check, "tokenize", wraps=tokenize) as spy:
-                violations, count = check_repository(root)
-            self.assertEqual(2, count)
+                violations, common_count, sdkman_count = check_repository(root)
+            self.assertEqual(2, common_count)
+            self.assertEqual(1, sdkman_count)
             self.assertEqual(2, spy.call_count)
             self.assertEqual(1, len(violations))
             self.assertIn("createFutureService", violations[0].detail)
@@ -425,6 +562,19 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             (root / COMMON).mkdir(parents=True)
             with self.assertRaises(ValueError):
                 check_repository(root)
+            (root / COMMON / "App.kt").write_text("val ok = 1\n", encoding="utf-8")
+            # Missing SDKMAN_CORE directory must fail closed.
+            with self.assertRaisesRegex(ValueError, "missing SDKMAN core"):
+                check_repository(root)
+            # Empty SDKMAN_CORE directory must fail closed.
+            (root / SDKMAN_CORE).mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "no Kotlin production files"):
+                check_repository(root)
+            # CLI returns exit status 2 on missing/empty SDKMAN_CORE.
+            command = [sys.executable, str(Path(__file__).with_name("architecture_check.py")), "--root", str(root)]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(2, result.returncode)
+            self.assertIn("no Kotlin production files", result.stderr)
 
     def test_cli_exit_status_and_relative_diagnostic(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
@@ -433,6 +583,7 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             directory.mkdir(parents=True)
             fixture = directory / "Screen.kt"
             fixture.write_text("val service = createClipboardService()", encoding="utf-8")
+            self.write_sdkman_fixture(root)
             command = [sys.executable, str(Path(__file__).with_name("architecture_check.py")), "--root", str(root)]
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(1, result.returncode)
@@ -440,7 +591,7 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             fixture.write_text("val text = \"createClipboardService()\"", encoding="utf-8")
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(0, result.returncode)
-            self.assertIn("1 commonMain Kotlin files, 0 violations", result.stdout)
+            self.assertIn("1 commonMain Kotlin files, 1 sdkman Kotlin files, 0 violations", result.stdout)
 
     def test_cli_rejects_feature_screen_declaring_root_package(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
@@ -449,6 +600,7 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             directory.mkdir(parents=True)
             screen = directory / "BrowseScreens.kt"
             screen.write_text(f"package {PACKAGE}\n\ninternal fun BrowseScreen() = Unit\n", encoding="utf-8")
+            self.write_sdkman_fixture(root)
             command = [sys.executable, str(Path(__file__).with_name("architecture_check.py")), "--root", str(root)]
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(1, result.returncode)

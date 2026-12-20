@@ -1,13 +1,14 @@
 package com.worxbend.zephyr.data
 
 import kotlinx.coroutines.CancellationException
+import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JFileChooser
 import javax.swing.JOptionPane
 import javax.swing.SwingUtilities
-import javax.swing.filechooser.FileNameExtensionFilter
+import javax.swing.filechooser.FileFilter
 
 /** Dialog seam for hermetic document workflow tests; filesystem IO stays off the EDT. */
 internal interface DocumentDialogs {
@@ -31,8 +32,7 @@ internal object SwingDocumentDialogs : DocumentDialogs {
         extension: String,
     ): Path? =
         onDocumentEdt {
-            val chooser = chooser(title, extension)
-            if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) chooser.selectedFile.toPath() else null
+            choosePathFromDialog(chooser(title, extension)) { it.showOpenDialog(null) }
         }
 
     override fun chooseSave(
@@ -41,8 +41,8 @@ internal object SwingDocumentDialogs : DocumentDialogs {
         extension: String,
     ): Path? =
         onDocumentEdt {
-            val chooser = chooser(title, extension).apply { selectedFile = java.io.File(suggestedName) }
-            if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) chooser.selectedFile.toPath() else null
+            val chooser = chooser(title, extension).apply { selectedFile = File(suggestedName) }
+            choosePathFromDialog(chooser) { it.showSaveDialog(null) }
         }
 
     override fun confirmOverwrite(path: Path): Boolean =
@@ -56,15 +56,43 @@ internal object SwingDocumentDialogs : DocumentDialogs {
             ) == JOptionPane.YES_OPTION
         }
 
-    private fun chooser(
+    internal fun chooser(
         title: String,
         extension: String,
-    ) = JFileChooser().apply {
-        dialogTitle = title
-        fileSelectionMode = JFileChooser.FILES_ONLY
-        fileFilter = FileNameExtensionFilter("Documents (.$extension)", extension)
-    }
+    ): JFileChooser =
+        JFileChooser().apply {
+            dialogTitle = title
+            fileSelectionMode = JFileChooser.FILES_ONLY
+            isFileHidingEnabled = false
+            fileFilter = DocumentExtensionFileFilter(extension)
+        }
 }
+
+internal class DocumentExtensionFileFilter(
+    extension: String,
+) : FileFilter() {
+    private val normalizedExtension = extension.trim().removePrefix(".")
+    private val suffix = ".$normalizedExtension"
+
+    init {
+        require(normalizedExtension.isNotEmpty()) { "Document extension must not be blank." }
+    }
+
+    override fun accept(file: File?): Boolean {
+        if (file == null) return false
+        if (file.isDirectory) return true
+        val name = file.name
+        return name.equals(suffix, ignoreCase = true) ||
+            (name.length > suffix.length && name.endsWith(suffix, ignoreCase = true))
+    }
+
+    override fun getDescription(): String = "Documents ($suffix)"
+}
+
+internal fun choosePathFromDialog(
+    chooser: JFileChooser,
+    showDialog: (JFileChooser) -> Int,
+): Path? = if (showDialog(chooser) == JFileChooser.APPROVE_OPTION) chooser.selectedFile?.toPath() else null
 
 internal fun <T> onDocumentEdt(
     isEdt: () -> Boolean = SwingUtilities::isEventDispatchThread,

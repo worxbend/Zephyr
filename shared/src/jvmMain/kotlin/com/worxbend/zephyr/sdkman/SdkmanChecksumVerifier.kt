@@ -33,20 +33,37 @@ internal object SdkmanChecksumVerifier {
         if (!checksumEnabled) return ChecksumVerificationResult.SkippedDisabled
         if (checksums.isEmpty()) return ChecksumVerificationResult.SkippedNoneAdvertised
 
+        val seenByJca = mutableMapOf<String, String>()
         val normalizedEntries =
             checksums.entries
                 .sortedBy { it.key.uppercase() }
                 .map { (rawAlgorithm, rawExpected) ->
+                    if (rawAlgorithm.isBlank()) {
+                        return ChecksumVerificationResult.Failed(
+                            "Malformed checksum header advertised by broker: missing algorithm name.",
+                        )
+                    }
                     val jcaName =
                         resolveJcaAlgorithm(rawAlgorithm)
                             ?: return ChecksumVerificationResult.Failed(
                                 "Unsupported checksum algorithm advertised by broker: $rawAlgorithm.",
                             )
+                    if (rawExpected == CONFLICTING_CHECKSUM_SENTINEL) {
+                        return ChecksumVerificationResult.Failed(
+                            "Conflicting $jcaName checksum headers advertised by broker.",
+                        )
+                    }
                     val expected = rawExpected.trim().lowercase()
                     val expectedLength = expectedHexLength(jcaName)
                     if (expected.length != expectedLength || !hexPattern.matches(expected)) {
                         return ChecksumVerificationResult.Failed(
                             "Malformed $jcaName checksum advertised by broker.",
+                        )
+                    }
+                    val previous = seenByJca.putIfAbsent(jcaName, expected)
+                    if (previous != null && previous != expected) {
+                        return ChecksumVerificationResult.Failed(
+                            "Conflicting $jcaName checksum headers advertised by broker.",
                         )
                     }
                     Triple(rawAlgorithm.uppercase(), jcaName, expected)
@@ -89,13 +106,33 @@ internal object SdkmanChecksumVerifier {
         headers.forEach { (name, values) ->
             if (name.startsWith(CHECKSUM_HEADER_PREFIX, ignoreCase = true)) {
                 val algorithm = name.substring(CHECKSUM_HEADER_PREFIX.length).trim().uppercase()
-                val value = values.firstOrNull()?.trim().orEmpty()
-                if (algorithm.isNotEmpty() && value.isNotEmpty()) {
-                    result[algorithm] = value
+                if (values.isEmpty()) {
+                    recordExtractedHeader(result, algorithm, "")
+                } else {
+                    values.forEach { rawValue ->
+                        recordExtractedHeader(result, algorithm, rawValue.trim())
+                    }
                 }
             }
         }
         return result
+    }
+
+    private fun recordExtractedHeader(
+        result: MutableMap<String, String>,
+        algorithm: String,
+        value: String,
+    ) {
+        val existing = result[algorithm]
+        if (existing == null) {
+            result[algorithm] = value
+        } else if (existing == CONFLICTING_CHECKSUM_SENTINEL) {
+            return
+        } else if (existing.isEmpty() && value.isEmpty()) {
+            return
+        } else if (existing.isEmpty() || value.isEmpty() || !existing.equals(value, ignoreCase = true)) {
+            result[algorithm] = CONFLICTING_CHECKSUM_SENTINEL
+        }
     }
 
     private fun resolveJcaAlgorithm(raw: String): String? =
@@ -126,5 +163,6 @@ internal object SdkmanChecksumVerifier {
         }
 
     private const val CHECKSUM_HEADER_PREFIX = "X-Sdkman-Checksum-"
+    private const val CONFLICTING_CHECKSUM_SENTINEL = "<conflicting-checksum-headers>"
     private const val HEX_CHARS = "0123456789abcdef"
 }

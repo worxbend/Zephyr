@@ -38,6 +38,9 @@ fun registerLogSensitivePathsProvider(provider: (() -> List<String>)?) {
     cachedLogRedactor.set(null)
 }
 
+/** Redacts sensitive paths, URL credentials, and authorization headers using the configured process [SensitiveTextRedactor]. */
+fun redactSensitiveText(text: String): String = currentLogRedactor().redact(text)
+
 internal fun currentLogRedactor(): SensitiveTextRedactor {
     val config = logRedactorConfig.get()
     cachedLogRedactor.get()?.takeIf { it.generation == config.generation }?.let { return it.redactor }

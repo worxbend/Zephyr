@@ -29,9 +29,12 @@ import androidx.compose.ui.test.rightClick
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.worxbend.zephyr.data.TerminalLaunchResult
+import com.worxbend.zephyr.data.TerminalLauncher
 import com.worxbend.zephyr.domain.DiskImpactEstimate
 import com.worxbend.zephyr.domain.DiskImpactKind
 import com.worxbend.zephyr.domain.EstimateConfidence
+import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.features.settings.SettingsScreen
 import com.worxbend.zephyr.settings.AppSettings
@@ -43,8 +46,17 @@ import com.worxbend.zephyr.settings.TextScale
 import com.worxbend.zephyr.settings.ThemePreference
 import com.worxbend.zephyr.settings.UiDensity
 import com.worxbend.zephyr.settings.UpdateNotificationPolicy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ZephyrUiPrimitivesTest {
@@ -286,5 +298,52 @@ class ZephyrUiPrimitivesTest {
             onAllNodesWithText("sdk uninstall java 17.0.1-tem").assertCountEquals(0)
             onNodeWithText("Cancel").performClick()
             onNodeWithTag("transaction-state").assertTextEquals("dismissed")
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun versionTerminalLaunchControllerClearsLaunchingStateOnPreDispatchCancellation() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val launchScope = CoroutineScope(Job() + dispatcher)
+            var launchCalls = 0
+            val launcher =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ): TerminalLaunchResult {
+                        launchCalls++
+                        return TerminalLaunchResult(true, "Launched")
+                    }
+
+                    override suspend fun launchAsync(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ): TerminalLaunchResult {
+                        launchCalls++
+                        return TerminalLaunchResult(true, "Launched")
+                    }
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ): TerminalLaunchResult = TerminalLaunchResult(true, "Launched workspace")
+                }
+            val controller = VersionTerminalLaunchController(launcher, launchScope)
+
+            controller.launch("/sdkman", "java", "21-tem")
+            assertTrue(controller.isLaunching("java", "21-tem"))
+            assertEquals(0, launchCalls)
+
+            launchScope.cancel()
+            runCurrent()
+
+            assertFalse(controller.isLaunching("java", "21-tem"))
+            assertEquals(0, launchCalls)
+            assertNull(controller.resultFor("java", "21-tem"))
         }
 }

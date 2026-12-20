@@ -6,8 +6,10 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
 import java.security.MessageDigest
 import java.util.zip.CRC32
 import java.util.zip.GZIPOutputStream
@@ -1006,6 +1008,251 @@ class SdkmanArchiveAndHooksSecurityTest {
             }
         }
     }
+
+    @Test
+    fun rejectsPaxRecordLengthSignedOverflowAndSpecialTarTypesWhileSupportingContiguousFiles(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-tar-hardening-")
+            try {
+                val extractor = SdkmanArchiveExtractor()
+
+                // 1. PAX 2-record signed 32-bit overflow: pos = 6, recordLen = 2147483647 -> pos + recordLen would wrap negative
+                val paxOverflowTar = root.resolve("pax-overflow.tar.gz")
+                Files.write(
+                    paxOverflowTar,
+                    createRawTarGz { gzip ->
+                        val paxPayload = "6 a=b\n2147483647 x=y\n".toByteArray(StandardCharsets.US_ASCII)
+                        gzip.write(
+                            buildRawTarHeader(
+                                name = "PaxHeaders/overflow",
+                                size = paxPayload.size.toLong(),
+                                typeFlag = 'x'.code.toByte(),
+                            ),
+                        )
+                        gzip.write(paxPayload)
+                        writeRawTarPadding(gzip, paxPayload.size.toLong())
+                        gzip.write(buildRawTarHeader(name = "pkg/a.txt", size = 1L, typeFlag = '0'.code.toByte()))
+                        gzip.write(byteArrayOf('a'.code.toByte()))
+                        writeRawTarPadding(gzip, 1L)
+                    },
+                )
+                assertFailsWith<SdkmanArchiveException> {
+                    extractor.extract(paxOverflowTar, SdkmanArchiveType.TarGz, root.resolve("out-pax-overflow"))
+                }
+
+                // 2. Reject special/sparse/multi-volume/unknown TAR entry types ('3', '4', '6', 'S', 'M')
+                for (badType in listOf('3', '4', '6', 'S', 'M')) {
+                    val badTypeTar = root.resolve("tar-type-$badType.tar.gz")
+                    Files.write(
+                        badTypeTar,
+                        createRawTarGz { gzip ->
+                            gzip.write(
+                                buildRawTarHeader(
+                                    name = "pkg/special-$badType",
+                                    size = 0L,
+                                    typeFlag = badType.code.toByte(),
+                                ),
+                            )
+                        },
+                    )
+                    assertFailsWith<SdkmanArchiveException>(
+                        message = "Expected TAR entry type '$badType' to be rejected",
+                    ) {
+                        extractor.extract(badTypeTar, SdkmanArchiveType.TarGz, root.resolve("out-type-$badType"))
+                    }
+                }
+
+                // 3. Support POSIX contiguous regular file ('7') and benign volume header ('V')
+                val contiguousTar = root.resolve("contiguous.tar.gz")
+                Files.write(
+                    contiguousTar,
+                    createRawTarGz { gzip ->
+                        gzip.write(buildRawTarHeader(name = "VOLUME-1", size = 0L, typeFlag = 'V'.code.toByte()))
+                        val content = "contiguous-payload".toByteArray(StandardCharsets.UTF_8)
+                        gzip.write(
+                            buildRawTarHeader(
+                                name = "pkg/bin/tool",
+                                size = content.size.toLong(),
+                                typeFlag = '7'.code.toByte(),
+                                mode = 0b111_101_101,
+                            ),
+                        )
+                        gzip.write(content)
+                        writeRawTarPadding(gzip, content.size.toLong())
+                    },
+                )
+                val contiguousOut = root.resolve("out-contiguous")
+                val summary = extractor.extract(contiguousTar, SdkmanArchiveType.TarGz, contiguousOut)
+                assertEquals(1, summary.entryCount)
+                assertEquals("contiguous-payload", Files.readString(contiguousOut.resolve("pkg/bin/tool")))
+                assertTrue(Files.isExecutable(contiguousOut.resolve("pkg/bin/tool")))
+
+                // 4. InvalidPathException during TAR entry resolution wraps into SdkmanArchiveException
+                val invalidPathTar = root.resolve("invalid-path.tar.gz")
+                Files.write(
+                    invalidPathTar,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("pkg/bad:name.txt", "data".toByteArray()),
+                        ),
+                    ),
+                )
+                val invalidPathExtractor =
+                    SdkmanArchiveExtractor(
+                        resolveSegment = { parent, segment ->
+                            if (':' in segment) {
+                                throw InvalidPathException(segment, "Illegal char <:>")
+                            }
+                            parent.resolve(segment)
+                        },
+                    )
+                val wrapped =
+                    assertFailsWith<SdkmanArchiveException> {
+                        invalidPathExtractor.extract(invalidPathTar, SdkmanArchiveType.TarGz, root.resolve("out-invalid-path"))
+                    }
+                assertIs<InvalidPathException>(wrapped.cause)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun stripsGroupAndWorldWritePermissionsFromWorldWritableTarAndZipArchives(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-umask-strip-")
+            try {
+                val extractor = SdkmanArchiveExtractor()
+
+                // 1. TAR.GZ with 0777 directory, 0777 executable, and 0666 regular file
+                val tarFile = root.resolve("world-writable.tar.gz")
+                Files.write(
+                    tarFile,
+                    createTarGzArchive(
+                        listOf(
+                            TarTestEntry("pkg/", typeFlag = '5'.code.toByte(), mode = 0b111_111_111),
+                            TarTestEntry("pkg/run.sh", "#!/bin/sh\n".toByteArray(), mode = 0b111_111_111),
+                            TarTestEntry("pkg/data.txt", "hello".toByteArray(), mode = 0b110_110_110),
+                        ),
+                    ),
+                )
+                val tarOut = root.resolve("tar-out")
+                extractor.extract(tarFile, SdkmanArchiveType.TarGz, tarOut)
+
+                // 2. ZIP with Unix 0777 directory, 0777 executable, and 0666 regular file
+                val zipFile = root.resolve("world-writable.zip")
+                Files.write(
+                    zipFile,
+                    createRawZip(
+                        listOf(
+                            RawZipEntry("pkg/", ByteArray(0), hostOs = 3, unixMode = 0x41FF),
+                            RawZipEntry("pkg/run.sh", "#!/bin/sh\n".toByteArray(), hostOs = 3, unixMode = 0x81FF),
+                            RawZipEntry("pkg/data.txt", "hello".toByteArray(), hostOs = 3, unixMode = 0x81B6),
+                        ),
+                    ),
+                )
+                val zipOut = root.resolve("zip-out")
+                extractor.extract(zipFile, SdkmanArchiveType.Zip, zipOut)
+
+                for (outDir in listOf(tarOut, zipOut)) {
+                    for (rel in listOf("pkg", "pkg/run.sh", "pkg/data.txt")) {
+                        val perms =
+                            runCatching { Files.getPosixFilePermissions(outDir.resolve(rel), LinkOption.NOFOLLOW_LINKS) }
+                                .getOrNull()
+                                ?: continue
+                        assertFalse(PosixFilePermission.GROUP_WRITE in perms, "GROUP_WRITE must be stripped on $rel: $perms")
+                        assertFalse(PosixFilePermission.OTHERS_WRITE in perms, "OTHERS_WRITE must be stripped on $rel: $perms")
+                        assertTrue(PosixFilePermission.OWNER_READ in perms)
+                        assertTrue(PosixFilePermission.OWNER_WRITE in perms)
+                    }
+                    val execPerms =
+                        runCatching { Files.getPosixFilePermissions(outDir.resolve("pkg/run.sh"), LinkOption.NOFOLLOW_LINKS) }
+                            .getOrNull()
+                    if (execPerms != null) {
+                        assertTrue(PosixFilePermission.OWNER_EXECUTE in execPerms)
+                    }
+                }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun rejectsEmptyUnnamedAndConflictingChecksumHeadersFailClosed(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-checksum-headers-")
+            try {
+                val payload = "sdkman-header-hardening".toByteArray(StandardCharsets.UTF_8)
+                val file = root.resolve("artifact.bin")
+                Files.write(file, payload)
+                val sha256 = digestHex("SHA-256", payload)
+                val otherSha256 = "0".repeat(64)
+
+                // 1. Unnamed algorithm suffix (`X-Sdkman-Checksum-`) must fail closed, not fall through to SkippedNoneAdvertised
+                val unnamed = SdkmanChecksumVerifier.extractChecksumHeaders(mapOf("X-Sdkman-Checksum-" to listOf(sha256)))
+                assertIs<ChecksumVerificationResult.Failed>(
+                    SdkmanChecksumVerifier.verify(file, unnamed, checksumEnabled = true),
+                )
+
+                // 2. Blank header value (`X-Sdkman-Checksum-SHA-256:   `) or empty list must fail closed
+                val blankVal = SdkmanChecksumVerifier.extractChecksumHeaders(mapOf("X-Sdkman-Checksum-SHA-256" to listOf("   ")))
+                assertIs<ChecksumVerificationResult.Failed>(
+                    SdkmanChecksumVerifier.verify(file, blankVal, checksumEnabled = true),
+                )
+                val emptyList = SdkmanChecksumVerifier.extractChecksumHeaders(mapOf("X-Sdkman-Checksum-SHA-256" to emptyList()))
+                assertIs<ChecksumVerificationResult.Failed>(
+                    SdkmanChecksumVerifier.verify(file, emptyList, checksumEnabled = true),
+                )
+
+                // 3. Conflicting duplicate values for the same header (even when first matches!) must fail closed
+                val conflictingMulti =
+                    SdkmanChecksumVerifier.extractChecksumHeaders(
+                        mapOf("X-Sdkman-Checksum-SHA-256" to listOf(sha256, otherSha256)),
+                    )
+                assertIs<ChecksumVerificationResult.Failed>(
+                    SdkmanChecksumVerifier.verify(file, conflictingMulti, checksumEnabled = true),
+                )
+
+                // 4. Conflicting duplicate values across case-differing header names
+                val conflictingCase =
+                    SdkmanChecksumVerifier.extractChecksumHeaders(
+                        mapOf(
+                            "X-Sdkman-Checksum-SHA-256" to listOf(sha256),
+                            "x-sdkman-checksum-sha-256" to listOf(otherSha256),
+                        ),
+                    )
+                assertIs<ChecksumVerificationResult.Failed>(
+                    SdkmanChecksumVerifier.verify(file, conflictingCase, checksumEnabled = true),
+                )
+
+                // 5. Conflicting duplicate values across alias algorithm names (`SHA-256` vs `SHA256`)
+                val conflictingAlias =
+                    SdkmanChecksumVerifier.extractChecksumHeaders(
+                        mapOf(
+                            "X-Sdkman-Checksum-SHA-256" to listOf(sha256),
+                            "X-Sdkman-Checksum-SHA256" to listOf(otherSha256),
+                        ),
+                    )
+                assertIs<ChecksumVerificationResult.Failed>(
+                    SdkmanChecksumVerifier.verify(file, conflictingAlias, checksumEnabled = true),
+                )
+
+                // 6. Identical duplicate values (case-insensitive) still verify cleanly
+                val matchingDup =
+                    SdkmanChecksumVerifier.extractChecksumHeaders(
+                        mapOf("X-Sdkman-Checksum-SHA-256" to listOf(sha256, sha256.uppercase())),
+                    )
+                assertIs<ChecksumVerificationResult.Verified>(
+                    SdkmanChecksumVerifier.verify(file, matchingDup, checksumEnabled = true),
+                )
+
+                // 7. When checksumEnabled is false, malformed/conflicting headers still yield SkippedDisabled
+                assertIs<ChecksumVerificationResult.SkippedDisabled>(
+                    SdkmanChecksumVerifier.verify(file, conflictingMulti, checksumEnabled = false),
+                )
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
 
     private fun digestHex(
         algorithm: String,

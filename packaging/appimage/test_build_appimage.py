@@ -296,6 +296,49 @@ FAKE_TOOL
         self.assertIn("did not produce a nonempty AppImage", result.stderr)
         self.assertFalse((self.root / "dist").exists())
 
+    def test_apprun_resolves_direct_and_symlinked_invocations(self):
+        app_dir = self.root / "Zephyr.AppDir"
+        launcher = app_dir / "usr/lib/zephyr/bin/com.worxbend.zephyr"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$0"\nfor arg in "$@"; do printf "ARG:%s\\n" "$arg"; done\n')
+        launcher.chmod(0o755)
+
+        app_run = app_dir / "AppRun"
+        shutil.copy2(APP_RUN, app_run)
+        app_run.chmod(0o755)
+
+        usr_bin = app_dir / "usr/bin"
+        usr_bin.mkdir(parents=True, exist_ok=True)
+        usr_bin_zephyr = usr_bin / "zephyr"
+        usr_bin_zephyr.symlink_to("../../AppRun")
+
+        external_link = Path(self.temp.name) / "zephyr-external-link"
+        external_link.symlink_to(usr_bin_zephyr)
+
+        expected_launcher = str(launcher.resolve())
+        base_env = {k: v for k, v in os.environ.items() if k != "APPDIR"}
+
+        cases = (
+            ("direct_apprun", [str(app_run), "--flag", "value with spaces"], self.temp.name, base_env),
+            ("symlink_usr_bin_abs", [str(usr_bin_zephyr), "--flag", "value with spaces"], self.temp.name, base_env),
+            ("symlink_usr_bin_rel", ["./usr/bin/zephyr", "--flag", "value with spaces"], str(app_dir), base_env),
+            ("chained_external_symlink", [str(external_link), "--flag", "value with spaces"], self.temp.name, base_env),
+            (
+                "path_lookup_symlink",
+                ["zephyr", "--flag", "value with spaces"],
+                self.temp.name,
+                dict(base_env, PATH=f"{usr_bin}:{base_env['PATH']}"),
+            ),
+        )
+        for label, cmd, cwd, env in cases:
+            with self.subTest(case=label):
+                result = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.splitlines(),
+                    [expected_launcher, "ARG:--flag", "ARG:value with spaces"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

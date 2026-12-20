@@ -14,6 +14,12 @@ class DiskImpactTest {
     }
 
     @Test
+    fun formatByteSizeRejectsNegativeValues() {
+        assertFailsWith<IllegalArgumentException> { formatByteSize(-1) }
+        assertFailsWith<IllegalArgumentException> { formatByteSize(Long.MIN_VALUE) }
+    }
+
+    @Test
     fun rejectsNegativeDiskMeasurements() {
         assertFailsWith<IllegalArgumentException> {
             DiskImpactEstimate(
