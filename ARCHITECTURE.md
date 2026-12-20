@@ -35,23 +35,31 @@ migration from a renamed directory.
 
 ## Enforced static rules
 
-`tools/architecture_check.py` scans **all production commonMain Kotlin files**,
-including newly added files; it fails if the source tree is missing or empty.
-Tests and JVM/desktop sources are intentionally outside that scope because
-adapters and composition must be able to use platform APIs.
+`tools/architecture_check.py` scans **all production `commonMain` Kotlin files**
+and **all `jvmMain` native SDKMAN core files** (every Kotlin file under
+`shared/src/jvmMain/kotlin/com/worxbend/zephyr/sdkman` as well as any
+`jvmMain` file declaring `com.worxbend.zephyr.sdkman` or a subpackage),
+including newly added files. It fails closed with exit status `2` if either
+`commonMain` or `jvmMain/sdkman` (`SDKMAN_CORE`) is missing or contains zero
+Kotlin files. Tests, desktop composition, and non-SDKMAN JVM adapters remain
+outside `commonMain` platform restrictions so adapters and composition can use
+platform APIs.
 
 - `COMMON_PLATFORM`: prohibit Java/JVM, Swing, Android, platform Kotlin helpers,
   Commons Exec, Okio and coroutine Swing imports/references. Fully qualified Java
   and Okio references and implicit JVM `System` APIs are checked as well as imports.
 - `COMMON_ADAPTER`: prohibit concrete `Jvm…`, JVM-only `sdkman`/`storage`
-  packages and named process/filesystem/storage/secret implementation references,
-  including wildcard and aliased imports.
+  packages and named process/filesystem/storage/secret/redaction/dialog/desktop
+  adapter symbols (including `jvmMain`-only shared-package types and helpers),
+  including wildcard, static/member, and aliased imports.
 - `COMMON_FACTORY`: prohibit production `create…` factory imports and references
   anywhere in common code, including viewmodel defaults, callable references,
   aliased calls and string interpolation expressions. Only an `expect fun`
   declaration in a common `data`/`settings` contract is exempt. No file is
-  broadly exempt. New expect factory names are discovered from source; ordinary
-  pure `create…` helpers are not banned by naming alone.
+  broadly exempt. New `expect` factory names in `commonMain` and non-`actual`,
+  non-`private` top-level `fun create[A-Z]\w*` declarations in `jvmMain` shared
+  packages are auto-discovered from source during repository checks; ordinary
+  pure `create…` helpers in `commonMain` are not banned by naming alone.
 - `CORE_DEPENDENCY`: `domain`, `application`, `actions`, `logging`, `data`, and
   `settings` reject Compose and Okio and enforce the inward import directions in
   the table. Presenters reject Compose and Okio. Nonvisual `runtime` and
@@ -61,18 +69,28 @@ adapters and composition must be able to use platform APIs.
   `sdkman`/`storage` packages; depend on common service ports instead.
 - `COMMON_LIFECYCLE`: common code cannot directly use process/thread APIs or
   `GlobalScope`; lifecycle ownership must be explicit.
-- `PACKAGE_DIRECTORY`: every commonMain file declares exactly the package of
+- `SDKMAN_CORE_NATIVE`: every file under `jvmMain/sdkman` (`SDKMAN_CORE`) or
+  declaring `com.worxbend.zephyr.sdkman` rejects `ProcessBuilder`, `Process`,
+  `ProcessHandle`, `Runtime`, `org.apache.commons.exec`, process-spawning `data`
+  adapters (`SecretToolExecutor`, `JvmTerminalLauncher`, `JvmBrowserLauncher`,
+  `JvmDesktopNotificationService`) via direct, qualified, member, or aliased
+  imports/references, and remote `(?:^|/)hooks/` endpoint literals (case-insensitive,
+  decoding `\uXXXX` escapes in non-raw string literals before matching).
+- `PACKAGE_DIRECTORY`: every `commonMain` file declares exactly the package of
   its directory under `commonMain/kotlin` (for example
-  `features/catalog/…` is `com.worxbend.zephyr.features.catalog`). A missing
-  header is the default package and is reported. No file is exempt.
+  `features/catalog/…` is `com.worxbend.zephyr.features.catalog`), and every
+  `jvmMain` file under `SDKMAN_CORE` or declaring `com.worxbend.zephyr.sdkman`
+  must declare the exact package matching its directory under `jvmMain/kotlin`.
+  A missing header is the default package and is reported. No file is exempt.
 
-Both the declared package and directory determine core package scopes, and
+Both the declared package and directory determine core and `sdkman` scopes, and
 `PACKAGE_DIRECTORY` requires them to agree, so moving the file or renaming its
 package alone does not bypass these rules.
 The checker lexes nested block/line comments, character literals, escaped/raw
 strings, backtick identifiers and executable `${…}`/`$name` interpolation;
-literal examples in comments/text do not become dependencies. Local candidate
-variables named `java`/`jdk` are not mistaken for Java namespaces.
+literal examples in comments/text do not become code dependencies (while string
+literal segments in `sdkman` are scanned for remote `hooks/` endpoints). Local
+candidate variables named `java`/`jdk` are not mistaken for Java namespaces.
 
 This is a dependency guard, **not a Kotlin compiler or semantic resolver**.
 It does not prove a coroutine is correctly cancelled, infer hidden dependencies
@@ -189,10 +207,13 @@ SDKMAN/JVM services. Their Gradle scratch roots are
 `build/architecture-tests/scratch`, `build/site-builder-tests/scratch`, and
 `build/dependency-audit-tests/scratch`.
 
-`shared` and `desktopApp` JVM tests redirect Java preferences to
-`<module>/build/test-preferences/<task>` and both `java.io.tmpdir` and `TMPDIR` to
+`shared` and `desktopApp` JVM tests clean and redirect Java preferences to
+`<module>/build/test-preferences/<task>`, `user.home`/`HOME`/XDG directories to
+`<module>/build/test-home/<task>`, and both `java.io.tmpdir` and `TMPDIR` to
 `<module>/build/test-fixtures/<task>` (`jvmTest` for the shared suite, `test` for
-the desktop suite). These roots are internal task inputs, so cache
+the desktop suite), while stripping ambient `SDKMAN_DIR`, `GTK_THEME`,
+`RUNNER_TEMP`, and proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+`NO_PROXY`, upper and lower case). These roots are internal task inputs, so cache
 keys stay relocatable. A caller need not supply an ambient `TMPDIR`: jvmTest
 `JvmTestFixtures.kt` resolves scratch directories as `TMPDIR`, `RUNNER_TEMP`,
 then `java.io.tmpdir`, so IDE and Gradle runs agree. Explicit shell/process
@@ -255,16 +276,18 @@ References: [ktlint CLI](https://ktlint.github.io/ktlint/1.8.0/install/cli/),
 
 ## Acceptance criteria and integration status
 
-The serialized integration check executed root architecture tasks and
-shared/desktop checks with
-`env -u TMPDIR ./gradlew check :desktopApp:createDistributable --rerun-tasks --console=plain`.
-Packaging contract checks separately passed **42 tests** (13 release,
-14 Flatpak, 15 Snap). After the feature-package alignment and test-placement
-cleanup, root `./gradlew check` JUnit XML reports **835 Kotlin/Compose tests in
-92 suites** (`shared`: 273 commonTest tests in 48 suites and 559 jvmTest tests
-in 43 suites; `desktopApp`: 3 tests in 1 suite), zero failures, errors or skips.
-The checker has **40 passing synthetic tests** and scans **102 production
-commonMain files with zero violations**.
+Root Gradle verification (`env -u TMPDIR ./gradlew check kotlinFormatCheck --console=plain`)
+executes root architecture, dependency-audit, site-builder, formatting, and
+shared/desktop test and coverage checks. Root `./gradlew check` JUnit XML
+reports **1,004 Kotlin/Compose tests in 95 suites** (`shared`: **334**
+`commonTest` tests in **48** suites and **656** `jvmTest` tests in **46**
+suites; `desktopApp`: **14** tests in **1** suite), with zero failures, errors,
+or skips. The architecture checker has **51 passing synthetic tests** and scans
+**108 production `commonMain` Kotlin files** and **14 `jvmMain/sdkman` Kotlin
+files** with **0 violations** (alongside **9** dependency-audit tests and **19**
+site-builder tests in `tools/`). Packaging contract suites separately pass
+**76 tests** (**18** release, **18** Snap/store-listing, **20** AppImage,
+**20** Flatpak).
 
 Desktop `Main.kt` constructs every production port and one `AppRuntime` before
 composition. It provides `LocalAppServices` and invokes injected `App`.

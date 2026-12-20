@@ -85,6 +85,7 @@ import com.worxbend.zephyr.domain.ConnectivityState
 import com.worxbend.zephyr.domain.DiskImpactEstimate
 import com.worxbend.zephyr.domain.DiskImpactKind
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
+import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.copyableCommand
 import com.worxbend.zephyr.domain.formatByteSize
@@ -93,6 +94,7 @@ import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.MAX_NAVIGATION_WIDTH_DP
 import com.worxbend.zephyr.settings.MIN_NAVIGATION_WIDTH_DP
 import com.worxbend.zephyr.settings.MetadataRefreshSchedule
+import com.worxbend.zephyr.settings.normalizedNavigationWidth
 import com.worxbend.zephyr.settings.recordRecentCandidate
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
@@ -190,9 +192,14 @@ internal fun ZephyrScreen(
 ) {
     val metrics = LocalZephyrMetrics.current
     val defaultNavigationWidth = metrics.navigationWidth.value
-    val resolvedNavigationWidth = settings.navigationWidthDp.takeIf { it > 0 }?.toFloat() ?: defaultNavigationWidth
+    val resolvedNavigationWidth =
+        settings.navigationWidthDp
+            .normalizedNavigationWidth()
+            .takeIf { it > 0 }
+            ?.toFloat()
+            ?: defaultNavigationWidth
     var navigationWidth by remember { mutableFloatStateOf(resolvedNavigationWidth) }
-    LaunchedEffect(settings.navigationWidthDp, defaultNavigationWidth) {
+    LaunchedEffect(resolvedNavigationWidth) {
         navigationWidth = resolvedNavigationWidth
     }
     val displayDensity = LocalDensity.current.density
@@ -316,8 +323,10 @@ internal fun ZephyrScreen(
     val busyOverlayModel = BusyOverlayModel(busyLabel)
     val messageOverlayModel = state.toMessageOverlayModel()
     val openSearch: (SearchOverlayMode) -> Unit = { mode ->
-        navigationOverlayOpen = false
-        activeSearchMode = mode
+        if (state.pendingTransaction == null) {
+            navigationOverlayOpen = false
+            activeSearchMode = mode
+        }
     }
     val activateSearchTarget: (GlobalSearchTarget) -> Unit = { target ->
         activeSearchMode = null
@@ -325,6 +334,12 @@ internal fun ZephyrScreen(
         when (target) {
             is GlobalSearchTarget.Navigate -> viewModel.navigate(target.route)
             is GlobalSearchTarget.Execute -> zephyrActionHandler(viewModel).handle(target.request)
+        }
+    }
+
+    LaunchedEffect(state.pendingTransaction != null) {
+        if (state.pendingTransaction != null) {
+            activeSearchMode = null
         }
     }
 
@@ -374,14 +389,16 @@ internal fun ZephyrScreen(
         )
     }
 
-    activeSearchMode?.let { mode ->
-        GlobalSearchDialog(
-            state = state,
-            mode = mode,
-            onDismiss = { activeSearchMode = null },
-            onSelect = activateSearchTarget,
-            onSwitchMode = { activeSearchMode = it },
-        )
+    if (state.pendingTransaction == null) {
+        activeSearchMode?.let { mode ->
+            GlobalSearchDialog(
+                state = state,
+                mode = mode,
+                onDismiss = { activeSearchMode = null },
+                onSelect = activateSearchTarget,
+                onSwitchMode = { activeSearchMode = it },
+            )
+        }
     }
 
     BoxWithConstraints(
@@ -482,14 +499,26 @@ internal fun ZephyrScreen(
                         navigationOverlayOpen = false
                         viewModel.toggleActivityCenter()
                     },
-                    onToggleTheme = onToggleTheme,
-                    onRefresh = viewModel::refreshInstalled,
-                    onRefreshConnectivity = viewModel::refreshConnectivity,
+                    onToggleTheme = {
+                        navigationOverlayOpen = false
+                        onToggleTheme()
+                    },
+                    onRefresh = {
+                        navigationOverlayOpen = false
+                        viewModel.refreshInstalled()
+                    },
+                    onRefreshConnectivity = {
+                        navigationOverlayOpen = false
+                        viewModel.refreshConnectivity()
+                    },
                     onRefreshMetadata = {
                         navigationOverlayOpen = false
                         viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata)
                     },
-                    onScan = viewModel::scanLocalOnly,
+                    onScan = {
+                        navigationOverlayOpen = false
+                        viewModel.scanLocalOnly()
+                    },
                     onCheckUpdates = {
                         navigationOverlayOpen = false
                         viewModel.requestTransaction(SdkmanTransaction.SelfUpdate)
@@ -754,7 +783,9 @@ private fun PlannedCommandRow(
         ) {
             ZephyrKeycap(step.toString())
             Text(command.action.label, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-            CopyTextButton(command.copyableCommand(), "Copy command")
+            if (command.action != SdkmanCommandAction.SelfUpdate) {
+                CopyTextButton(command.copyableCommand(), "Copy command")
+            }
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -985,7 +1016,7 @@ private fun ToolbarOverflow(
                 onClick = { runAndClose(onScan) },
             )
             DropdownMenuItem(
-                text = { Text("Check SDKMAN update · $updateLabel") },
+                text = { Text("Verify SDKMAN & sync · $updateLabel") },
                 enabled = !busy,
                 onClick = { runAndClose(onCheckUpdates) },
             )

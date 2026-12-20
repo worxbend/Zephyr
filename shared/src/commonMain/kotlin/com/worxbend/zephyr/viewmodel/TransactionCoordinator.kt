@@ -25,6 +25,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -50,6 +51,8 @@ internal class TransactionCoordinator(
     private val resumeReviewSlot = GenerationJobSlot()
     private val scheduledMetadataRefreshSlot = GenerationJobSlot()
     private val ledgerRetrySlot = GenerationJobSlot()
+    private val postOperationRefreshSlot = GenerationJobSlot()
+    private val pendingCompletedEntry = MutableStateFlow<OperationJournalEntry?>(null)
     private val scheduledMetadataRefreshTracker = ScheduledMetadataRefreshTracker()
     private val operations = OperationCoordinator(repository, operationStore, dispatcher, clock, ::operationCompleted)
 
@@ -62,6 +65,12 @@ internal class TransactionCoordinator(
     val currentPreviewGeneration: Long
         get() = transactionPreviewSlot.currentGeneration
 
+    fun peekPendingCompletedEntry(): OperationJournalEntry? = pendingCompletedEntry.value
+
+    fun clearPendingCompletedEntry(entry: OperationJournalEntry) {
+        pendingCompletedEntry.compareAndSet(entry, null)
+    }
+
     fun startStateProjection() {
         workScope.launch {
             operations.state.collect { operationState ->
@@ -71,29 +80,43 @@ internal class TransactionCoordinator(
     }
 
     fun projectOperationState(expectedState: OperationCoordinatorState? = null) {
-        state.tryUpdateReady(Unit) { ready ->
-            val latest = operations.state.value
-            if (expectedState != null && expectedState != latest) {
-                return@tryUpdateReady ready to Unit
-            }
-            val nextErrorMessage =
-                resolveOperationErrorMessage(
-                    currentErrorMessage = ready.errorMessage,
-                    previousLedgerError = ready.operationLedgerError,
-                    latestLedgerError = latest.ledgerFailure,
-                )
-            val updated =
-                ready
-                    .withDerivedRefreshing(liveOperationIds = latest.liveOperationIds)
-                    .copy(
-                        operationJournal = latest.entries,
-                        liveOperationIds = latest.liveOperationIds,
-                        operationLedgerError = latest.ledgerFailure,
-                        operationLedgerRetryAvailable = latest.ledgerRetryAvailable,
-                        errorMessage = nextErrorMessage,
+        val appliedEntry =
+            state.tryUpdateReady<OperationJournalEntry?>(default = null) { ready ->
+                val latest = operations.state.value
+                if (expectedState != null && expectedState != latest) {
+                    return@tryUpdateReady ready to null
+                }
+                val pendingEntry = pendingCompletedEntry.value
+                val nextErrorMessage =
+                    resolveOperationErrorMessage(
+                        currentErrorMessage = ready.errorMessage,
+                        previousLedgerError = ready.operationLedgerError,
+                        latestLedgerError = latest.ledgerFailure,
                     )
-            val withProgress = latest.entries.firstOrNull()?.let(updated::withBatchProgress) ?: updated
-            withProgress to Unit
+                val updated =
+                    ready
+                        .withDerivedRefreshing(liveOperationIds = latest.liveOperationIds)
+                        .copy(
+                            operationJournal = latest.entries,
+                            liveOperationIds = latest.liveOperationIds,
+                            operationLedgerError = latest.ledgerFailure,
+                            operationLedgerRetryAvailable = latest.ledgerRetryAvailable,
+                            errorMessage = nextErrorMessage,
+                        )
+                val withPending =
+                    if (pendingEntry != null) {
+                        updated.withCompletedOperationReceipt(
+                            entry = pendingEntry,
+                            ledgerFailure = latest.ledgerFailure,
+                        )
+                    } else {
+                        updated
+                    }
+                val withProgress = latest.entries.firstOrNull()?.let(withPending::withBatchProgress) ?: withPending
+                withProgress to pendingEntry
+            }
+        if (appliedEntry != null) {
+            pendingCompletedEntry.compareAndSet(appliedEntry, null)
         }
     }
 
@@ -107,8 +130,17 @@ internal class TransactionCoordinator(
 
     suspend fun shutdownAndJoin(timeoutMillis: Long): Boolean = operations.shutdownAndJoin(timeoutMillis)
 
+    fun hasPendingOperationPersistence(): Boolean = operations.hasPendingPersistenceRetry
+
     suspend fun retryOperationPersistence(): Boolean {
         val saved = operations.retryPersistence()
+        projectOperationState()
+        return saved
+    }
+
+    suspend fun retryOperationPersistenceIfNeeded(): Boolean {
+        if (!operations.hasPendingPersistenceRetry) return true
+        val saved = operations.retryPersistenceIfNeeded()
         projectOperationState()
         return saved
     }
@@ -160,6 +192,7 @@ internal class TransactionCoordinator(
         resumeReviewSlot.cancel()
         scheduledMetadataRefreshSlot.cancel()
         ledgerRetrySlot.cancel()
+        postOperationRefreshSlot.cancel()
         if (previewGenerationUpTo != null) {
             transactionPreviewSlot.cancelUpTo(previewGenerationUpTo)
         } else {
@@ -169,9 +202,13 @@ internal class TransactionCoordinator(
 
     fun requestTransaction(
         transaction: SdkmanTransaction,
+        cancelResumeReview: Boolean = true,
         canProceed: () -> Boolean = { true },
     ) {
         if (!workScope.isActive) return
+        if (cancelResumeReview) {
+            resumeReviewSlot.cancel()
+        }
         val previewGeneration =
             state.tryUpdateReady(default = null) { ready ->
                 when {
@@ -301,15 +338,34 @@ internal class TransactionCoordinator(
 
     fun requestResumeOperation(entryId: Long) {
         if (!workScope.isActive) return
-        val live = operations.state.value.liveOperationIds
-        // A live owner keeps the coordinator lifecycle until it finishes; reviewing another task would wait silently.
-        // The live entry itself falls through so the coordinator still reports Busy for it.
-        if (entryId !in live && live.isNotEmpty()) {
-            state.updateReady {
-                it.withErrorMessage("Wait for the running task to finish before reviewing another task.")
+        val canProceed =
+            state.tryUpdateReady(default = false) { ready ->
+                val live = operations.state.value.liveOperationIds
+                // A live owner keeps the coordinator lifecycle until it finishes; reviewing another task would wait silently.
+                // The live entry itself falls through so the coordinator still reports Busy for it.
+                when {
+                    entryId in live -> {
+                        ready to true
+                    }
+
+                    ready.pendingTransaction != null || ready.transactionPreviewLoading -> {
+                        ready.withErrorMessage(
+                            "Finish or dismiss the pending transaction review before reviewing another task.",
+                        ) to false
+                    }
+
+                    ready.hasActiveOrLiveOperation(live) -> {
+                        ready.withErrorMessage(
+                            "Wait for the running task to finish before reviewing another task.",
+                        ) to false
+                    }
+
+                    else -> {
+                        ready to true
+                    }
+                }
             }
-            return
-        }
+        if (!canProceed) return
         val generation = resumeReviewSlot.nextGeneration()
         val job =
             workScope.launch(start = CoroutineStart.LAZY) {
@@ -349,6 +405,7 @@ internal class TransactionCoordinator(
     }
 
     fun confirmTransaction(): Deferred<OperationAdmission>? {
+        if (!workScope.isActive) return null
         val submissionToken = nextBusyToken()
         val decision =
             state.tryUpdateReady<ConfirmationDecision?>(default = null) { ready ->
@@ -443,7 +500,11 @@ internal class TransactionCoordinator(
 
             is OperationReview.Reviewed -> {
                 if (review.transaction != null) {
-                    requestTransaction(review.transaction) { resumeReviewSlot.isCurrent(generation) }
+                    requestTransaction(
+                        transaction = review.transaction,
+                        cancelResumeReview = false,
+                        canProceed = { resumeReviewSlot.isCurrent(generation) },
+                    )
                 } else {
                     updateReadyIfCurrentResume(generation) {
                         it.copy(
@@ -473,20 +534,30 @@ internal class TransactionCoordinator(
         transaction: SdkmanTransaction,
         mode: SubmissionMode,
     ): Deferred<OperationAdmission>? {
+        if (!workScope.isActive) return null
         val submissionToken = nextBusyToken()
         val claim =
             state.tryUpdateReady<SubmissionClaim?>(default = null) { ready ->
-                if (
+                when {
+                    ready.operationLedgerError != null -> {
+                        if (mode.requireIdle) {
+                            ready to null
+                        } else {
+                            ready.withErrorMessage(ready.operationLedgerError) to null
+                        }
+                    }
+
                     mode.requireIdle &&
-                    (
-                        ready.operationLedgerError != null ||
+                        (
                             ready.hasActiveOrLiveOperation(liveOperationIds) ||
-                            ready.pendingTransaction != null
-                    )
-                ) {
-                    ready to null
-                } else {
-                    ready.claimSubmission(submissionToken, liveOperationIds)
+                                ready.pendingTransaction != null
+                        ) -> {
+                        ready to null
+                    }
+
+                    else -> {
+                        ready.claimSubmission(submissionToken, liveOperationIds)
+                    }
                 }
             } ?: return null
         return dispatchClaimedSubmission(
@@ -600,16 +671,27 @@ internal class TransactionCoordinator(
     private fun operationCompleted(entry: OperationJournalEntry) {
         onClearLocalOnlyBaseline()
         val message = entry.outcome.orEmpty()
-        val invalidatedGenerations =
-            state.tryUpdateReady<InvalidatedGenerations?>(default = null) { ready ->
+        val shouldRefreshEntry = shouldRunPostOperationRefresh(entry)
+        val refreshToken = nextBusyToken()
+        val completionUpdate =
+            state.tryUpdateReady<CompletionUpdate?>(default = null) { ready ->
                 val operationState = operations.state.value
+                val claimRefresh = operationState.accepting && workScope.isActive && shouldRefreshEntry
+                val nextBusyTokens =
+                    if (claimRefresh) {
+                        ready.viewModelBusyTokens + refreshToken
+                    } else {
+                        ready.viewModelBusyTokens
+                    }
                 val nextPreviewGeneration = ready.transactionPreviewGeneration + 1L
                 val invalidated = ready.invalidateStorageInventory().invalidateLocalOnlyAudit()
                 invalidated
                     .withOperationReceiptStatus(entry)
                     .withBatchProgress(entry)
-                    .withDerivedRefreshing(liveOperationIds = operationState.liveOperationIds)
-                    .clearPendingReview(nextPreviewGeneration)
+                    .withDerivedRefreshing(
+                        busyTokens = nextBusyTokens,
+                        liveOperationIds = operationState.liveOperationIds,
+                    ).clearPendingReview(nextPreviewGeneration)
                     .copy(
                         operationJournal = operationState.entries,
                         liveOperationIds = operationState.liveOperationIds,
@@ -618,16 +700,23 @@ internal class TransactionCoordinator(
                         lastOutcome = message,
                         errorMessage = operationState.ledgerFailure ?: operationErrorMessage(entry),
                     ) to
-                    InvalidatedGenerations(
-                        storage = invalidated.storageInventoryGeneration,
-                        audit = invalidated.localOnlyAuditGeneration,
-                        preview = nextPreviewGeneration,
+                    CompletionUpdate(
+                        storageGeneration = invalidated.storageInventoryGeneration,
+                        auditGeneration = invalidated.localOnlyAuditGeneration,
+                        previewGeneration = nextPreviewGeneration,
+                        claimedRefreshToken = if (claimRefresh) refreshToken else null,
                     )
             }
-        if (invalidatedGenerations != null) {
-            onCancelStorageReadUpTo(invalidatedGenerations.storage)
-            onCancelLocalOnlyAuditUpTo(invalidatedGenerations.audit)
-            cancelPendingReviewWork(invalidatedGenerations.preview)
+        if (completionUpdate != null) {
+            val previousPending = pendingCompletedEntry.value
+            if (previousPending != null && previousPending.id <= entry.id) {
+                pendingCompletedEntry.compareAndSet(previousPending, null)
+            }
+            onCancelStorageReadUpTo(completionUpdate.storageGeneration)
+            onCancelLocalOnlyAuditUpTo(completionUpdate.auditGeneration)
+            cancelPendingReviewWork(completionUpdate.previewGeneration)
+        } else {
+            pendingCompletedEntry.value = entry
         }
         onRecordActivity(
             message,
@@ -646,90 +735,167 @@ internal class TransactionCoordinator(
         )
         val scheduled =
             entry.transaction == SdkmanTransaction.RefreshMetadata && scheduledMetadataRefreshTracker.consume(entry.id)
-        if (!operations.state.value.accepting) return
-        refreshAfterOperation(entry, scheduled)
+        val claimedRefreshToken = completionUpdate?.claimedRefreshToken
+        if (!operations.state.value.accepting || !shouldRefreshEntry) {
+            claimedRefreshToken?.let(::releaseRefreshBusyToken)
+            return
+        }
+        if (completionUpdate != null && claimedRefreshToken == null) {
+            return
+        }
+        refreshAfterOperation(entry, scheduled, preClaimedToken = claimedRefreshToken)
+    }
+
+    private fun shouldRunPostOperationRefresh(entry: OperationJournalEntry): Boolean =
+        entry.transaction != SdkmanTransaction.RefreshMetadata || entry.status == OperationStatus.Succeeded
+
+    private fun releaseRefreshBusyToken(token: Long) {
+        state.updateReady { ready ->
+            if (token in ready.viewModelBusyTokens) {
+                ready.withDerivedRefreshing(
+                    busyTokens = ready.viewModelBusyTokens - token,
+                    liveOperationIds = liveOperationIds,
+                )
+            } else {
+                ready
+            }
+        }
     }
 
     /** Read failures are presentation warnings, never execution receipts. */
     private fun refreshAfterOperation(
         entry: OperationJournalEntry,
         scheduled: Boolean,
+        preClaimedToken: Long?,
     ) {
-        launchQueuedOperation(CoroutineStart.DEFAULT) { onAfterUnlock ->
-            val token = nextBusyToken()
-            state.updateReady { ready ->
-                ready.withDerivedRefreshing(
-                    busyTokens = ready.viewModelBusyTokens + token,
-                    liveOperationIds = liveOperationIds,
-                )
-            }
-            onAfterUnlock {
-                state.updateReady { ready ->
-                    ready.withDerivedRefreshing(
-                        busyTokens = ready.viewModelBusyTokens - token,
-                        liveOperationIds = liveOperationIds,
-                    )
+        if (!workScope.isActive) {
+            preClaimedToken?.let(::releaseRefreshBusyToken)
+            return
+        }
+        val generation = postOperationRefreshSlot.nextGeneration()
+        val activeToken = MutableStateFlow(preClaimedToken)
+        val releaseToken: () -> Unit = {
+            activeToken.getAndUpdate { null }?.let(::releaseRefreshBusyToken)
+        }
+        val job =
+            launchQueuedOperation(CoroutineStart.LAZY) { onAfterUnlock ->
+                if (!postOperationRefreshSlot.isCurrent(generation)) {
+                    releaseToken()
+                    return@launchQueuedOperation
                 }
-            }
-            runCatchingCancellable {
-                when (entry.transaction) {
-                    SdkmanTransaction.RefreshMetadata -> {
-                        if (entry.status == OperationStatus.Succeeded) {
-                            val catalog = repository.catalog(refreshMetadata = false)
-                            state.updateReady {
-                                it.copy(
-                                    catalog = catalog.withInstalledCandidates(it.candidates),
-                                    catalogCachedAtEpochMillis = null,
-                                    catalogIsCached = false,
-                                    lastOutcome =
-                                        if (scheduled) {
-                                            "Scheduled metadata refresh completed. Loaded ${catalog.size} packages."
-                                        } else {
-                                            val outcomePrefix = entry.outcome?.takeIf(String::isNotBlank)
-                                            if (outcomePrefix != null) {
-                                                "$outcomePrefix Loaded ${catalog.size} packages."
-                                            } else {
-                                                "Loaded ${catalog.size} packages."
-                                            }
-                                        },
-                                )
+                if (activeToken.value == null) {
+                    val token = nextBusyToken()
+                    val claimed =
+                        state.tryUpdateReady(default = false) { ready ->
+                            if (postOperationRefreshSlot.isCurrent(generation)) {
+                                ready.withDerivedRefreshing(
+                                    busyTokens = ready.viewModelBusyTokens + token,
+                                    liveOperationIds = liveOperationIds,
+                                ) to true
+                            } else {
+                                ready to false
+                            }
+                        }
+                    if (claimed) {
+                        activeToken.value = token
+                    }
+                }
+                onAfterUnlock(releaseToken)
+                runCatchingCancellable {
+                    when (entry.transaction) {
+                        SdkmanTransaction.RefreshMetadata -> {
+                            if (entry.status == OperationStatus.Succeeded) {
+                                val catalog = repository.catalog(refreshMetadata = false)
+                                state.updateReady {
+                                    if (postOperationRefreshSlot.isCurrent(generation)) {
+                                        it.copy(
+                                            catalog = catalog.withInstalledCandidates(it.candidates),
+                                            catalogCachedAtEpochMillis = null,
+                                            catalogIsCached = false,
+                                            lastOutcome =
+                                                if (scheduled) {
+                                                    "Scheduled metadata refresh completed. Loaded ${catalog.size} packages."
+                                                } else {
+                                                    val outcomePrefix = entry.outcome?.takeIf(String::isNotBlank)
+                                                    if (outcomePrefix != null) {
+                                                        "$outcomePrefix Loaded ${catalog.size} packages."
+                                                    } else {
+                                                        "Loaded ${catalog.size} packages."
+                                                    }
+                                                },
+                                        )
+                                    } else {
+                                        it
+                                    }
+                                }
+                            }
+                        }
+
+                        SdkmanTransaction.SelfUpdate -> {
+                            val version = repository.cliVersion()
+                            if (version != null) {
+                                state.updateReady {
+                                    if (postOperationRefreshSlot.isCurrent(generation)) {
+                                        it.copy(
+                                            sdkmanStatus = it.sdkmanStatus.copy(cliVersion = version),
+                                        )
+                                    } else {
+                                        it
+                                    }
+                                }
+                            }
+                        }
+
+                        is SdkmanTransaction.Install,
+                        is SdkmanTransaction.BatchInstall,
+                        is SdkmanTransaction.SnapshotRestore,
+                        is SdkmanTransaction.ToolchainActivation,
+                        is SdkmanTransaction.UpdateActivation,
+                        is SdkmanTransaction.Uninstall,
+                        is SdkmanTransaction.BatchUninstall,
+                        is SdkmanTransaction.SetDefault,
+                        is SdkmanTransaction.CleanLocalOnly,
+                        -> {
+                            val candidates = repository.installedCandidates()
+                            val invalidatedGenerations =
+                                state.tryUpdateReady<Pair<Long, Long>?>(default = null) { ready ->
+                                    if (!postOperationRefreshSlot.isCurrent(generation)) {
+                                        ready to null
+                                    } else {
+                                        val invalidated = ready.invalidateStorageInventory().invalidateLocalOnlyAudit()
+                                        invalidated.withSyncedCandidates(candidates) to
+                                            (invalidated.storageInventoryGeneration to invalidated.localOnlyAuditGeneration)
+                                    }
+                                }
+                            if (invalidatedGenerations != null) {
+                                val (nextStorageGeneration, nextAuditGeneration) = invalidatedGenerations
+                                onCancelStorageReadUpTo(nextStorageGeneration)
+                                onCancelLocalOnlyAuditUpTo(nextAuditGeneration)
+                                onRefreshSelectedDetailIfNeeded(operationErrorMessage(entry))
                             }
                         }
                     }
-
-                    SdkmanTransaction.SelfUpdate -> {
-                        val version = repository.cliVersion()
-                        if (version != null) {
-                            state.updateReady {
-                                it.copy(
-                                    sdkmanStatus = it.sdkmanStatus.copy(cliVersion = version),
-                                )
+                }.onFailure { failure ->
+                    if (postOperationRefreshSlot.isCurrent(generation)) {
+                        ZephyrLogger.warn("Post-operation refresh failed for ${entry.transaction.title}.", failure)
+                        val warning = postOperationRefreshWarning(entry, failureDetail(failure))
+                        state.updateReady {
+                            if (postOperationRefreshSlot.isCurrent(generation)) {
+                                it.withErrorMessage(warning, ledgerFailure = operations.state.value.ledgerFailure)
+                            } else {
+                                it
                             }
                         }
                     }
-
-                    is SdkmanTransaction.Install,
-                    is SdkmanTransaction.BatchInstall,
-                    is SdkmanTransaction.SnapshotRestore,
-                    is SdkmanTransaction.ToolchainActivation,
-                    is SdkmanTransaction.UpdateActivation,
-                    is SdkmanTransaction.Uninstall,
-                    is SdkmanTransaction.BatchUninstall,
-                    is SdkmanTransaction.SetDefault,
-                    is SdkmanTransaction.CleanLocalOnly,
-                    -> {
-                        val candidates = repository.installedCandidates()
-                        state.updateReady { it.withSyncedCandidates(candidates) }
-                        onRefreshSelectedDetailIfNeeded(operationErrorMessage(entry))
-                    }
-                }
-            }.onFailure { failure ->
-                ZephyrLogger.warn("Post-operation refresh failed for ${entry.transaction.title}.", failure)
-                val warning = postOperationRefreshWarning(entry, failureDetail(failure))
-                state.updateReady {
-                    it.withErrorMessage(warning, ledgerFailure = operations.state.value.ledgerFailure)
                 }
             }
+        job.invokeOnCompletion {
+            releaseToken()
+        }
+        if (postOperationRefreshSlot.install(generation, job)) {
+            job.start()
+        } else {
+            releaseToken()
         }
     }
 }
@@ -763,10 +929,11 @@ private data class SubmissionClaim(
     val auditGeneration: Long,
 )
 
-private data class InvalidatedGenerations(
-    val storage: Long,
-    val audit: Long,
-    val preview: Long,
+private data class CompletionUpdate(
+    val storageGeneration: Long,
+    val auditGeneration: Long,
+    val previewGeneration: Long,
+    val claimedRefreshToken: Long?,
 )
 
 private sealed interface ConfirmationDecision {

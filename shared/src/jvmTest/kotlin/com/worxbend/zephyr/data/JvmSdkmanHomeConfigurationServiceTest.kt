@@ -1,6 +1,8 @@
 package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.InMemoryPreferences
+import com.worxbend.zephyr.logging.currentLogRedactor
+import com.worxbend.zephyr.logging.registerLogSensitivePathsProvider
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -10,6 +12,8 @@ import java.awt.Component
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.prefs.BackingStoreException
 import java.util.prefs.Preferences
 import javax.swing.JFileChooser
 import kotlin.io.path.createDirectories
@@ -261,7 +265,18 @@ class JvmSdkmanHomeConfigurationServiceTest {
             try {
                 directory.resolve("candidates").createDirectories()
                 val preferences = InMemoryPreferences()
-                val lock = Mutex()
+                val backingLock = Mutex()
+                val watchLockRequests = AtomicBoolean(false)
+                val lockRequestedAfterChooser = CompletableDeferred<Unit>()
+                val lock =
+                    object : Mutex by backingLock {
+                        override suspend fun lock(owner: Any?) {
+                            if (watchLockRequests.get()) {
+                                lockRequestedAfterChooser.complete(Unit)
+                            }
+                            backingLock.lock(owner)
+                        }
+                    }
                 val chooserEntered = CompletableDeferred<Unit>()
                 val releaseChooser = CompletableDeferred<Unit>()
                 val service =
@@ -283,10 +298,13 @@ class JvmSdkmanHomeConfigurationServiceTest {
                 assertNull(withTimeout(5.seconds) { service.configuredPath() })
                 assertTrue(withTimeout(5.seconds) { service.clear() }.success)
 
-                // Holding the lock prevents the preference persistence critical section from completing until released.
+                // Holding the lock deterministically blocks the preference persistence critical section until released.
                 lock.lock()
                 try {
+                    watchLockRequests.set(true)
                     releaseChooser.complete(Unit)
+                    withTimeout(5.seconds) { lockRequestedAfterChooser.await() }
+                    assertTrue(preferences.values.isEmpty(), "Preferences must not be mutated before acquiring lock")
                     assertFalse(saveJob.isCompleted)
                 } finally {
                     lock.unlock()
@@ -297,6 +315,131 @@ class JvmSdkmanHomeConfigurationServiceTest {
                 assertEquals(directory.toAbsolutePath().normalize().toString(), service.configuredPath())
             } finally {
                 directory.deleteRecursively()
+            }
+        }
+
+    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
+    @Test
+    fun resolveHomeNeverObservesUncommittedPreRollbackPreferenceWrites() =
+        runBlocking {
+            val firstHome = Files.createTempDirectory("zephyr-sdkman-committed-1-")
+            val secondHome = Files.createTempDirectory("zephyr-sdkman-committed-2-")
+            try {
+                listOf(firstHome, secondHome).forEach { dir ->
+                    dir.resolve("candidates").createDirectories()
+                }
+                val firstNormalized = firstHome.toAbsolutePath().normalize()
+                val secondNormalized = secondHome.toAbsolutePath().normalize()
+
+                val interceptNextFlush = AtomicBoolean(false)
+                var flushEntered = CompletableDeferred<Unit>()
+                var releaseFlush = CompletableDeferred<Unit>()
+                lateinit var preferences: InMemoryPreferences
+                var lastSeenFlush = 0
+                preferences =
+                    InMemoryPreferences(
+                        failure = {
+                            if (preferences.flushCalls != lastSeenFlush) {
+                                lastSeenFlush = preferences.flushCalls
+                                if (interceptNextFlush.compareAndSet(true, false)) {
+                                    flushEntered.complete(Unit)
+                                    runBlocking { releaseFlush.await() }
+                                    throw BackingStoreException("simulated uncommitted flush failure")
+                                }
+                            }
+                        },
+                    )
+
+                var chosenHome: Path = firstHome
+                val service = JvmSdkmanHomeConfigurationService(preferences, chooseDirectory = { chosenHome })
+                assertTrue(service.chooseAndSave()!!.success)
+                assertEquals(firstNormalized, service.resolveHome(environmentSdkmanDir = null, userHome = "/fallback/home"))
+
+                // While chooseAndSave flush is in flight (preferences already hold secondHome), resolveHome must still see firstHome.
+                chosenHome = secondHome
+                interceptNextFlush.set(true)
+                val saveJob = async { runCatching { service.chooseAndSave() } }
+                withTimeout(5.seconds) { flushEntered.await() }
+                assertEquals(secondNormalized.toString(), preferences.values["custom-sdkman-home"])
+                assertEquals(
+                    firstNormalized,
+                    service.resolveHome(environmentSdkmanDir = null, userHome = "/fallback/home"),
+                    "resolveHome must not observe uncommitted chooseAndSave write before flush succeeds",
+                )
+                releaseFlush.complete(Unit)
+                assertFailsWith<BackingStoreException> { saveJob.await().getOrThrow() }
+                assertEquals(firstNormalized, service.resolveHome(environmentSdkmanDir = null, userHome = "/fallback/home"))
+
+                // While clear flush is in flight (preferences key already removed), resolveHome must still see firstHome.
+                flushEntered = CompletableDeferred()
+                releaseFlush = CompletableDeferred()
+                interceptNextFlush.set(true)
+                val clearJob = async { runCatching { service.clear() } }
+                withTimeout(5.seconds) { flushEntered.await() }
+                assertNull(preferences.values["custom-sdkman-home"])
+                assertEquals(
+                    firstNormalized,
+                    service.resolveHome(environmentSdkmanDir = null, userHome = "/fallback/home"),
+                    "resolveHome must not observe uncommitted clear before flush succeeds",
+                )
+                releaseFlush.complete(Unit)
+                assertFailsWith<BackingStoreException> { clearJob.await().getOrThrow() }
+                assertEquals(firstNormalized, service.resolveHome(environmentSdkmanDir = null, userHome = "/fallback/home"))
+            } finally {
+                firstHome.deleteRecursively()
+                secondHome.deleteRecursively()
+            }
+        }
+
+    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
+    @Test
+    fun repositoryPinsStartupSessionHomeWhileRedactionCoversBothSessionAndNewlyCommittedHome() =
+        runBlocking {
+            val initialHome = Files.createTempDirectory("zephyr-sdkman-session-a-")
+            val updatedHome = Files.createTempDirectory("zephyr-sdkman-session-b-")
+            try {
+                listOf(initialHome, updatedHome).forEach { dir ->
+                    dir.resolve("bin").createDirectories()
+                    dir.resolve("bin/sdkman-init.sh").createFile()
+                    dir.resolve("candidates").createDirectories()
+                }
+                val initialNormalized = initialHome.toAbsolutePath().normalize().toString()
+                val updatedNormalized = updatedHome.toAbsolutePath().normalize().toString()
+
+                val preferences = InMemoryPreferences()
+                preferences.values["custom-sdkman-home"] = initialNormalized
+                val service = JvmSdkmanHomeConfigurationService(preferences, chooseDirectory = { updatedHome })
+                configureSensitiveLogPaths(service)
+                try {
+                    val repository =
+                        createSdkmanRepository(
+                            proxyEnvironmentProvider = ProxyEnvironmentProvider { emptyMap() },
+                            sdkmanHomePathResolver = service,
+                        )
+                    assertEquals(initialNormalized, repository.detect().home)
+
+                    // Mid-session edit commits updatedHome, but active session repository stays pinned to initialHome.
+                    val saved = assertNotNull(service.chooseAndSave())
+                    assertTrue(saved.success)
+                    assertEquals(updatedNormalized, service.configuredPath())
+                    assertEquals(initialNormalized, repository.detect().home)
+
+                    // Both defaultSensitiveExportPaths and log redactor must redact BOTH initialHome and updatedHome.
+                    val exportPaths = defaultSensitiveExportPaths(service)
+                    assertTrue(initialNormalized in exportPaths, "Missing startup-pinned session home in $exportPaths")
+                    assertTrue(updatedNormalized in exportPaths, "Missing newly committed custom home in $exportPaths")
+
+                    val logRedactor = currentLogRedactor()
+                    val redacted = logRedactor.redact("session=$initialNormalized/tmp next=$updatedNormalized/tmp")
+                    assertFalse(redacted.contains(initialNormalized), redacted)
+                    assertFalse(redacted.contains(updatedNormalized), redacted)
+                    assertTrue(redacted.contains("<redacted-path>"), redacted)
+                } finally {
+                    registerLogSensitivePathsProvider(null)
+                }
+            } finally {
+                initialHome.deleteRecursively()
+                updatedHome.deleteRecursively()
             }
         }
 }

@@ -15,6 +15,8 @@ ARCHES = {"amd64": (62, "x86_64"), "arm64": (183, "aarch64")}
 SKIKO_ARCHES = {"amd64": "x64", "arm64": "arm64"}
 FORMATS = ("AppImage", "flatpak", "snap")
 REQUIRED_RUNTIME_MODULES = frozenset({"java.net.http", "java.prefs", "java.desktop", "jdk.crypto.ec"})
+REQUIRED_TUNNELING_OPTION = "java-options=-Djdk.http.auth.tunneling.disabledSchemes="
+KOTLIN_VERSION_FILE = Path("shared/src/commonMain/kotlin/com/worxbend/zephyr/domain/ZephyrVersion.kt")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 
 
@@ -39,10 +41,31 @@ def source_version(root, tag=None):
     values = re.findall(r"^zephyrVersion=(.+)$", (root / "gradle.properties").read_text(), re.MULTILINE)
     require(len(values) == 1, "Expected one zephyrVersion")
     version = version_value(values[0])
+    kotlin_versions = re.findall(
+        r'^const val ZEPHYR_VERSION = "([^"]+)"$',
+        (root / KOTLIN_VERSION_FILE).read_text(),
+        re.MULTILINE,
+    )
+    require(kotlin_versions == [version], "ZephyrVersion.kt version differs from Gradle")
     snap = (root / "snap/snapcraft.yaml").read_text()
     require(scalar(snap, "adopt-info") == "zephyr", "Snap must adopt the Gradle version from the zephyr part")
-    releases = ET.parse(root / f"packaging/linux/{APP_ID}.metainfo.xml").getroot().findall("releases/release")
+    metainfo = ET.parse(root / f"packaging/linux/{APP_ID}.metainfo.xml").getroot()
+    releases = metainfo.findall("releases/release")
     require(bool(releases) and releases[0].get("version") == version, "Latest AppStream release differs from Gradle")
+    urls = [(node.text or "").strip() for node in metainfo.findall("url")]
+    require(bool(urls), "AppStream metadata must declare project URLs")
+    for url in urls:
+        require(
+            "worxbend/Zephyr" in url and "w0rxbend/" not in url,
+            f"AppStream URL must point to worxbend/Zephyr: {url!r}",
+        )
+    for image in metainfo.findall("screenshots/screenshot/image"):
+        image_url = (image.text or "").strip()
+        if image_url:
+            require(
+                "worxbend/Zephyr" in image_url and "w0rxbend/" not in image_url,
+                f"AppStream screenshot URL must point to worxbend/Zephyr: {image_url!r}",
+            )
     if tag is not None:
         require(tag == f"v{version}", f"Tag {tag!r} must match v{version}")
     return version
@@ -82,6 +105,10 @@ def application_image(cat, prefix, version, arch):
     config = cat(f"{prefix}/lib/app/{APP_ID}.cfg").decode()
     versions = re.findall(r"^java-options=-Djpackage\.app-version=(.+)$", config, re.MULTILINE)
     require(versions == [version], "Bundled application version mismatch")
+    require(
+        REQUIRED_TUNNELING_OPTION in config.splitlines(),
+        f"Bundled application configuration is missing {REQUIRED_TUNNELING_OPTION}",
+    )
 
 
 def validate_snap(path, version, arch):
@@ -135,10 +162,18 @@ def validate_flatpak(path, version, arch):
         require(refs == [ref], f"Unexpected Flatpak refs: {refs}")
         def cat(name):
             return output("ostree", f"--repo={repo}", "cat", ref, name)
-        metadata = configparser.ConfigParser()
+        metadata = configparser.ConfigParser(interpolation=None)
         metadata.read_string(cat("/metadata").decode())
         require(metadata.get("Application", "name") == APP_ID, "Flatpak application ID mismatch")
+        require(metadata.get("Application", "command") == "zephyr", "Flatpak application command mismatch")
         require(metadata.get("Application", "runtime").split("/")[1] == ARCHES[arch][1], "Flatpak runtime architecture mismatch")
+        if metadata.has_section("Session Bus Policy"):
+            forbidden_bus = [
+                bus for bus in metadata.options("Session Bus Policy")
+                if bus.lower() == "org.freedesktop.flatpak" or bus.lower().startswith("org.freedesktop.flatpak.")
+            ]
+            require(not forbidden_bus, f"Flatpak must not request org.freedesktop.Flatpak host-spawn bus access: {forbidden_bus}")
+        require(cat("/files/bin/zephyr").startswith(b"#!/"), "Missing Flatpak launcher script /files/bin/zephyr")
         application_image(cat, "/files/lib/zephyr", version, arch)
         desktop = f"/files/share/applications/{APP_ID}.desktop"
         require(b"[Desktop Entry]" in cat(desktop), f"Missing Flatpak desktop entry {desktop}")

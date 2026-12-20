@@ -96,17 +96,18 @@ class AppPolicyCoordinator(
                     .distinctUntilChanged(),
                 settings.state.map { it.cleanupGracePeriod }.distinctUntilChanged(),
             ) { findings, gracePeriod -> findings to gracePeriod }.collect { (findings, gracePeriod) ->
-                val validFindings = findings.filter { isValidSdkmanCandidateName(it.name) }
-                val verified = validFindings.mapTo(linkedSetOf(), Candidate::name)
-                if (verified.isEmpty() &&
-                    (
-                        gracePeriod != CleanupGracePeriod.Off ||
-                            settings.state.value.localOnlyObservations
-                                .isEmpty()
-                    )
-                ) {
+                if (gracePeriod == CleanupGracePeriod.Off) {
+                    if (settings.state.value.localOnlyObservations
+                            .isEmpty()
+                    ) {
+                        return@collect
+                    }
+                    settings.update { it.reconcileLocalOnlyObservations(emptySet(), 0L, emptySet()) }
                     return@collect
                 }
+                val validFindings = findings.filter { isValidSdkmanCandidateName(it.name) }
+                val verified = validFindings.mapTo(linkedSetOf(), Candidate::name)
+                if (verified.isEmpty()) return@collect
                 val targets =
                     validFindings
                         .flatMap { candidate ->
@@ -114,7 +115,8 @@ class AppPolicyCoordinator(
                                 .filter(::isValidSdkmanVersion)
                                 .map { ProtectedVersion(candidate.name, it) }
                         }.toSet()
-                settings.update { it.reconcileLocalOnlyObservations(targets, clock().coerceAtLeast(0L), verified) }
+                val observedAt = clock().coerceAtLeast(0L)
+                settings.update { it.reconcileLocalOnlyObservations(targets, observedAt, verified) }
             }
         }
     }

@@ -23,6 +23,7 @@ import com.worxbend.zephyr.settings.OperationNotificationPolicy
 import com.worxbend.zephyr.settings.UpdateNotificationPolicy
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
@@ -768,6 +769,225 @@ class AppPolicyCoordinatorTest {
                 assertTrue(coordinator.closeAndJoin(timeoutMillis = -1L))
             } finally {
                 notifyGate.complete(Unit)
+                settings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun localOnlyObservationPolicyOffShortCircuitsNonEmptyTrustedFindingsWithoutSaveOrClock() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            var failSaves = false
+            var saveCalls = 0
+            var clockCalls = 0
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings =
+                            AppSettings(
+                                cleanupGracePeriod = CleanupGracePeriod.Off,
+                                localOnlyObservations = emptyList(),
+                            )
+
+                        override suspend fun save(settings: AppSettings) {
+                            saveCalls += 1
+                            if (failSaves) error("disk full")
+                        }
+                    },
+                    dispatcher,
+                )
+            val trustedCandidate =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("8.14", isInstalled = true, isDefault = false, isRemoteAvailable = false)),
+                    defaultVersion = null,
+                    hasLocalOnlyVersions = true,
+                    localOnlyVersionCount = 1,
+                    localOnlyVersions = listOf("8.14"),
+                    remoteEvidence = RemoteEvidenceState.LiveComplete,
+                )
+            val states =
+                MutableStateFlow<ZephyrUiState>(
+                    ready(
+                        scan =
+                            LocalOnlyScanProgress(
+                                listOf(LocalOnlyCandidateScanProgress("gradle", LocalOnlyCandidateScanStatus.Completed, trustedCandidate)),
+                                running = false,
+                            ),
+                    ),
+                )
+            val coordinator =
+                AppPolicyCoordinator(
+                    states = states,
+                    settings = settings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ) = true
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                    clock = {
+                        clockCalls += 1
+                        100L
+                    },
+                )
+            try {
+                runCurrent()
+                assertEquals(0, saveCalls)
+                assertEquals(0, clockCalls)
+
+                // Even after a prior settings save failure (dirty state), new trusted findings under Off must not
+                // call clock() or issue settings.update (which would trigger an unintended save retry).
+                failSaves = true
+                settings.update { it.copy(showSdkmanHome = false) }
+                runCurrent()
+                assertEquals(1, saveCalls)
+
+                val secondTrustedCandidate =
+                    Candidate(
+                        name = "java",
+                        displayName = "JDK",
+                        kind = CandidateKind.Jdk,
+                        installedVersions =
+                            listOf(CandidateVersion("21-tem", isInstalled = true, isDefault = false, isRemoteAvailable = false)),
+                        defaultVersion = null,
+                        hasLocalOnlyVersions = true,
+                        localOnlyVersionCount = 1,
+                        localOnlyVersions = listOf("21-tem"),
+                        remoteEvidence = RemoteEvidenceState.LiveComplete,
+                    )
+                states.value =
+                    ready(
+                        scan =
+                            LocalOnlyScanProgress(
+                                listOf(
+                                    LocalOnlyCandidateScanProgress("gradle", LocalOnlyCandidateScanStatus.Completed, trustedCandidate),
+                                    LocalOnlyCandidateScanProgress("java", LocalOnlyCandidateScanStatus.Completed, secondTrustedCandidate),
+                                ),
+                                running = false,
+                            ),
+                    )
+                runCurrent()
+                assertEquals(1, saveCalls)
+                assertEquals(0, clockCalls)
+
+                // Transitioning to SevenDays records observations using clock(), and transitioning back to Off
+                // clears persisted observations without reading clock() again.
+                failSaves = false
+                settings.update { it.copy(cleanupGracePeriod = CleanupGracePeriod.SevenDays) }
+                runCurrent()
+                assertEquals(1, clockCalls)
+                assertEquals(2, settings.state.value.localOnlyObservations.size)
+
+                val clockBeforeOff = clockCalls
+                settings.update { it.copy(cleanupGracePeriod = CleanupGracePeriod.Off) }
+                runCurrent()
+                assertEquals(clockBeforeOff, clockCalls)
+                assertTrue(
+                    settings.state.value.localOnlyObservations
+                        .isEmpty(),
+                )
+            } finally {
+                assertTrue(coordinator.closeAndJoin())
+                settings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun desktopNotificationExceptionsAreIsolatedAndCancellationPropagates() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val settings =
+                AppSettingsStore(
+                    MemorySettings(
+                        AppSettings(
+                            operationNotificationPolicy = OperationNotificationPolicy.AllCompletions,
+                            updateNotificationPolicy = UpdateNotificationPolicy.AllChecks,
+                        ),
+                    ),
+                    dispatcher,
+                )
+            val states = MutableStateFlow<ZephyrUiState>(ready())
+            val seenTitles = mutableListOf<String>()
+            var opAttempts = 0
+            val service =
+                object : DesktopNotificationService {
+                    override fun show(
+                        title: String,
+                        message: String,
+                    ): Boolean {
+                        seenTitles += title
+                        if (title.contains("Zephyr update check")) {
+                            return true
+                        }
+                        opAttempts += 1
+                        when (opAttempts) {
+                            1 -> throw IllegalStateException("notify-send failed")
+                            2 -> return true
+                            3 -> throw CancellationException("notification cancelled")
+                            else -> return true
+                        }
+                    }
+                }
+            val coordinator = AppPolicyCoordinator(states, settings, service, {}, dispatcher)
+            try {
+                runCurrent()
+
+                // 1. Throwing a regular Exception in show() is isolated; the collector keeps processing future events.
+                states.value = ready(listOf(entry(1)))
+                runCurrent()
+                assertEquals(1, opAttempts)
+
+                states.value = ready(listOf(entry(2), entry(1)))
+                runCurrent()
+                assertEquals(2, opAttempts)
+
+                // 2. Throwing CancellationException in show() propagates and terminates the operation-completion collector,
+                //    so subsequent completions do not call show() again while sibling policies stay alive.
+                states.value = ready(listOf(entry(3), entry(2), entry(1)))
+                runCurrent()
+                assertEquals(3, opAttempts)
+
+                states.value = ready(listOf(entry(4), entry(3), entry(2), entry(1)))
+                runCurrent()
+                assertEquals(3, opAttempts)
+
+                val candidate =
+                    Candidate(
+                        name = "gradle",
+                        displayName = "Gradle",
+                        kind = CandidateKind.Sdk,
+                        installedVersions = listOf(CandidateVersion("8.14", true, true, true)),
+                        defaultVersion = "8.14",
+                        hasLocalOnlyVersions = false,
+                        localOnlyVersionCount = 0,
+                        localOnlyVersions = emptyList(),
+                    )
+                val catalog =
+                    listOf(
+                        CandidateCatalogItem(
+                            name = "gradle",
+                            displayName = "Gradle",
+                            stableVersion = "8.14",
+                            description = null,
+                            websiteUrl = "https://gradle.org",
+                            kind = CandidateKind.Sdk,
+                            isInstalled = true,
+                        ),
+                    )
+                states.value =
+                    ready(journal = listOf(entry(4), entry(3), entry(2), entry(1)), candidates = listOf(candidate), catalog = catalog)
+                runCurrent()
+                assertTrue(seenTitles.any { it.contains("Zephyr update check") })
+            } finally {
+                assertTrue(coordinator.closeAndJoin())
                 settings.close()
                 runCurrent()
             }

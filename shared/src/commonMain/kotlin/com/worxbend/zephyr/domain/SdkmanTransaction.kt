@@ -7,7 +7,7 @@ enum class SdkmanCommandAction(
     Uninstall("Uninstall"),
     SetDefault("Set default"),
     UpdateMetadata("Update metadata"),
-    SelfUpdate("Self-update"),
+    SelfUpdate("Verify & refresh metadata"),
 }
 
 data class PlannedSdkmanCommand(
@@ -98,7 +98,8 @@ sealed interface SdkmanTransaction {
         }
 
         override val title = "Install $version?"
-        override val description = "SDKMAN will download and install $version for ${displayNameFor(candidate)}."
+        override val description =
+            "Zephyr will download $version from SDKMAN API v2 and install it for ${displayNameFor(candidate)} in \$SDKMAN_DIR."
         override val confirmationLabel = "Install"
         override val destructive = false
         override val commands = listOf(PlannedSdkmanCommand(SdkmanCommandAction.Install, candidate, version))
@@ -144,6 +145,9 @@ sealed interface SdkmanTransaction {
     ) : SdkmanTransaction {
         init {
             require(profileName.isNotBlank()) { "A toolchain activation requires a profile name." }
+            require(profileName.length <= MAX_TOOLCHAIN_PROFILE_NAME_LENGTH) {
+                "Toolchain activation profile name cannot exceed $MAX_TOOLCHAIN_PROFILE_NAME_LENGTH characters."
+            }
             require(!profileName.containsControlCharacters()) {
                 "Toolchain activation profile names cannot contain control characters."
             }
@@ -196,9 +200,9 @@ sealed interface SdkmanTransaction {
         }
 
         override val title = "Uninstall $version?"
-        override val description = "SDKMAN will remove $version from ${displayNameFor(
-            candidate,
-        )}. Reinstalling it may require another download."
+        override val description =
+            "Zephyr will remove $version for ${displayNameFor(candidate)} from \$SDKMAN_DIR. " +
+                "Reinstalling it may require another download."
         override val confirmationLabel = "Uninstall"
         override val destructive = true
         override val commands = listOf(PlannedSdkmanCommand(SdkmanCommandAction.Uninstall, candidate, version))
@@ -264,18 +268,19 @@ sealed interface SdkmanTransaction {
 
     data object RefreshMetadata : SdkmanTransaction {
         override val title = "Refresh SDKMAN metadata?"
-        override val description = "SDKMAN will update its local candidate metadata before Zephyr reloads the catalog."
+        override val description =
+            "Zephyr will refresh SDKMAN API v2 candidate metadata in \$SDKMAN_DIR before reloading the catalog."
         override val confirmationLabel = "Refresh metadata"
         override val destructive = false
         override val commands = listOf(PlannedSdkmanCommand(SdkmanCommandAction.UpdateMetadata))
     }
 
     data object SelfUpdate : SdkmanTransaction {
-        override val title = "Check for SDKMAN updates?"
+        override val title = "Verify SDKMAN home and refresh metadata?"
         override val description =
             "Zephyr will verify \$SDKMAN_DIR and refresh SDKMAN API v2 metadata with its built-in pure-Kotlin core " +
                 "without modifying external CLI files or executing remote shell scripts."
-        override val confirmationLabel = "Check for updates"
+        override val confirmationLabel = "Verify and refresh"
         override val destructive = false
         override val commands = listOf(PlannedSdkmanCommand(SdkmanCommandAction.SelfUpdate))
     }

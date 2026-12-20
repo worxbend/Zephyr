@@ -37,27 +37,37 @@ internal class SdkmanStorageAndIntegrity(
         inspectCurrentLink: (Path, Path, Path) -> DefaultVersionLookup,
     ): List<IntegrityCheck> {
         val candidatesPath = sdkmanHome / "candidates"
-        val unsafeLayoutDirs =
-            OPTIONAL_CORE_DIRS.filter { dir ->
-                val metadata =
-                    try {
-                        fileSystem.metadataOrNull(sdkmanHome / dir)
-                    } catch (exception: IOException) {
-                        ZephyrLogger.warn("Unable to inspect SDKMAN directory $dir during integrity check.", exception)
-                        return@filter true
-                    }
-                metadata != null && (!metadata.isDirectory || metadata.symlinkTarget != null)
+        val unsafeLayoutDirs = mutableListOf<String>()
+        for (dir in SDKMAN_OPTIONAL_CORE_DIRS) {
+            val parentDir = dir.substringBeforeLast('/', missingDelimiterValue = "")
+            if (parentDir.isNotEmpty() && parentDir in unsafeLayoutDirs) {
+                continue
             }
+            val metadata =
+                try {
+                    fileSystem.metadataOrNull(sdkmanHome.resolveRelativeSegments(dir))
+                } catch (exception: IOException) {
+                    ZephyrLogger.warn("Unable to inspect SDKMAN directory $dir during integrity check.", exception)
+                    unsafeLayoutDirs += dir
+                    continue
+                }
+            if (metadata != null && (!metadata.isDirectory || metadata.symlinkTarget != null)) {
+                unsafeLayoutDirs += dir
+            }
+        }
+        val binUnsafe = "bin" in unsafeLayoutDirs
         val unsafeCliInit =
-            try {
-                val initMeta = fileSystem.metadataOrNull(sdkmanHome / "bin" / "sdkman-init.sh")
-                initMeta != null && (initMeta.symlinkTarget != null || !initMeta.isRegularFile)
-            } catch (exception: IOException) {
-                ZephyrLogger.warn("Unable to inspect coexisting bin/sdkman-init.sh during integrity check.", exception)
-                true
-            }
+            !binUnsafe &&
+                try {
+                    val initMeta = fileSystem.metadataOrNull(sdkmanHome / "bin" / "sdkman-init.sh")
+                    initMeta != null && (initMeta.symlinkTarget != null || !initMeta.isRegularFile)
+                } catch (exception: IOException) {
+                    ZephyrLogger.warn("Unable to inspect coexisting bin/sdkman-init.sh during integrity check.", exception)
+                    true
+                }
         val hasCoexistingCli =
-            !unsafeCliInit &&
+            !binUnsafe &&
+                !unsafeCliInit &&
                 try {
                     val initMeta = fileSystem.metadataOrNull(sdkmanHome / "bin" / "sdkman-init.sh")
                     initMeta != null && initMeta.isRegularFile && initMeta.symlinkTarget == null
@@ -195,12 +205,21 @@ internal class SdkmanStorageAndIntegrity(
         transaction: SdkmanTransaction,
         installedVersionsFor: (Path, String) -> List<String>,
         versionPathState: (Path, Path) -> PathPostcondition,
+        checkActive: () -> Unit = {},
     ): DiskImpactEstimate {
+        checkActive()
         val available = availableDiskBytes(sdkmanHome)
         val siblingCache = mutableMapOf<String, SiblingSizeEstimate>()
         return when (transaction) {
             is SdkmanTransaction.Install -> {
-                val sibling = siblingInstallEstimate(sdkmanHome, transaction.candidate, siblingCache, installedVersionsFor)
+                val sibling =
+                    siblingInstallEstimate(
+                        sdkmanHome = sdkmanHome,
+                        candidate = transaction.candidate,
+                        cache = siblingCache,
+                        installedVersionsFor = installedVersionsFor,
+                        checkActive = checkActive,
+                    )
                 val estimatedBytes = sibling.medianBytes
                 DiskImpactEstimate(
                     kind = if (estimatedBytes == null) DiskImpactKind.Unknown else DiskImpactKind.Required,
@@ -220,7 +239,14 @@ internal class SdkmanStorageAndIntegrity(
             is SdkmanTransaction.BatchInstall -> {
                 val estimates =
                     transaction.targets.map { target ->
-                        siblingInstallEstimate(sdkmanHome, target.candidate, siblingCache, installedVersionsFor).medianBytes
+                        checkActive()
+                        siblingInstallEstimate(
+                            sdkmanHome = sdkmanHome,
+                            candidate = target.candidate,
+                            cache = siblingCache,
+                            installedVersionsFor = installedVersionsFor,
+                            checkActive = checkActive,
+                        ).medianBytes
                     }
                 val total = exactStorageSum(estimates)
                 DiskImpactEstimate(
@@ -247,7 +273,14 @@ internal class SdkmanStorageAndIntegrity(
                         .filterIsInstance<TypedSdkmanCommand.Install>()
                 val estimates =
                     installCommands.map { command ->
-                        siblingInstallEstimate(sdkmanHome, command.candidate, siblingCache, installedVersionsFor).medianBytes
+                        checkActive()
+                        siblingInstallEstimate(
+                            sdkmanHome = sdkmanHome,
+                            candidate = command.candidate,
+                            cache = siblingCache,
+                            installedVersionsFor = installedVersionsFor,
+                            checkActive = checkActive,
+                        ).medianBytes
                     }
                 val total = exactStorageSum(estimates)
                 DiskImpactEstimate(
@@ -280,13 +313,28 @@ internal class SdkmanStorageAndIntegrity(
             }
 
             is SdkmanTransaction.Uninstall -> {
-                reclaimableEstimate(sdkmanHome, transaction.candidate, listOf(transaction.version), available, versionPathState)
+                reclaimableEstimate(
+                    sdkmanHome = sdkmanHome,
+                    candidate = transaction.candidate,
+                    versions = listOf(transaction.version),
+                    availableBytes = available,
+                    versionPathState = versionPathState,
+                    checkActive = checkActive,
+                )
             }
 
             is SdkmanTransaction.BatchUninstall -> {
                 val estimates =
                     transaction.targets.map { target ->
-                        reclaimableEstimate(sdkmanHome, target.candidate, listOf(target.version), available, versionPathState)
+                        checkActive()
+                        reclaimableEstimate(
+                            sdkmanHome = sdkmanHome,
+                            candidate = target.candidate,
+                            versions = listOf(target.version),
+                            availableBytes = available,
+                            versionPathState = versionPathState,
+                            checkActive = checkActive,
+                        )
                     }
                 val total = exactStorageSum(estimates.map { it.bytes })
                 DiskImpactEstimate(
@@ -304,7 +352,14 @@ internal class SdkmanStorageAndIntegrity(
             }
 
             is SdkmanTransaction.CleanLocalOnly -> {
-                reclaimableEstimate(sdkmanHome, transaction.candidate, transaction.versions, available, versionPathState)
+                reclaimableEstimate(
+                    sdkmanHome = sdkmanHome,
+                    candidate = transaction.candidate,
+                    versions = transaction.versions,
+                    availableBytes = available,
+                    versionPathState = versionPathState,
+                    checkActive = checkActive,
+                )
             }
 
             is SdkmanTransaction.SetDefault,
@@ -389,8 +444,10 @@ internal class SdkmanStorageAndIntegrity(
         candidate: String,
         cache: MutableMap<String, SiblingSizeEstimate>,
         installedVersionsFor: (Path, String) -> List<String>,
+        checkActive: () -> Unit = {},
     ): SiblingSizeEstimate =
         cache.getOrPut(candidate) {
+            checkActive()
             if (!isValidSdkmanCandidateName(candidate)) return@getOrPut SiblingSizeEstimate(null, 0)
             val versions =
                 try {
@@ -401,7 +458,13 @@ internal class SdkmanStorageAndIntegrity(
             val measured =
                 versions
                     .mapNotNull { version ->
-                        val measurement = measureStorageDirectory(fileSystem, sdkmanHome / "candidates" / candidate / version)
+                        checkActive()
+                        val measurement =
+                            measureStorageDirectory(
+                                fileSystem = fileSystem,
+                                root = sdkmanHome / "candidates" / candidate / version,
+                                checkActive = checkActive,
+                            )
                         (measurement as? StorageMeasurement.Exact)?.bytes
                     }.sorted()
             if (measured.isEmpty()) {
@@ -417,7 +480,9 @@ internal class SdkmanStorageAndIntegrity(
         versions: List<String>,
         availableBytes: Long?,
         versionPathState: (Path, Path) -> PathPostcondition,
+        checkActive: () -> Unit = {},
     ): DiskImpactEstimate {
+        checkActive()
         if (!isValidSdkmanCandidateName(candidate) || versions.any { !isValidSdkmanVersion(it) }) {
             return DiskImpactEstimate(
                 kind = DiskImpactKind.Unknown,
@@ -428,9 +493,10 @@ internal class SdkmanStorageAndIntegrity(
         }
         val sizes =
             versions.distinct().map { version ->
+                checkActive()
                 val path = sdkmanHome / "candidates" / candidate / version
                 if (versionPathState(sdkmanHome, path) == PathPostcondition.Satisfied) {
-                    (measureStorageDirectory(fileSystem, path) as? StorageMeasurement.Exact)?.bytes
+                    (measureStorageDirectory(fileSystem, path, checkActive = checkActive) as? StorageMeasurement.Exact)?.bytes
                 } else {
                     null
                 }
@@ -580,9 +646,10 @@ internal class SdkmanStorageAndIntegrity(
 
     private companion object {
         const val MAX_INTEGRITY_DETAIL_ITEMS = 5
-        val OPTIONAL_CORE_DIRS = listOf("etc", "var", "tmp", "bin", "src")
     }
 }
+
+internal fun Path.resolveRelativeSegments(relativePath: String): Path = relativePath.split('/').fold(this) { acc, segment -> acc / segment }
 
 internal sealed interface DefaultVersionLookup {
     data class Resolved(

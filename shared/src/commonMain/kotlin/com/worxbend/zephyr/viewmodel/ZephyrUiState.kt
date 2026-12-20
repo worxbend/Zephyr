@@ -37,6 +37,7 @@ import com.worxbend.zephyr.domain.withInstalledCandidates
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 
 sealed interface ZephyrRoute {
@@ -162,6 +163,7 @@ internal fun buildHydratedReadyState(
     storageInventoryGeneration: Long,
     transactionPreviewGeneration: Long,
     fallbackError: String?,
+    pendingCompletedEntry: OperationJournalEntry? = null,
 ): ZephyrUiState.Ready {
     val operationJournal = operationState.entries
     val ledgerFailure = operationState.ledgerFailure
@@ -212,7 +214,10 @@ internal fun buildHydratedReadyState(
             storageInventoryGeneration = storageInventoryGeneration,
             transactionPreviewGeneration = transactionPreviewGeneration,
         )
-    return operationJournal.firstOrNull()?.let(ready::withBatchProgress) ?: ready
+    val withProgress = operationJournal.firstOrNull()?.let(ready::withBatchProgress) ?: ready
+    return pendingCompletedEntry?.let { entry ->
+        withProgress.withCompletedOperationReceipt(entry = entry, ledgerFailure = ledgerFailure)
+    } ?: withProgress
 }
 
 internal sealed interface DetailLoadTrigger {
@@ -390,6 +395,88 @@ internal fun ZephyrUiState.Ready.withOperationReceiptStatus(entry: OperationJour
             this
         }
     }
+
+internal fun ZephyrUiState.Ready.withCompletedOperationReceipt(
+    entry: OperationJournalEntry,
+    ledgerFailure: String? = operationLedgerError,
+): ZephyrUiState.Ready {
+    val activeLedgerFailure = (ledgerFailure ?: operationLedgerError)?.takeIf(String::isNotBlank)
+    val existingWithoutLedger =
+        when {
+            errorMessage.isNullOrBlank() -> {
+                null
+            }
+
+            activeLedgerFailure != null && errorMessage == activeLedgerFailure -> {
+                null
+            }
+
+            activeLedgerFailure != null && errorMessage.startsWith("$activeLedgerFailure ") -> {
+                errorMessage.removePrefix("$activeLedgerFailure ").takeIf(String::isNotBlank)
+            }
+
+            else -> {
+                errorMessage.takeIf(String::isNotBlank)
+            }
+        }
+    val entryError = operationErrorMessage(entry)?.takeIf(String::isNotBlank)
+    val mergedError =
+        listOfNotNull(
+            activeLedgerFailure,
+            existingWithoutLedger,
+            entryError?.takeUnless { it == activeLedgerFailure || it == existingWithoutLedger },
+        ).takeIf { it.isNotEmpty() }?.joinToString(" ")
+    return withOperationReceiptStatus(entry)
+        .withBatchProgress(entry)
+        .copy(
+            lastOutcome = entry.outcome.orEmpty(),
+            errorMessage = mergedError,
+        )
+}
+
+internal class GenerationLease {
+    private data class LeaseState(
+        val generation: Long = 0L,
+        val token: Long? = null,
+    )
+
+    private val state = MutableStateFlow(LeaseState())
+    private val nextToken = MutableStateFlow(1L)
+
+    fun claim(
+        generation: Long,
+        token: Long = nextToken.getAndUpdate { it + 1L },
+    ): Long? {
+        while (true) {
+            val current = state.value
+            if (generation < current.generation) return null
+            if (generation == current.generation && current.token != null) return null
+            if (state.compareAndSet(current, LeaseState(generation, token))) return token
+        }
+    }
+
+    fun isActive(
+        generation: Long,
+        token: Long,
+    ): Boolean = state.value == LeaseState(generation, token)
+
+    fun isIdleAt(generation: Long): Boolean = state.value == LeaseState(generation, null)
+
+    fun release(
+        generation: Long,
+        token: Long,
+    ): Boolean = state.compareAndSet(LeaseState(generation, token), LeaseState(generation, null))
+
+    fun cancelUpTo(generation: Long) {
+        state.update { current ->
+            if (current.generation <= generation) {
+                LeaseState(generation = generation, token = null)
+            } else {
+                current
+            }
+        }
+    }
+}
 
 internal fun ZephyrUiState.Ready.withBatchProgress(entry: OperationJournalEntry): ZephyrUiState.Ready {
     val stepsByIndex = entry.steps.associateBy(OperationStep::index)

@@ -36,6 +36,11 @@ data class VersionStorage(
     val isProtected: Boolean,
     val remoteAvailability: RemoteAvailability,
 ) {
+    init {
+        require(isValidSdkmanCandidateName(candidate)) { "Invalid SDKMAN candidate name." }
+        require(isValidSdkmanVersion(version)) { "Invalid SDKMAN version identifier." }
+    }
+
     val bytes: Long?
         get() =
             when (measurement) {
@@ -110,7 +115,8 @@ data class StorageInventory(
                 )
             }.sortedWith(
                 compareByDescending<CandidateStorage> { it.total.knownBytes }
-                    .thenBy { it.displayName.lowercase() },
+                    .thenBy { it.displayName.lowercase() }
+                    .thenBy(CandidateStorage::candidate),
             )
 
     companion object {
@@ -122,6 +128,7 @@ val storageSizeComparator: Comparator<VersionStorage> =
     compareByDescending<VersionStorage> { it.bytes != null }
         .thenByDescending { it.bytes ?: 0L }
         .thenBy { it.candidateDisplayName.lowercase() }
+        .thenBy(VersionStorage::candidate)
         .thenBy { it.version }
 
 fun List<VersionStorage>.storageTotal(): StorageTotal {

@@ -18,6 +18,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
@@ -86,6 +87,8 @@ import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.SnapshotRestoreProgress
 import com.worxbend.zephyr.settings.AppSettings
+import com.worxbend.zephyr.settings.MAX_NAVIGATION_WIDTH_DP
+import com.worxbend.zephyr.settings.MIN_NAVIGATION_WIDTH_DP
 import com.worxbend.zephyr.settings.TextScale
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
@@ -1741,7 +1744,7 @@ class ZephyrShellUiTest {
 
                 onNodeWithContentDescription("More actions").performClick()
                 waitForIdle()
-                onNodeWithText("Check SDKMAN update", substring = true).performClick()
+                onNodeWithText("Verify SDKMAN & sync", substring = true).performClick()
                 waitForIdle()
                 onNodeWithContentDescription("Close navigation").assertDoesNotExist()
                 onNodeWithText("Typed command plan").assertExists()
@@ -1826,6 +1829,346 @@ class ZephyrShellUiTest {
             waitForIdle()
             assertEquals(SearchOverlayMode.GlobalSearch, mode)
             onNode(hasSetTextAction()).assertIsFocused()
+        }
+
+    @Test
+    fun zephyrActionHandlerEnforcesActionContractV1EndToEnd() {
+        val recordedCalls = CopyOnWriteArrayList<String>()
+        val gradle =
+            Candidate(
+                name = "gradle",
+                displayName = "Gradle",
+                kind = CandidateKind.Sdk,
+                installedVersions = listOf(CandidateVersion("9.0", true, true, RemoteAvailability.Available)),
+                defaultVersion = "9.0",
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+        val repository =
+            repositoryCalls.repository { method, args ->
+                recordedCalls += method
+                when (method) {
+                    "detect" -> {
+                        SdkmanStatus(true, "memory-home")
+                    }
+
+                    "cliVersion" -> {
+                        "5.18.2"
+                    }
+
+                    "installedCandidates" -> {
+                        listOf(gradle)
+                    }
+
+                    "cachedCatalog" -> {
+                        null
+                    }
+
+                    "catalog" -> {
+                        if (args.firstOrNull() == true) {
+                            repositoryCalls.reject("catalog(refreshMetadata=true)")
+                        }
+                        emptyList<Any>()
+                    }
+
+                    "checkConnectivity" -> {
+                        ConnectivityStatus.from(
+                            ConnectivityDiagnostic(
+                                route = ConnectivityRouteKind.Direct,
+                                checkedAtEpochMillis = 1_000L,
+                                latencyMillis = 12L,
+                                outcome = ConnectivityOutcome.Online,
+                            ),
+                        )
+                    }
+
+                    "mergedCandidate" -> {
+                        gradle
+                    }
+
+                    "integrityChecks" -> {
+                        emptyList<Any>()
+                    }
+
+                    "protectedVersions" -> {
+                        emptySet<Any>()
+                    }
+
+                    "estimateDiskImpact" -> {
+                        DiskImpactEstimate(DiskImpactKind.None, null, null, EstimateConfidence.Exact, "No disk change")
+                    }
+
+                    else -> {
+                        repositoryCalls.reject(method)
+                    }
+                }
+            }
+        val viewModel = ZephyrViewModel(repository, UnconfinedTestDispatcher())
+        try {
+            val handler = zephyrActionHandler(viewModel)
+            recordedCalls.clear()
+
+            assertTrue(handler.handle(ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED)))
+            assertTrue("installedCandidates" in recordedCalls)
+            assertNull((viewModel.state.value as ZephyrUiState.Ready).pendingTransaction)
+            recordedCalls.clear()
+
+            assertTrue(handler.handle(ZephyrActionRequest(ZephyrActionIds.SCAN_LOCAL_ONLY)))
+            assertTrue("mergedCandidate" in recordedCalls)
+            assertNotNull((viewModel.state.value as ZephyrUiState.Ready).localOnlyScanProgress)
+            assertNull((viewModel.state.value as ZephyrUiState.Ready).pendingTransaction)
+            recordedCalls.clear()
+
+            assertTrue(handler.handle(ZephyrActionRequest(ZephyrActionIds.REFRESH_CONNECTIVITY)))
+            assertTrue("checkConnectivity" in recordedCalls)
+            assertNull((viewModel.state.value as ZephyrUiState.Ready).pendingTransaction)
+            recordedCalls.clear()
+
+            assertTrue(handler.handle(ZephyrActionRequest(ZephyrActionIds.RUN_DIAGNOSTICS)))
+            assertTrue("checkConnectivity" in recordedCalls)
+            assertNull((viewModel.state.value as ZephyrUiState.Ready).pendingTransaction)
+            recordedCalls.clear()
+
+            val allowedPreviewReads = setOf("checkConnectivity", "estimateDiskImpact")
+            assertTrue(handler.handle(ZephyrActionRequest(ZephyrActionIds.REFRESH_METADATA)))
+            assertEquals(
+                SdkmanTransaction.RefreshMetadata,
+                (viewModel.state.value as ZephyrUiState.Ready).pendingTransaction,
+            )
+            assertTrue(recordedCalls.all { it in allowedPreviewReads }, "Review action must not mutate repository: $recordedCalls")
+            viewModel.dismissTransaction()
+            recordedCalls.clear()
+
+            assertTrue(handler.handle(ZephyrActionRequest(ZephyrActionIds.CHECK_SDKMAN_UPDATES)))
+            assertEquals(
+                SdkmanTransaction.SelfUpdate,
+                (viewModel.state.value as ZephyrUiState.Ready).pendingTransaction,
+            )
+            assertTrue(recordedCalls.all { it in allowedPreviewReads }, "Review action must not mutate repository: $recordedCalls")
+            viewModel.dismissTransaction()
+            recordedCalls.clear()
+
+            val malformedRequests =
+                listOf(
+                    ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED, contractVersion = 0),
+                    ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED, contractVersion = 2),
+                    ZephyrActionRequest(ZephyrActionIds.REFRESH_METADATA, parameters = mapOf("force" to "true")),
+                    ZephyrActionRequest("${ZephyrActionIds.REFRESH_INSTALLED}\n"),
+                    ZephyrActionRequest(ZephyrActionIds.SCAN_LOCAL_ONLY, parameters = mapOf("k" to "bad\u0000value")),
+                    ZephyrActionRequest("a".repeat(129)),
+                    ZephyrActionRequest("zephyr.unknown.action"),
+                )
+            malformedRequests.forEach { request ->
+                assertFalse(handler.handle(request), "Expected malformed request to be rejected: $request")
+            }
+            assertEquals(emptyList(), recordedCalls.toList(), "Rejected requests must trigger zero repository calls")
+            assertNull((viewModel.state.value as ZephyrUiState.Ready).pendingTransaction)
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @Test
+    fun pendingTransactionDismissesGlobalSearchBlocksReopeningAndRestoresShellFocus() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val viewModel =
+                readyViewModel(
+                    connectivityStatus =
+                        ConnectivityStatus.from(
+                            ConnectivityDiagnostic(
+                                route = ConnectivityRouteKind.Direct,
+                                checkedAtEpochMillis = 1_000L,
+                                latencyMillis = 12L,
+                                outcome = ConnectivityOutcome.Online,
+                            ),
+                        ),
+                )
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+
+                runOnIdle { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertDoesNotExist()
+                onNodeWithText("Typed command plan").assertExists()
+
+                onAllNodes(isRoot())[0].performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertDoesNotExist()
+                onNodeWithText("Typed command plan").assertExists()
+
+                onNodeWithText("Cancel").performClick()
+                waitForIdle()
+                onNodeWithText("Typed command plan").assertDoesNotExist()
+                onNodeWithText("Search Zephyr").assertDoesNotExist()
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        pressKey(Key.K)
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Search Zephyr").assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun selfUpdateTransactionPreviewOmitsCopyCommandButton() =
+        runDesktopComposeUiTest(width = 900, height = 700) {
+            val ports = MemoryRouteServices()
+            var transaction by mutableStateOf<SdkmanTransaction>(SdkmanTransaction.SelfUpdate)
+            setContent {
+                CompositionLocalProvider(LocalAppServices provides ports.services) {
+                    ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                        TransactionPreviewDialog(
+                            transaction = transaction,
+                            onConfirm = {},
+                            onDismiss = {},
+                        )
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText("Copy command").assertDoesNotExist()
+
+            runOnIdle { transaction = SdkmanTransaction.SetDefault("gradle", "8.14") }
+            waitForIdle()
+            onNodeWithText("Copy command").assertExists()
+        }
+
+    @Test
+    fun navigationWidthIsClampedFromSettingsOnInitialRender() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val viewModel = idleViewModel()
+            val ports = MemoryRouteServices()
+            var settings by mutableStateOf(AppSettings(navigationWidthDp = 9_999))
+            var density = 1f
+            try {
+                setContent {
+                    density = LocalDensity.current.density
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = memoryReady().copy(route = ZephyrRoute.About),
+                                viewModel = viewModel,
+                                settings = settings,
+                                onSettingsChange = { transform -> settings = transform(settings) },
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+                val clampedMaxDp =
+                    onNodeWithContentDescription("Resize navigation sidebar")
+                        .fetchSemanticsNode()
+                        .boundsInRoot
+                        .left / density
+                assertEquals(MAX_NAVIGATION_WIDTH_DP.toFloat(), clampedMaxDp, 1.5f)
+
+                runOnIdle { settings = AppSettings(navigationWidthDp = 40) }
+                waitForIdle()
+                val clampedMinDp =
+                    onNodeWithContentDescription("Resize navigation sidebar")
+                        .fetchSemanticsNode()
+                        .boundsInRoot
+                        .left / density
+                assertEquals(MIN_NAVIGATION_WIDTH_DP.toFloat(), clampedMinDp, 1.5f)
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun narrowDrawerDismissesOnNonModalOverflowActions() =
+        runDesktopComposeUiTest(width = 500, height = 800) {
+            val viewModel =
+                readyViewModel(
+                    connectivityStatus =
+                        ConnectivityStatus.from(
+                            ConnectivityDiagnostic(
+                                route = ConnectivityRouteKind.Direct,
+                                checkedAtEpochMillis = 1_000L,
+                                latencyMillis = 12L,
+                                outcome = ConnectivityOutcome.Online,
+                            ),
+                        ),
+                )
+            val ports = MemoryRouteServices()
+            var themeToggles = 0
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = { themeToggles++ },
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                val overflowActions =
+                    listOf(
+                        "Use dark theme",
+                        "Refresh installed",
+                        "Network · ",
+                        "Scan local-only versions",
+                    )
+                overflowActions.forEach { label ->
+                    onNodeWithContentDescription("Open navigation").performClick()
+                    waitForIdle()
+                    onNodeWithContentDescription("Close navigation").assertExists()
+
+                    onNodeWithContentDescription("More actions").performClick()
+                    waitForIdle()
+                    onNodeWithText(label, substring = true).performClick()
+                    waitForIdle()
+                    onNodeWithContentDescription("Close navigation").assertDoesNotExist()
+                }
+                assertEquals(1, themeToggles)
+            } finally {
+                viewModel.close()
+            }
         }
 
     private fun readyViewModel(connectivityStatus: ConnectivityStatus = ConnectivityStatus(ConnectivityState.Unknown)): ZephyrViewModel {

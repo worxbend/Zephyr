@@ -102,6 +102,7 @@ internal fun stableCandidateTargets(
                     ?: return@mapNotNull null
             val installedState = installedByName[candidate.name]
             val installed = installedState?.installedVersions.orEmpty()
+            if (installed.isEmpty()) return@mapNotNull null
             val state =
                 when {
                     installedState?.isActiveDefault(target) == true -> StableTargetState.Active

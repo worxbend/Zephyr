@@ -1,6 +1,8 @@
 package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.domain.CommandOutcomeStatus
+import com.worxbend.zephyr.domain.IntegrityCheckId
+import com.worxbend.zephyr.domain.IntegrityStatus
 import kotlinx.coroutines.runBlocking
 import okio.FileSystem
 import okio.Path.Companion.toPath
@@ -13,6 +15,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SdkmanFilesystemSafetyTest {
@@ -425,4 +429,162 @@ class SdkmanFilesystemSafetyTest {
             SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
         }
     }
+
+    @Test
+    fun uninstallVersionValidatesStageBeforeUnlinkingCurrentAndRollsBackOnMoveFailure() {
+        val root = sdkmanTestDirectory("sdkman-uninstall-rollback-")
+        try {
+            val home = root.resolve("sdkman")
+            val outside = root.resolve("outside")
+            Files.createDirectories(outside)
+            val manager = SdkmanFilesystemManager()
+            manager.bootstrapStandaloneHome(home, SdkmanPlatform.LinuxX64)
+
+            val candidateDir = home.resolve("candidates/gradle")
+            val versionDir = candidateDir.resolve("8.0")
+            Files.createDirectories(versionDir)
+            val currentLink = candidateDir.resolve("current")
+            Files.createSymbolicLink(currentLink, Path.of("8.0"))
+
+            // 1. Unsafe symlink at tmp/stage must fail BEFORE deleting currentLink
+            Files.createSymbolicLink(home.resolve("tmp/stage"), outside)
+            assertFailsWith<IOException> {
+                manager.uninstallVersion(home, "gradle", "8.0", removeCurrentIfPointingToVersion = true)
+            }
+            assertTrue(Files.isSymbolicLink(currentLink))
+            assertEquals(Path.of("8.0"), Files.readSymbolicLink(currentLink))
+            assertTrue(Files.isDirectory(versionDir, LinkOption.NOFOLLOW_LINKS))
+            Files.delete(home.resolve("tmp/stage"))
+
+            // 2. If Files.move fails after unlinking currentLink, currentLink is restored to rawTarget
+            val failingMoveManager =
+                SdkmanFilesystemManager(
+                    moveDirectory = { _, _ -> throw IOException("simulated move failure") },
+                )
+            assertFailsWith<IOException> {
+                failingMoveManager.uninstallVersion(home, "gradle", "8.0", removeCurrentIfPointingToVersion = true)
+            }
+            assertTrue(Files.isSymbolicLink(currentLink))
+            assertEquals(Path.of("8.0"), Files.readSymbolicLink(currentLink))
+            assertTrue(Files.isDirectory(versionDir, LinkOption.NOFOLLOW_LINKS))
+
+            // 3. If rollback symlink recreation also fails, rollback error is attached via addSuppressed
+            val rollbackFailingManager =
+                SdkmanFilesystemManager(
+                    moveDirectory = { _, _ ->
+                        // Occupy currentLink path so rollback createSymbolicLink throws FileAlreadyExistsException
+                        Files.writeString(currentLink, "blocking-entry")
+                        throw IOException("simulated move failure with blocked rollback")
+                    },
+                )
+            val thrown =
+                assertFailsWith<IOException> {
+                    rollbackFailingManager.uninstallVersion(home, "gradle", "8.0", removeCurrentIfPointingToVersion = true)
+                }
+            assertTrue(thrown.suppressed.isNotEmpty(), "Expected rollback error to be attached via addSuppressed")
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
+
+    @Test
+    fun promoteStagedVersionEnforcesStrictStageRootContainment() {
+        val root = sdkmanTestDirectory("sdkman-promote-stage-root-")
+        try {
+            val manager = SdkmanFilesystemManager()
+            val home = root.resolve("sdkman")
+            manager.bootstrapStandaloneHome(home, SdkmanPlatform.LinuxX64)
+
+            val outOfStageInHome = home.resolve("var/not-staged")
+            Files.createDirectories(outOfStageInHome)
+            val tmpOther = home.resolve("tmp/other-dir")
+            Files.createDirectories(tmpOther)
+
+            // Reject before tmp/stage even exists
+            assertFailsWith<IOException> {
+                manager.promoteStagedVersion(home, "gradle", "8.0", outOfStageInHome)
+            }
+
+            // Create tmp/stage and reject stageRoot itself and directories outside tmp/stage
+            val stageOpDir = manager.createOperationStagingDir(home, "valid-op")
+            val stageRoot = home.resolve("tmp/stage")
+            assertFailsWith<IOException> {
+                manager.promoteStagedVersion(home, "gradle", "8.0", stageRoot)
+            }
+            assertFailsWith<IOException> {
+                manager.promoteStagedVersion(home, "gradle", "8.0", outOfStageInHome)
+            }
+            assertFailsWith<IOException> {
+                manager.promoteStagedVersion(home, "gradle", "8.0", tmpOther)
+            }
+
+            // Valid directory strictly inside tmp/stage succeeds
+            val stagedPayload = stageOpDir.resolve("extract/gradle-8.0")
+            Files.createDirectories(stagedPayload.resolve("bin"))
+            Files.writeString(stagedPayload.resolve("bin/gradle"), "#!/bin/sh\n")
+            manager.promoteStagedVersion(home, "gradle", "8.0", stagedPayload)
+            assertTrue(Files.isRegularFile(home.resolve("candidates/gradle/8.0/bin/gradle"), LinkOption.NOFOLLOW_LINKS))
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
+
+    @Test
+    fun validateDetectAndIntegrityConsistentlyRejectUnsafeInitScriptAndNestedCoreDirs() =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-core-layout-parity-")
+            try {
+                val outside = root.resolve("outside")
+                Files.createDirectories(outside)
+
+                // 1. Directory at bin/sdkman-init.sh rejected by validateNativeSdkmanHome, detect, and integrityChecks
+                val dirInitHome = root.resolve("dir-init")
+                Files.createDirectories(dirInitHome.resolve("candidates"))
+                Files.createDirectories(dirInitHome.resolve("bin/sdkman-init.sh"))
+                assertNotNull(validateNativeSdkmanHome(dirInitHome))
+                val dirInitRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { dirInitHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                    )
+                assertFalse(dirInitRepo.detect().isInstalled)
+                val dirInitChecks = dirInitRepo.integrityChecks().associateBy { it.id }
+                assertEquals(IntegrityStatus.Failed, dirInitChecks[IntegrityCheckId.RequiredScripts]?.status)
+
+                // Regular non-symlink bin/sdkman-init.sh is accepted
+                Files.delete(dirInitHome.resolve("bin/sdkman-init.sh"))
+                Files.writeString(dirInitHome.resolve("bin/sdkman-init.sh"), "# sdkman init\n")
+                assertNull(validateNativeSdkmanHome(dirInitHome))
+                assertTrue(dirInitRepo.detect().isInstalled)
+                val okChecks = dirInitRepo.integrityChecks().associateBy { it.id }
+                assertEquals(IntegrityStatus.Passed, okChecks[IntegrityCheckId.RequiredScripts]?.status)
+
+                // 2. Symlinked tmp/stage and var/metadata rejected across all three validators
+                for (nestedRel in listOf("tmp/stage", "var/metadata")) {
+                    val badHome = root.resolve("bad-${nestedRel.replace('/', '-')}")
+                    Files.createDirectories(badHome.resolve("candidates"))
+                    val target = badHome.resolve(nestedRel)
+                    Files.createDirectories(target.parent)
+                    Files.createSymbolicLink(target, outside)
+
+                    assertNotNull(validateNativeSdkmanHome(badHome), "Expected validateNativeSdkmanHome to reject symlinked $nestedRel")
+                    val repo =
+                        JvmSdkmanRepository(
+                            fileSystem = FileSystem.SYSTEM,
+                            sdkmanHomeResolver = { badHome.toString().toPath() },
+                            apiClient = FailingSdkmanApiClient(),
+                        )
+                    assertFalse(repo.detect().isInstalled, "Expected detect() to reject symlinked $nestedRel")
+                    val checks = repo.integrityChecks().associateBy { it.id }
+                    assertEquals(
+                        IntegrityStatus.Failed,
+                        checks[IntegrityCheckId.RequiredScripts]?.status,
+                        "Expected integrityChecks() to fail for symlinked $nestedRel",
+                    )
+                }
+            } finally {
+                SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+            }
+        }
 }

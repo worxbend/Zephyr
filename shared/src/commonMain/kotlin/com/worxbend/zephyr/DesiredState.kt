@@ -5,10 +5,24 @@ import com.worxbend.zephyr.data.toDesiredCandidatesOrNull
 import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.DesiredStateSourceKind
 import com.worxbend.zephyr.domain.DesiredToolchainState
-import com.worxbend.zephyr.domain.containsControlCharacters
-import com.worxbend.zephyr.domain.isControlCharacter
+import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.settings.ToolchainProfile
 import com.worxbend.zephyr.settings.hasValidUniqueToolchainTargets
+import com.worxbend.zephyr.settings.isValid
+
+internal fun List<InstallTarget>.toDesiredCandidateStatesOrNull(): List<DesiredCandidateState>? {
+    if (!hasValidUniqueToolchainTargets()) {
+        return null
+    }
+    return sortedBy(InstallTarget::candidate)
+        .map { target ->
+            DesiredCandidateState(
+                candidate = target.candidate,
+                defaultVersion = target.version,
+                installedVersions = listOf(target.version),
+            )
+        }
+}
 
 internal fun desiredStateFromProfile(profile: ToolchainProfile): DesiredToolchainState =
     requireNotNull(desiredStateFromProfileOrNull(profile)) {
@@ -16,23 +30,13 @@ internal fun desiredStateFromProfile(profile: ToolchainProfile): DesiredToolchai
     }
 
 internal fun desiredStateFromProfileOrNull(profile: ToolchainProfile): DesiredToolchainState? {
-    val sourceLabel = profile.name.normalizedDesiredSourceLabelOrNull() ?: return null
-    if (!profile.targets.hasValidUniqueToolchainTargets()) {
+    if (!profile.isValid) {
         return null
     }
-    val candidates =
-        profile.targets
-            .sortedBy { it.candidate }
-            .map { target ->
-                DesiredCandidateState(
-                    candidate = target.candidate,
-                    defaultVersion = target.version,
-                    installedVersions = listOf(target.version),
-                )
-            }
+    val candidates = profile.targets.toDesiredCandidateStatesOrNull() ?: return null
     return DesiredToolchainState(
         sourceKind = DesiredStateSourceKind.Profile,
-        sourceLabel = sourceLabel,
+        sourceLabel = profile.name,
         candidates = candidates,
     )
 }
@@ -49,23 +53,4 @@ internal fun desiredStateFromSnapshotOrNull(snapshot: EnvironmentSnapshot): Desi
         sourceLabel = "Snapshot ${snapshot.capturedAtEpochMillis}",
         candidates = candidates,
     )
-}
-
-private const val MAX_DESIRED_SOURCE_LABEL_LENGTH = 80
-
-private fun String.normalizedDesiredSourceLabelOrNull(): String? {
-    val trimmed = trim()
-    val sanitized =
-        if (trimmed.containsControlCharacters()) {
-            trimmed
-                .map { if (it.isControlCharacter()) ' ' else it }
-                .joinToString("")
-                .trim()
-        } else {
-            trimmed
-        }
-    return sanitized
-        .take(MAX_DESIRED_SOURCE_LABEL_LENGTH)
-        .trim()
-        .ifBlank { null }
 }

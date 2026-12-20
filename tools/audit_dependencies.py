@@ -12,19 +12,29 @@ import http.client
 import json
 from pathlib import Path
 import sys
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 OSV_QUERY_URL = "https://api.osv.dev/v1/querybatch"
 MAX_RESPONSE_BYTES = 10 * 1_024 * 1_024
 
 
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError(f"OSV request rejected unexpected HTTP redirect ({code})")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise ValueError(f"OSV request rejected unexpected HTTP redirect ({code})")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def read_inventory(content: str) -> list[dict]:
     scopes: dict[tuple[str, str], set[str]] = {}
     for line in content.splitlines():
         fields = line.split("\t")
-        if len(fields) != 4 or any(not field.strip() for field in fields):
-            raise ValueError("Expected four non-empty Gradle inventory fields")
+        if len(fields) != 4 or any(not field.strip() or field != field.strip() for field in fields):
+            raise ValueError("Expected four trimmed non-empty Gradle inventory fields")
         group, artifact, version, scope = fields
         scopes.setdefault((f"{group}:{artifact}", version), set()).add(scope)
     if not scopes:
@@ -36,7 +46,11 @@ def read_inventory(content: str) -> list[dict]:
 def request_json(payload: dict) -> dict:
     request = Request(OSV_QUERY_URL, data=json.dumps(payload).encode("utf-8"),
                       headers={"Content-Type": "application/json", "User-Agent": "Zephyr-dependency-review"})
-    with urlopen(request, timeout=30) as response:
+    opener = build_opener(_NoRedirectHandler())
+    with opener.open(request, timeout=30) as response:
+        status = getattr(response, "status", None)
+        if status != 200:
+            raise ValueError(f"OSV returned unexpected HTTP status: {status}")
         body = response.read(MAX_RESPONSE_BYTES + 1)
     if len(body) > MAX_RESPONSE_BYTES:
         raise ValueError("OSV response exceeds the safety limit")
@@ -54,6 +68,8 @@ def audit(packages: list[dict], query=request_json) -> dict:
                                        "version": item["version"]} for item in batch]})
         if not isinstance(response, dict):
             raise ValueError("OSV response must be an object")
+        if set(response) - {"results"}:
+            raise ValueError("OSV returned unsupported top-level response fields")
         results = response.get("results")
         if not isinstance(results, list) or len(results) != len(batch):
             raise ValueError("OSV returned an incomplete batch")

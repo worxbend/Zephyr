@@ -2,8 +2,10 @@ package com.worxbend.zephyr.storage
 
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runInterruptible
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.channels.ClosedByInterruptException
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.FileAlreadyExistsException
@@ -33,17 +35,18 @@ internal class AtomicDocumentStore(
     fun read(): String? {
         val normalizedDestination = destination.toAbsolutePath().normalize()
         val directory = requireNotNull(normalizedDestination.parent) { "Document path has no parent directory." }
-        validateParentDirectoryForRead(directory)
+        val resolvedDirectory = resolveValidatedParentDirectory(directory, create = false) ?: return null
+        val resolvedDestination = resolvedDirectory.resolve(normalizedDestination.fileName)
         val attributes =
             try {
-                Files.readAttributes(normalizedDestination, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                Files.readAttributes(resolvedDestination, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             } catch (_: NoSuchFileException) {
                 return null
             }
         check(attributes.isRegularFile && !attributes.isSymbolicLink) { "Document is not a regular file." }
         check(attributes.size() <= MAX_DOCUMENT_BYTES) { "Document is too large." }
         // Open without following the leaf even if it changes after the attribute check.
-        FileChannel.open(normalizedDestination, StandardOpenOption.READ, NOFOLLOW_LINKS).use { channel ->
+        FileChannel.open(resolvedDestination, StandardOpenOption.READ, NOFOLLOW_LINKS).use { channel ->
             check(channel.size() <= MAX_DOCUMENT_BYTES) { "Document is too large." }
             return readBoundedUtf8(channel, MAX_DOCUMENT_BYTES)
         }
@@ -83,16 +86,15 @@ private fun findNearestExistingPath(directory: Path): NearestExistingPath {
     return NearestExistingPath(current, missing.toList())
 }
 
-private fun validateParentDirectoryForRead(directory: Path) {
-    if (Files.exists(directory, NOFOLLOW_LINKS)) {
-        check(!Files.isSymbolicLink(directory)) { "Document directory is a symbolic link." }
-        return
+internal suspend fun <T> runInterruptibleStorageIo(block: () -> T): T =
+    runInterruptible {
+        try {
+            block()
+        } catch (failure: ClosedByInterruptException) {
+            Thread.interrupted()
+            throw CancellationException("Storage I/O was interrupted.", failure)
+        }
     }
-    val nearestExisting = findNearestExistingPath(directory).existing
-    if (nearestExisting != null) {
-        check(!Files.isSymbolicLink(nearestExisting)) { "Document directory is a symbolic link." }
-    }
-}
 
 internal fun prepareParentDirectory(
     directory: Path,
@@ -124,10 +126,13 @@ internal fun resolveValidatedParentDirectory(
         }
         return directory.toRealPath()
     }
-    if (!create) return null
-
     val (nearestExisting, missingComponents) = findNearestExistingPath(directory)
-    val anchor = nearestExisting ?: fail("Document parent directory root does not exist.")
+    val anchor =
+        nearestExisting ?: if (create) {
+            fail("Document parent directory root does not exist.")
+        } else {
+            return null
+        }
     if (Files.isSymbolicLink(anchor)) {
         fail("Document directory is a symbolic link.")
     }
@@ -135,8 +140,9 @@ internal fun resolveValidatedParentDirectory(
         fail("Document directory is not a directory.")
     }
     if (missingComponents.isEmpty()) {
-        return directory.toRealPath()
+        return anchor.toRealPath()
     }
+    if (!create) return null
     var current = anchor.toRealPath()
     if (!Files.isDirectory(current, NOFOLLOW_LINKS)) {
         fail("Document directory is not a directory.")

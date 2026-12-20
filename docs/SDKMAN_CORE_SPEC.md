@@ -81,7 +81,7 @@ Resolution precedence:
 Grounded in `sdkman-state` specs `020` and `022`, `sdkman-candidates/ValidationController`,
 and live catalog data (e.g. `25.0.5.1+2-tem`, `26.0.2.0+11.1-amzn`, `11.0.33.0-fx+10-zulu`, `swan-lake-p3`):
 - Candidate IDs: `[a-z0-9][a-z0-9-]*`, max 128 chars.
-- Version identifiers: `[A-Za-z0-9][A-Za-z0-9._+-]*`, max 256 chars, case-insensitively excluding `"current"`, rejecting any path separator (`/`, `\`), `..` segments, or control characters.
+- Version identifiers: `[A-Za-z0-9][A-Za-z0-9._+-]*`, max 256 chars, case-insensitively excluding `"current"`, rejecting any path separator (`/`, `\`), `..` segments, trailing `.` characters, or control characters.
 - Note on non-numeric versions: some candidates publish symbolic or alphanumeric version identifiers (e.g. `swan-lake-p3`, `latest`, `head`). Version validation and list parsing must not artificially drop valid upstream identifiers solely for lacking a digit while still rejecting table chrome, separators, and unsafe tokens.
 - For `java`, the vendor suffix is the substring after the **last** `-` (e.g. `25.0.5.1+2-tem` → version `25.0.5.1+2`, vendor `tem`). For all other candidates, `-` is part of the version string itself.
 
@@ -203,8 +203,13 @@ $SDKMAN_DIR/
      libraries) from tar headers and zip external file attributes (falling back
      to ensuring files under `bin/` are executable when an archive omits POSIX
      mode bits).
-6. **Native Hook Normalization:** Apply Section 3 layout normalization inside
-   `$SDKMAN_DIR/tmp/stage/<op-id>/normalized`.
+6. **Native Hook Normalization:** Apply Section 3 layout normalization in place
+   inside the per-operation extract root `$SDKMAN_DIR/tmp/stage/<op-id>/extract`
+   (`SdkmanHookNormalizer.normalize`), resolving the normalized candidate root
+   directory (unwrapping a single top-level directory, macOS `.jdk/Contents/Home`,
+   or JMC layout + `bin/jmc` relative symlink) and verifying strict non-symlink
+   path containment, non-emptiness, and full symlink-tree containment within
+   that root before promotion.
 7. **Atomic Promotion:** Ensure `$SDKMAN_DIR/candidates/<candidate>` exists
    (verified safe directory), move the normalized directory atomically (same
    filesystem under `$SDKMAN_DIR`) to `$SDKMAN_DIR/candidates/<candidate>/<version>`.

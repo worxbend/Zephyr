@@ -2,6 +2,7 @@ package com.worxbend.zephyr.domain
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class DesiredToolchainStateTest {
@@ -188,6 +189,44 @@ class DesiredToolchainStateTest {
             drift.extraInstalledVersions,
         )
         assertEquals(listOf(InstallTarget("java", "17-tem")), drift.localOnlyDesiredVersions)
+    }
+
+    @Test
+    fun enforcesSourceLabelLengthBoundAndControlCharacters() {
+        val candidates = listOf(DesiredCandidateState("java", "21-tem", listOf("21-tem")))
+        val maxLabel = "a".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+
+        val valid =
+            DesiredToolchainState(
+                sourceKind = DesiredStateSourceKind.Profile,
+                sourceLabel = maxLabel,
+                candidates = candidates,
+            )
+        assertEquals(maxLabel, valid.sourceLabel)
+        assertEquals(120, MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+        assertTrue(ZEPHYR_VERSION.isNotBlank())
+
+        assertFailsWith<IllegalArgumentException> {
+            DesiredToolchainState(
+                sourceKind = DesiredStateSourceKind.Profile,
+                sourceLabel = "a".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH + 1),
+                candidates = candidates,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DesiredToolchainState(
+                sourceKind = DesiredStateSourceKind.Profile,
+                sourceLabel = "   ",
+                candidates = candidates,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DesiredToolchainState(
+                sourceKind = DesiredStateSourceKind.Profile,
+                sourceLabel = "Team\nProfile",
+                candidates = candidates,
+            )
+        }
     }
 
     private fun candidate(

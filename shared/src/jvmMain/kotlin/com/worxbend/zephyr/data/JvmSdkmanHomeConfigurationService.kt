@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicReference
 import java.util.prefs.Preferences
 import javax.swing.JFileChooser
 
@@ -28,10 +29,13 @@ internal class JvmSdkmanHomeConfigurationService(
     private val lock: Mutex = Mutex(),
     private val chooseDirectory: () -> Path? = { chooseSdkmanDirectory() },
 ) : DesktopSdkmanHomeConfigurationService {
+    private val committedConfiguredHome = AtomicReference<Path?>(readConfiguredHome())
+    private val startupConfiguredHome: Path? = committedConfiguredHome.get()
+
     override suspend fun configuredPath(): String? =
         withContext(Dispatchers.IO) {
             lock.withLock {
-                configuredHome()?.toString()
+                readConfiguredHome().also(committedConfiguredHome::set)?.toString()
             }
         }
 
@@ -65,6 +69,7 @@ internal class JvmSdkmanHomeConfigurationService(
                     preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
                     throw primaryFailure
                 }
+                committedConfiguredHome.set(selected)
                 invalidateLogRedactor()
                 SdkmanHomeSelectionResult(true, serialized, "Custom SDKMAN home saved. Restart Zephyr to apply it.")
             }
@@ -81,6 +86,7 @@ internal class JvmSdkmanHomeConfigurationService(
                     preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
                     throw primaryFailure
                 }
+                committedConfiguredHome.set(null)
                 invalidateLogRedactor()
                 SdkmanHomeSelectionResult(true, message = "Custom SDKMAN home cleared. Restart Zephyr to use automatic discovery.")
             }
@@ -96,13 +102,16 @@ internal class JvmSdkmanHomeConfigurationService(
         environmentSdkmanDir: String?,
         userHome: String,
     ): Path =
-        configuredHome()
+        committedConfiguredHome.get()
             ?: environmentSdkmanDir
                 ?.takeIf(String::isNotBlank)
                 ?.let(::parseAbsolutePathOrNull)
             ?: Path.of(userHome, ".sdkman")
 
-    private fun configuredHome(): Path? =
+    internal fun sensitiveConfiguredHomes(): List<String> =
+        listOfNotNull(startupConfiguredHome?.toString(), committedConfiguredHome.get()?.toString()).distinct()
+
+    private fun readConfiguredHome(): Path? =
         preferences
             .get(HOME_KEY, "")
             .takeIf(String::isNotBlank)

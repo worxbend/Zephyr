@@ -44,10 +44,11 @@ fun createSdkmanRepository(
 fun createSdkmanRepository(
     proxyEnvironmentProvider: ProxyEnvironmentProvider,
     sdkmanHomePathResolver: SdkmanHomePathResolver,
-): SdkmanRepository =
-    JvmSdkmanRepository(
+): SdkmanRepository {
+    val pinnedHome = sdkmanHomePathResolver.resolveHome().toString().toPath()
+    return JvmSdkmanRepository(
         fileSystem = FileSystem.SYSTEM,
-        sdkmanHomeResolver = { sdkmanHomePathResolver.resolveHome().toString().toPath() },
+        sdkmanHomeResolver = { pinnedHome },
         protectedVersionStore = PreferencesProtectedVersionStore(),
         candidateCacheStore = JvmCandidateMetadataCacheStore(),
         apiClient =
@@ -55,27 +56,28 @@ fun createSdkmanRepository(
                 proxyEnvironmentProvider = proxyEnvironmentProvider,
             ),
     )
+}
 
 fun createOperationJournalExporter(sdkmanHomePathResolver: SdkmanHomePathResolver): OperationJournalExporter =
     JvmOperationJournalExporter(
-        sensitivePaths = { defaultSensitiveExportPaths(sdkmanHomePathResolver) },
+        sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver),
     )
 
 fun createDiagnosticsExporter(sdkmanHomePathResolver: SdkmanHomePathResolver): DiagnosticsExporter =
     JvmDiagnosticsExporter(
-        sensitivePaths = { defaultSensitiveExportPaths(sdkmanHomePathResolver) },
+        sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver),
     )
 
 fun createOperationStore(sdkmanHomePathResolver: SdkmanHomePathResolver): OperationStore =
     JvmOperationStore(
-        sensitivePaths = { defaultSensitiveExportPaths(sdkmanHomePathResolver) },
+        sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver),
     )
 
 fun createActivityStore(sdkmanHomePathResolver: SdkmanHomePathResolver): ActivityStore =
     JvmActivityStore(
-        sensitivePaths = { defaultSensitiveExportPaths(sdkmanHomePathResolver) },
+        sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver),
     )
 
 fun configureSensitiveLogPaths(sdkmanHomePathResolver: SdkmanHomePathResolver) {
-    registerLogSensitivePathsProvider { defaultSensitiveExportPaths(sdkmanHomePathResolver) }
+    registerLogSensitivePathsProvider(sensitiveExportPathsProvider(sdkmanHomePathResolver))
 }

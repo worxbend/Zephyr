@@ -66,7 +66,12 @@ data class OperationCoordinatorState(
     val ledgerFailure: String? = null,
     /** True once the startup load succeeded, so a save failure can be retried without risking evidence. */
     val ledgerReadable: Boolean = false,
-)
+    val hasUnpersistedChanges: Boolean = false,
+) {
+    /** True when in-memory ledger changes are unpersisted or a retryable save failure is active. */
+    val hasPendingPersistenceRetry: Boolean
+        get() = hasUnpersistedChanges || (ledgerReadable && initialized && ledgerFailure != null)
+}
 
 /**
  * Application lifetime owner of durable reviewed work. Reads never acquire this ownership.
@@ -84,6 +89,10 @@ class OperationCoordinator(
     private val onCompletion: (OperationJournalEntry) -> Unit = {},
     private val receiptTimeoutMillis: Long = 5_000L,
 ) {
+    init {
+        require(receiptTimeoutMillis > 0L) { "Receipt timeout must be positive." }
+    }
+
     constructor(
         repository: SdkmanRepository,
         store: OperationStore,
@@ -108,10 +117,12 @@ class OperationCoordinator(
     private val recovery = OperationRecovery(verifier, clock)
     private val _state = MutableStateFlow(OperationCoordinatorState())
     val state: StateFlow<OperationCoordinatorState> = _state.asStateFlow()
+    val hasPendingPersistenceRetry: Boolean
+        get() = _state.value.hasPendingPersistenceRetry
     private var nextId = 1L
     private var readable = false
     private var externalStepInFlight = false
-    private val unpersistedChanges = MutableStateFlow(false)
+    private val operationLifecycleActive = MutableStateFlow(false)
 
     /** Hydrate once, never replace a live session with a fresh disk snapshot. */
     suspend fun initialize(): OperationCoordinatorState =
@@ -121,7 +132,7 @@ class OperationCoordinator(
                 val loaded = store.load()
                 val reconciled =
                     loaded.map { entry ->
-                        if (entry.status == OperationStatus.Running) recovery.reconcileAfterRestart(entry) else entry
+                        if (entry.needsStartupReconciliation()) recovery.reconcileAfterRestart(entry) else entry
                     }
                 readable = true
                 nextId = (loaded.maxOfOrNull(OperationJournalEntry::id) ?: 0L) + 1L
@@ -164,11 +175,16 @@ class OperationCoordinator(
                 var abortFailure: Throwable? = null
                 try {
                     lifecycle.withLock {
-                        val id = tryAdmitOperation(transaction, admission) ?: return@withLock
+                        operationLifecycleActive.value = true
                         try {
-                            executeAdmittedOperation(id, transaction, admission, onAdmitted)
+                            val id = tryAdmitOperation(transaction, admission) ?: return@withLock
+                            try {
+                                executeAdmittedOperation(id, transaction, admission, onAdmitted)
+                            } finally {
+                                completed = finishAdmittedOperation(id)
+                            }
                         } finally {
-                            completed = finishAdmittedOperation(id)
+                            operationLifecycleActive.value = false
                         }
                     }
                 } catch (failure: Throwable) {
@@ -257,7 +273,7 @@ class OperationCoordinator(
                 current.ledgerFailure ?: "Operation coordinator is not ready."
             }
 
-            unpersistedChanges.value -> {
+            current.hasUnpersistedChanges -> {
                 "Task ledger has unpersisted changes that must be saved before continuing."
             }
 
@@ -279,12 +295,12 @@ class OperationCoordinator(
                 activeStepStatus = activeStepStatusForInterruption(),
             )
         } catch (secondary: Throwable) {
-            unpersistedChanges.value = true
             _state.update {
                 it.copy(
                     ledgerFailure =
                         "Task ledger could not record interrupted task #$id: " +
                             "${secondary.messageOr("storage unavailable")}.",
+                    hasUnpersistedChanges = true,
                 )
             }
             if (secondary !== primary) {
@@ -346,7 +362,7 @@ class OperationCoordinator(
         for ((index, command) in transaction.commands.withIndex()) {
             when (val outcome = executeStep(context, index, command)) {
                 StepOutcome.Continue -> Unit
-                is StepOutcome.InstallFailed -> context = context.withFailedInstall(outcome.target)
+                is StepOutcome.InstallBlocked -> context = context.withBlockedInstall(outcome.target, outcome.status)
                 StepOutcome.LedgerStopped -> return
             }
         }
@@ -357,13 +373,14 @@ class OperationCoordinator(
         index: Int,
         command: PlannedSdkmanCommand,
     ): StepOutcome {
+        currentCoroutineContext().ensureActive()
         val typed = command.toTypedCommand()
-        if (shouldSkipStep(typed, context.failedInstalls)) {
+        skipOutcome(typed, context.blockedInstalls)?.let { reason ->
             return persistStepResult(
                 context = context,
                 index = index,
                 status = OperationStepStatus.Skipped,
-                outcome = "Skipped because the required install did not succeed.",
+                outcome = reason,
             )
         }
         markStepRunning(context.id, index)
@@ -381,18 +398,26 @@ class OperationCoordinator(
         return stepOutcomeAfterExecution(typed, stepStatus)
     }
 
-    private fun shouldSkipStep(
+    private fun skipOutcome(
         command: TypedSdkmanCommand,
-        failedInstalls: Set<CommandTarget>,
-    ): Boolean =
+        blockedInstalls: Map<CommandTarget, OperationStepStatus>,
+    ): String? =
         when (command) {
-            is TypedSdkmanCommand.SetDefault -> CommandTarget(command.candidate, command.version) in failedInstalls
+            is TypedSdkmanCommand.SetDefault -> {
+                when (blockedInstalls[CommandTarget(command.candidate, command.version)]) {
+                    null -> null
+                    OperationStepStatus.Indeterminate -> "Skipped because the required install could not be verified."
+                    else -> "Skipped because the required install did not succeed."
+                }
+            }
 
             is TypedSdkmanCommand.Install,
             is TypedSdkmanCommand.Uninstall,
             TypedSdkmanCommand.UpdateMetadata,
             TypedSdkmanCommand.SelfUpdate,
-            -> false
+            -> {
+                null
+            }
         }
 
     private fun stepOutcomeAfterExecution(
@@ -402,7 +427,7 @@ class OperationCoordinator(
         when (command) {
             is TypedSdkmanCommand.Install -> {
                 if (stepStatus != OperationStepStatus.Succeeded) {
-                    StepOutcome.InstallFailed(CommandTarget(command.candidate, command.version))
+                    StepOutcome.InstallBlocked(CommandTarget(command.candidate, command.version), stepStatus)
                 } else {
                     StepOutcome.Continue
                 }
@@ -443,7 +468,7 @@ class OperationCoordinator(
         replace(nextEntry)
         externalStepInFlight = false
         clockFailure?.let {
-            unpersistedChanges.value = true
+            _state.update { state -> state.copy(hasUnpersistedChanges = true) }
             throw it
         }
         if (persistLedger()) return StepOutcome.Continue
@@ -586,12 +611,11 @@ class OperationCoordinator(
         if (!snapshot.accepting) {
             return OperationReview.Rejected("Operation coordinator is shutting down.")
         }
-        if (snapshot.liveOperationIds.isNotEmpty()) return OperationReview.Busy
+        if (snapshot.liveOperationIds.isNotEmpty() || operationLifecycleActive.value) return OperationReview.Busy
         return lifecycle.withLock {
             if (!_state.value.accepting) {
                 return@withLock OperationReview.Rejected("Operation coordinator is shutting down.")
             }
-            if (_state.value.liveOperationIds.isNotEmpty()) return@withLock OperationReview.Busy
             readinessRejection()?.let { return@withLock OperationReview.Rejected(it) }
             val current =
                 _state.value.entries.firstOrNull { it.id == id }
@@ -615,23 +639,35 @@ class OperationCoordinator(
     /** Retry retained revisions only. An unreadable or uninitialized ledger is never overwritten through this API. */
     suspend fun retryPersistence(): Boolean = lifecycle.withLock { readable && _state.value.initialized && persistSnapshot() }
 
+    /**
+     * Retry persistence only when unpersisted changes or a retryable ledger failure exist.
+     * Returns true immediately without rewriting storage when nothing needs retrying.
+     */
+    suspend fun retryPersistenceIfNeeded(): Boolean {
+        if (!_state.value.hasPendingPersistenceRetry) return true
+        return lifecycle.withLock {
+            if (!_state.value.hasPendingPersistenceRetry) return@withLock true
+            readable && _state.value.initialized && persistSnapshot()
+        }
+    }
+
     private suspend fun persistStartupReconciliation() {
         try {
             persistLedger()
         } catch (cancelled: CancellationException) {
-            unpersistedChanges.value = true
             _state.update {
                 it.copy(
                     ledgerFailure =
                         "Task ledger startup reconciliation was interrupted before being durably saved.",
+                    hasUnpersistedChanges = true,
                 )
             }
             throw cancelled
         } catch (failure: Throwable) {
-            unpersistedChanges.value = true
             _state.update {
                 it.copy(
                     ledgerFailure = "Task ledger startup reconciliation failed due to a fatal error.",
+                    hasUnpersistedChanges = true,
                 )
             }
             throw failure
@@ -639,15 +675,14 @@ class OperationCoordinator(
     }
 
     private suspend fun persistLedger(): Boolean {
-        unpersistedChanges.value = true
+        _state.update { it.copy(hasUnpersistedChanges = true) }
         return persistSnapshot()
     }
 
     private suspend fun persistSnapshot(entries: List<OperationJournalEntry> = _state.value.entries): Boolean =
         try {
             store.save(entries)
-            unpersistedChanges.value = false
-            _state.update { it.copy(ledgerFailure = null) }
+            _state.update { it.copy(ledgerFailure = null, hasUnpersistedChanges = false) }
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -665,9 +700,13 @@ class OperationCoordinator(
         try {
             withTimeout(receiptTimeoutMillis) { persistLedger() }
         } catch (timeout: TimeoutCancellationException) {
-            unpersistedChanges.value = true
             ZephyrLogger.warn("Task ledger receipt persistence timed out.", timeout)
-            _state.update { it.copy(ledgerFailure = "Task ledger receipt persistence timed out.") }
+            _state.update {
+                it.copy(
+                    ledgerFailure = "Task ledger receipt persistence timed out.",
+                    hasUnpersistedChanges = true,
+                )
+            }
             false
         }
 
@@ -680,7 +719,7 @@ class OperationCoordinator(
     /** Returns false on timeout or unacknowledged receipt persistence; callers must surface that failure. */
     suspend fun shutdownAndJoin(timeoutMillis: Long = 10_000L): Boolean {
         close()
-        if (job.isCompleted && !lifecycle.isLocked) return !unpersistedChanges.value
+        if (job.isCompleted && !lifecycle.isLocked) return !_state.value.hasUnpersistedChanges
         if (timeoutMillis <= 0L) return false
         val joined =
             withTimeoutOrNull(timeoutMillis) {
@@ -688,7 +727,7 @@ class OperationCoordinator(
                 lifecycle.withLock {}
                 true
             } ?: false
-        return joined && !unpersistedChanges.value
+        return joined && !_state.value.hasUnpersistedChanges
     }
 
     private data class CommandTarget(
@@ -699,21 +738,28 @@ class OperationCoordinator(
     private data class StepExecutionContext(
         val id: Long,
         val transaction: SdkmanTransaction,
-        val failedInstalls: Set<CommandTarget> = emptySet(),
+        val blockedInstalls: Map<CommandTarget, OperationStepStatus> = emptyMap(),
     ) {
-        fun withFailedInstall(target: CommandTarget): StepExecutionContext = copy(failedInstalls = failedInstalls + target)
+        fun withBlockedInstall(
+            target: CommandTarget,
+            status: OperationStepStatus,
+        ): StepExecutionContext = copy(blockedInstalls = blockedInstalls + (target to status))
     }
 
     private sealed interface StepOutcome {
         data object Continue : StepOutcome
 
-        data class InstallFailed(
+        data class InstallBlocked(
             val target: CommandTarget,
+            val status: OperationStepStatus,
         ) : StepOutcome
 
         data object LedgerStopped : StepOutcome
     }
 }
+
+private fun OperationJournalEntry.needsStartupReconciliation(): Boolean =
+    status == OperationStatus.Running || steps.any { it.status == OperationStepStatus.Running }
 
 private fun Throwable.messageOr(fallback: String): String = message?.takeIf(String::isNotBlank) ?: fallback
 

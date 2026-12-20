@@ -9,8 +9,8 @@ import com.worxbend.zephyr.domain.LocalOnlyScanProgress
 import com.worxbend.zephyr.domain.withInstalledCandidates
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -35,7 +35,7 @@ internal class LocalOnlyAuditCoordinator(
 ) {
     private val localOnlyAudit = LocalOnlyAudit(concurrencyLimit)
     private val localOnlyBaseline = MutableStateFlow<LocalOnlyAuditBaseline?>(null)
-    private val activeLocalOnlyScanToken = MutableStateFlow(LocalOnlyScanLease())
+    private val auditLease = GenerationLease()
     private val localOnlyAuditSlot = GenerationJobSlot()
 
     val currentGeneration: Long
@@ -55,47 +55,69 @@ internal class LocalOnlyAuditCoordinator(
 
     fun cancelAll() {
         val cancelledAuditGeneration = localOnlyAuditSlot.cancel()
-        cancelLocalOnlyScanLeaseUpTo(cancelledAuditGeneration)
+        auditLease.cancelUpTo(cancelledAuditGeneration)
         localOnlyBaseline.value = null
     }
 
     fun cancelUpTo(generation: Long) {
         localOnlyAuditSlot.cancelUpTo(generation)
-        cancelLocalOnlyScanLeaseUpTo(generation)
+        auditLease.cancelUpTo(generation)
         localOnlyBaseline.value = null
     }
 
     private fun scanLocalOnly(mode: LocalOnlyAuditMode) {
         if (!workScope.isActive) return
-        val ready = tryClaimAudit(mode) ?: return
-        val generation = ready.localOnlyAuditGeneration
-        val scanToken = nextBusyToken()
-        if (!claimLocalOnlyScanLease(generation, scanToken)) {
-            state.updateReady { currentReady ->
-                if (currentReady.localOnlyAuditGeneration == generation && currentReady.localOnlyScanInProgress) {
-                    currentReady.copy(localOnlyScanInProgress = false)
+        val requestedGeneration = (state.value as? ZephyrUiState.Ready)?.localOnlyAuditGeneration ?: return
+        var claimedToken: Long? = null
+        var claimedState = false
+        val clearBusy: () -> Unit = {
+            claimedToken?.let { token ->
+                if (claimedState) {
+                    clearScanBusy(requestedGeneration, token)
                 } else {
-                    currentReady
+                    auditLease.release(requestedGeneration, token)
                 }
             }
-            return
         }
-        val job =
+        lateinit var job: Job
+        job =
             workScope.launch(start = CoroutineStart.LAZY) {
-                executeAudit(mode, ready, generation, scanToken)
+                if (localOnlyAuditSlot.currentGeneration > requestedGeneration) return@launch
+                if (!operationMutex.tryLock()) return@launch
+                try {
+                    try {
+                        val scanToken = auditLease.claim(requestedGeneration, nextBusyToken()) ?: return@launch
+                        claimedToken = scanToken
+                        val ready = tryClaimAudit(mode, requestedGeneration, scanToken) ?: return@launch
+                        claimedState = true
+                        if (!localOnlyAuditSlot.installForGeneration(requestedGeneration, job)) {
+                            return@launch
+                        }
+                        executeAudit(mode, ready, requestedGeneration, scanToken)
+                    } finally {
+                        operationMutex.unlock()
+                    }
+                } finally {
+                    clearBusy()
+                }
             }
         job.invokeOnCompletion { cause ->
             if (cause != null) {
-                clearScanBusy(generation, scanToken)
+                clearBusy()
             }
         }
-        if (localOnlyAuditSlot.installForGeneration(generation, job)) {
-            job.start()
-        }
+        job.start()
     }
 
-    private fun tryClaimAudit(mode: LocalOnlyAuditMode): ZephyrUiState.Ready? =
+    private fun tryClaimAudit(
+        mode: LocalOnlyAuditMode,
+        generation: Long,
+        scanToken: Long,
+    ): ZephyrUiState.Ready? =
         state.tryUpdateReady(default = null) { current ->
+            if (current.localOnlyAuditGeneration != generation || !auditLease.isActive(generation, scanToken)) {
+                return@tryUpdateReady current to null
+            }
             val canAdmitMode =
                 when (mode) {
                     LocalOnlyAuditMode.Full -> true
@@ -117,7 +139,9 @@ internal class LocalOnlyAuditCoordinator(
                 }
 
                 else -> {
-                    current.copy(localOnlyScanInProgress = true) to current
+                    current
+                        .copy(localOnlyScanInProgress = true)
+                        .withClearedError(ledgerFailure = currentOperationState().ledgerFailure) to current
                 }
             }
         }
@@ -128,53 +152,32 @@ internal class LocalOnlyAuditCoordinator(
         generation: Long,
         scanToken: Long,
     ) {
-        if (!operationMutex.tryLock()) {
-            clearScanBusy(generation, scanToken)
+        if (!checkOnline(generation)) {
+            onFail(
+                "Local-only scanning requires the SDKMAN service, but Zephyr is offline.",
+                null,
+                { it.localOnlyAuditGeneration == generation && auditLease.isActive(generation, scanToken) },
+            )
             return
         }
-        try {
-            try {
-                val stillCurrent =
-                    state.tryUpdateReady(default = false) { current ->
-                        if (current.localOnlyAuditGeneration == generation) {
-                            current.withClearedError(ledgerFailure = currentOperationState().ledgerFailure) to true
-                        } else {
-                            current to false
-                        }
-                    }
-                if (!stillCurrent) return
-                if (!checkOnline(generation)) {
-                    onFail(
-                        "Local-only scanning requires the SDKMAN service, but Zephyr is offline.",
-                        null,
-                        { it.localOnlyAuditGeneration == generation },
-                    )
-                    return
-                }
-                if (!isCurrentLocalOnlyAudit(generation)) return
-                runCatchingCancellable {
-                    val plan = buildLocalOnlyAuditPlan(mode, ready, generation) ?: return@runCatchingCancellable
-                    localOnlyBaseline.value = LocalOnlyAuditBaseline(generation, plan.snapshot, plan.baseline)
-                    localOnlyAudit.scan(
-                        installedSnapshot = plan.snapshot,
-                        initialProgress = plan.initialProgress,
-                        targetCandidates = plan.targets,
-                        readCandidate = repository::mergedCandidate,
-                    ) { progress ->
-                        publishAuditProgress(generation, scanToken, plan.baseline, progress)
-                    }
-                }.onFailure { failure ->
-                    onFail(
-                        "Local-only scan failed: ${failureDetail(failure)}",
-                        failure,
-                        { it.localOnlyAuditGeneration == generation },
-                    )
-                }
-            } finally {
-                operationMutex.unlock()
+        if (!isCurrentLocalOnlyAudit(generation) || !auditLease.isActive(generation, scanToken)) return
+        runCatchingCancellable {
+            val plan = buildLocalOnlyAuditPlan(mode, ready, generation) ?: return@runCatchingCancellable
+            localOnlyBaseline.value = LocalOnlyAuditBaseline(generation, plan.snapshot, plan.baseline)
+            localOnlyAudit.scan(
+                installedSnapshot = plan.snapshot,
+                initialProgress = plan.initialProgress,
+                targetCandidates = plan.targets,
+                readCandidate = repository::mergedCandidate,
+            ) { progress ->
+                publishAuditProgress(generation, scanToken, plan.baseline, progress)
             }
-        } finally {
-            clearScanBusy(generation, scanToken)
+        }.onFailure { failure ->
+            onFail(
+                "Local-only scan failed: ${failureDetail(failure)}",
+                failure,
+                { it.localOnlyAuditGeneration == generation && auditLease.isActive(generation, scanToken) },
+            )
         }
     }
 
@@ -193,7 +196,7 @@ internal class LocalOnlyAuditCoordinator(
             state.tryUpdateReady<Long?>(default = null) { ready ->
                 if (
                     ready.localOnlyAuditGeneration != generation ||
-                    activeLocalOnlyScanToken.value != LocalOnlyScanLease(generation, scanToken)
+                    !auditLease.isActive(generation, scanToken)
                 ) {
                     ready to null
                 } else {
@@ -222,42 +225,19 @@ internal class LocalOnlyAuditCoordinator(
         }
     }
 
-    private fun claimLocalOnlyScanLease(
-        generation: Long,
-        scanToken: Long,
-    ): Boolean {
-        while (true) {
-            val current = activeLocalOnlyScanToken.value
-            if (generation < current.generation) return false
-            if (generation == current.generation && current.token != null) return false
-            if (activeLocalOnlyScanToken.compareAndSet(current, LocalOnlyScanLease(generation, scanToken))) return true
-        }
-    }
-
-    private fun cancelLocalOnlyScanLeaseUpTo(generation: Long) {
-        activeLocalOnlyScanToken.update { current ->
-            if (current.generation <= generation) {
-                LocalOnlyScanLease(generation = generation, token = null)
-            } else {
-                current
-            }
-        }
-    }
-
     private fun clearScanBusy(
         generation: Long,
         scanToken: Long,
     ) {
-        if (
-            !activeLocalOnlyScanToken.compareAndSet(
-                LocalOnlyScanLease(generation, scanToken),
-                LocalOnlyScanLease(generation, null),
-            )
-        ) {
+        if (!auditLease.release(generation, scanToken)) {
             return
         }
         state.updateReady { currentReady ->
-            if (currentReady.localOnlyAuditGeneration == generation && currentReady.localOnlyScanInProgress) {
+            if (
+                currentReady.localOnlyAuditGeneration == generation &&
+                currentReady.localOnlyScanInProgress &&
+                auditLease.isIdleAt(generation)
+            ) {
                 currentReady.copy(localOnlyScanInProgress = false)
             } else {
                 currentReady
@@ -312,11 +292,6 @@ internal class LocalOnlyAuditCoordinator(
     private fun isCurrentLocalOnlyAudit(generation: Long): Boolean =
         (state.value as? ZephyrUiState.Ready)?.localOnlyAuditGeneration == generation
 }
-
-private data class LocalOnlyScanLease(
-    val generation: Long = 0L,
-    val token: Long? = null,
-)
 
 private data class LocalOnlyAuditPlan(
     val snapshot: List<Candidate>,

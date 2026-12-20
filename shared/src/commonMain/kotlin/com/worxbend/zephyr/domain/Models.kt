@@ -65,27 +65,6 @@ internal fun Candidate.installedVersionNames(): Set<String> =
         .map(CandidateVersion::version)
         .toSet()
 
-internal fun Candidate.isActiveDefault(
-    version: String,
-    installedNames: Set<String> = installedVersionNames(),
-): Boolean = defaultVersion == version && version in installedNames
-
-internal fun Candidate.toInstalledState(): CandidateInstalledState {
-    val installed = installedVersionNames()
-    val localOnly =
-        installedVersions
-            .asSequence()
-            .filter { it.isInstalled && it.isConfirmedLocalOnly }
-            .map(CandidateVersion::version)
-            .toSet()
-    return CandidateInstalledState(
-        candidate = name,
-        defaultVersion = defaultVersion?.takeIf { it in installed },
-        installedVersions = installed,
-        installedLocalOnlyVersions = localOnly,
-    )
-}
-
 internal fun List<Candidate>.installedStateByName(): Map<String, CandidateInstalledState> =
     groupBy(Candidate::name).mapValues { (name, entries) ->
         val installed =

@@ -1,7 +1,6 @@
 package com.worxbend.zephyr.settings
 
 import com.worxbend.zephyr.domain.InstallTarget
-import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 
@@ -113,7 +112,7 @@ private fun validatePortablePreferences(value: PortablePreferences) {
     val seenProfileNames = linkedSetOf<String>()
     value.toolchainProfiles.forEach { profile ->
         profile.validationError()?.let { error -> throw IllegalArgumentException(error) }
-        require(seenProfileNames.add(profile.name)) { "Duplicate profile name '${profile.name}'." }
+        require(seenProfileNames.add(profile.name.trim().lowercase())) { "Duplicate profile name '${profile.name}'." }
     }
     value.savedJdkFilters.forEach { filter ->
         require(filter.name.isNotBlank()) { "Saved filter name must not be blank." }
@@ -145,6 +144,7 @@ fun parsePortablePreferences(content: String): PortablePreferences {
     val recentCandidates = linkedSetOf<String>()
     val profileTargets = linkedMapOf<String, MutableList<InstallTarget>>()
     val profileCandidates = linkedMapOf<String, MutableSet<String>>()
+    val canonicalProfileNames = linkedMapOf<String, String>()
     val savedJdkFilters = mutableListOf<SavedJdkFilter>()
 
     for (line in lines.drop(1)) {
@@ -182,6 +182,10 @@ fun parsePortablePreferences(content: String): PortablePreferences {
 
             "profile" -> {
                 val (profileName, target) = parseProfileTarget(rawFields)
+                val existingName = canonicalProfileNames.getOrPut(profileName.trim().lowercase()) { profileName }
+                require(existingName == profileName) {
+                    "Duplicate profile name '$profileName'."
+                }
                 val seenCandidates = profileCandidates.getOrPut(profileName) { linkedSetOf() }
                 require(seenCandidates.add(target.candidate)) {
                     "Duplicate candidate '${target.candidate}' in profile '$profileName'."
@@ -242,8 +246,9 @@ private fun parseProfileTarget(rawFields: List<String>): Pair<String, InstallTar
     val name = rawFields[1].unescaped()
     val candidate = rawFields[2].unescaped()
     val version = rawFields[3].unescaped()
-    require(name.isNotBlank()) { "Profile name must not be blank." }
-    require(!name.containsControlCharacters()) { "Profile name cannot contain control characters." }
+    validateToolchainProfileName(name)?.let { violation ->
+        throw IllegalArgumentException(violation.detail)
+    }
     require(isValidSdkmanCandidateName(candidate)) { "Invalid profile candidate name." }
     require(isValidSdkmanVersion(version)) { "Invalid profile version identifier." }
     return name to InstallTarget(candidate, version)

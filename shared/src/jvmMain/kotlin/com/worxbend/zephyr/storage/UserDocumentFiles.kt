@@ -47,6 +47,9 @@ internal class UserDocumentFiles(
         content: String,
         confirmOverwrite: () -> Boolean,
     ): Boolean {
+        currentCoroutineContext().ensureActive()
+        val bytes = content.toByteArray(UTF_8)
+        check(bytes.size <= maxBytes) { "The exported document exceeds the $maxBytes byte safety limit." }
         val selected = path.toAbsolutePath().normalize()
         val directory = requireNotNull(selected.parent).toRealPath()
         val destination = directory.resolve(selected.fileName)
@@ -54,8 +57,6 @@ internal class UserDocumentFiles(
         currentCoroutineContext().ensureActive()
         if (original != null && !confirmOverwrite()) return false
         currentCoroutineContext().ensureActive()
-        val bytes = content.toByteArray(UTF_8)
-        check(bytes.size <= maxBytes) { "The exported document exceeds the $maxBytes byte safety limit." }
         writeFileAtomically(
             resolvedDirectory = directory,
             fileName = selected.fileName,

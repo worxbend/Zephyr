@@ -11,6 +11,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 
@@ -92,5 +93,57 @@ class AppShutdownCoordinatorTest {
             assertIs<SettingsCloseResult.Saved>(shutdown.requestClose(beforeQuiesce = { order += "before-again" }))
             assertEquals(listOf("before", "quiesce"), order)
             assertEquals(true, shutdown.isClosed)
+        }
+
+    @Test
+    fun nonPositiveTimeoutFailsBeforeRunningBeforeQuiesceOrQuiesce() =
+        runTest {
+            var saveCalls = 0
+            val store =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load() = AppSettings()
+
+                        override suspend fun save(settings: AppSettings) {
+                            saveCalls++
+                        }
+                    },
+                    StandardTestDispatcher(testScheduler),
+                )
+            runCurrent()
+            var beforeQuiesceCalls = 0
+            var quiesceCalls = 0
+            val shutdown =
+                AppShutdownCoordinator(store) {
+                    quiesceCalls++
+                }
+
+            assertFailsWith<IllegalArgumentException> {
+                shutdown.requestClose(
+                    timeoutMillis = 0L,
+                    beforeQuiesce = { beforeQuiesceCalls++ },
+                )
+            }
+            assertFailsWith<IllegalArgumentException> {
+                shutdown.requestClose(
+                    timeoutMillis = -25L,
+                    beforeQuiesce = { beforeQuiesceCalls++ },
+                )
+            }
+            assertEquals(0, beforeQuiesceCalls)
+            assertEquals(0, quiesceCalls)
+            assertEquals(0, saveCalls)
+            assertFalse(shutdown.isClosed)
+
+            assertIs<SettingsCloseResult.Saved>(shutdown.requestClose(beforeQuiesce = { beforeQuiesceCalls++ }))
+            assertEquals(1, beforeQuiesceCalls)
+            assertEquals(1, quiesceCalls)
+            assertEquals(true, shutdown.isClosed)
+
+            assertFailsWith<IllegalArgumentException> {
+                shutdown.requestClose(timeoutMillis = 0L, beforeQuiesce = { beforeQuiesceCalls++ })
+            }
+            assertEquals(1, beforeQuiesceCalls)
+            assertEquals(1, quiesceCalls)
         }
 }

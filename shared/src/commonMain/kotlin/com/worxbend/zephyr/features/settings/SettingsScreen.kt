@@ -456,7 +456,7 @@ private fun EnterpriseProxySection(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Checkbox(checked = proxyConfiguration.enabled, enabled = controlsEnabled, onCheckedChange = null)
-            Text("Use proxy for SDKMAN network commands", modifier = Modifier.weight(1f))
+            Text("Use proxy for Zephyr's SDKMAN API v2 requests and downloads", modifier = Modifier.weight(1f))
         }
         if (proxyConfiguration.hasStoredPassword) {
             Badge("Password stored securely", BadgeTone.Success)

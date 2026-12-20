@@ -16,8 +16,20 @@ import java.nio.file.attribute.PosixFilePermission
 import java.util.EnumSet
 import java.util.UUID
 
+internal val SDKMAN_OPTIONAL_CORE_DIRS: List<String> =
+    listOf(
+        "etc",
+        "var",
+        "tmp",
+        "bin",
+        "src",
+        "var/metadata",
+        "tmp/stage",
+    )
+
 internal class SdkmanFilesystemManager(
     private val readSymbolicLink: (Path) -> Path = Files::readSymbolicLink,
+    private val moveDirectory: (Path, Path) -> Unit = ::moveDirectoryAtomicallyOrFallback,
 ) {
     /**
      * Initializes a new standalone [sdkmanHome] with the canonical SDKMAN directory layout
@@ -160,6 +172,12 @@ internal class SdkmanFilesystemManager(
         require(isValidSdkmanCandidateName(candidate)) { "Invalid candidate identifier." }
         require(isValidSdkmanVersion(version)) { "Invalid version identifier." }
         val canonicalHome = requireCanonicalHome(sdkmanHome)
+        val tmpDir = requireExistingSafeDirectory(canonicalHome.resolve("tmp"), "tmp")
+        val stageRoot = requireExistingSafeDirectory(tmpDir.resolve("stage"), "tmp/stage")
+        val canonicalStageRoot = stageRoot.toRealPath()
+        if (!canonicalStageRoot.startsWith(canonicalHome) || canonicalStageRoot != stageRoot) {
+            throw IOException("SDKMAN tmp/stage directory escaped SDKMAN home trust boundary.")
+        }
         val candidatesDir = ensureSafeSubdirectory(canonicalHome, "candidates")
         val candidateDir = ensureSafeSubdirectory(candidatesDir, candidate)
         val destination = candidateDir.resolve(version)
@@ -167,11 +185,11 @@ internal class SdkmanFilesystemManager(
             throw IOException("Target version directory already exists: $candidate/$version")
         }
         val normalizedSourcePath = normalizedSource.toAbsolutePath().normalize()
-        if (!normalizedSourcePath.startsWith(canonicalHome) || normalizedSourcePath == canonicalHome) {
-            throw IOException("Staged source directory escaped SDKMAN home trust boundary.")
+        if (!normalizedSourcePath.startsWith(canonicalStageRoot) || normalizedSourcePath == canonicalStageRoot) {
+            throw IOException("Staged source directory must reside strictly inside SDKMAN tmp/stage.")
         }
-        val relativeSource = canonicalHome.relativize(normalizedSourcePath)
-        var current = canonicalHome
+        val relativeSource = canonicalStageRoot.relativize(normalizedSourcePath)
+        var current = canonicalStageRoot
         for (component in relativeSource) {
             current = current.resolve(component)
             if (Files.isSymbolicLink(current)) {
@@ -179,17 +197,13 @@ internal class SdkmanFilesystemManager(
             }
         }
         val canonicalSource = normalizedSourcePath.toRealPath()
-        if (!canonicalSource.startsWith(canonicalHome) || canonicalSource == canonicalHome) {
-            throw IOException("Staged source directory escaped SDKMAN home trust boundary.")
+        if (!canonicalSource.startsWith(canonicalStageRoot) || canonicalSource == canonicalStageRoot) {
+            throw IOException("Staged source directory escaped SDKMAN tmp/stage trust boundary.")
         }
         if (!Files.isDirectory(canonicalSource, LinkOption.NOFOLLOW_LINKS)) {
             throw IOException("Staged source path is not a directory.")
         }
-        try {
-            Files.move(canonicalSource, destination, StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(canonicalSource, destination)
-        }
+        moveDirectory(canonicalSource, destination)
     }
 
     /**
@@ -235,6 +249,67 @@ internal class SdkmanFilesystemManager(
     }
 
     /**
+     * Atomically stages `$SDKMAN_DIR/candidates/<candidate>/<version>` into `tmp/stage/uninstall-*`
+     * without performing recursive deletion. Returns the staged directory path to be deleted with
+     * [deleteDirectoryNoFollow], or `null` if the version directory is already absent.
+     *
+     * Validates/creates `tmp` and `tmp/stage` before unlinking `current`, and restores `current`
+     * if moving the version directory fails.
+     */
+    fun stageUninstallVersion(
+        sdkmanHome: Path,
+        candidate: String,
+        version: String,
+        removeCurrentIfPointingToVersion: Boolean = false,
+    ): Path? {
+        require(isValidSdkmanCandidateName(candidate)) { "Invalid candidate identifier." }
+        require(isValidSdkmanVersion(version)) { "Invalid version identifier." }
+        val canonicalHome = requireCanonicalHome(sdkmanHome)
+        val candidatesDir = requireExistingSafeDirectory(canonicalHome.resolve("candidates"), "candidates")
+        val candidateDir = requireExistingSafeDirectory(candidatesDir.resolve(candidate), candidate)
+        val versionDir = candidateDir.resolve(version)
+        if (!Files.exists(versionDir, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(versionDir)) {
+            return null
+        }
+        if (Files.isSymbolicLink(versionDir) || !Files.isDirectory(versionDir, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("Refusing to remove unsafe or non-directory version entry: $candidate/$version")
+        }
+        val currentLink = candidateDir.resolve("current")
+        var deletedCurrentTarget: Path? = null
+        if (Files.isSymbolicLink(currentLink)) {
+            val rawTarget = readSymbolicLink(currentLink)
+            if (linkTargetsVersionDir(candidateDir, versionDir, rawTarget)) {
+                if (!removeCurrentIfPointingToVersion) {
+                    throw IOException("Refusing to uninstall active default version $candidate $version.")
+                }
+                deletedCurrentTarget = rawTarget
+            }
+        } else if (Files.exists(currentLink, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("SDKMAN current entry for $candidate is not a symbolic link.")
+        }
+        val tmpDir = ensureSafeSubdirectory(canonicalHome, "tmp")
+        val stageRoot = ensureSafeSubdirectory(tmpDir, "stage")
+        val stagedUninstallDir = stageRoot.resolve("$UNINSTALL_STAGE_PREFIX${UUID.randomUUID()}")
+        ensureOwnerDirectoryWritable(versionDir)
+        if (deletedCurrentTarget != null) {
+            Files.deleteIfExists(currentLink)
+        }
+        try {
+            moveDirectory(versionDir, stagedUninstallDir)
+        } catch (failure: Throwable) {
+            if (deletedCurrentTarget != null) {
+                try {
+                    Files.createSymbolicLink(currentLink, deletedCurrentTarget)
+                } catch (rollbackError: Throwable) {
+                    failure.addSuppressed(rollbackError)
+                }
+            }
+            throw failure
+        }
+        return stagedUninstallDir
+    }
+
+    /**
      * Safely removes `$SDKMAN_DIR/candidates/<candidate>/<version>` without following symlinks.
      * If [removeCurrentIfPointingToVersion] is true and `current` resolves to `<version>`, unlinks `current` first.
      */
@@ -244,39 +319,13 @@ internal class SdkmanFilesystemManager(
         version: String,
         removeCurrentIfPointingToVersion: Boolean = false,
     ) {
-        require(isValidSdkmanCandidateName(candidate)) { "Invalid candidate identifier." }
-        require(isValidSdkmanVersion(version)) { "Invalid version identifier." }
-        val canonicalHome = requireCanonicalHome(sdkmanHome)
-        val candidatesDir = requireExistingSafeDirectory(canonicalHome.resolve("candidates"), "candidates")
-        val candidateDir = requireExistingSafeDirectory(candidatesDir.resolve(candidate), candidate)
-        val versionDir = candidateDir.resolve(version)
-        if (!Files.exists(versionDir, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(versionDir)) {
-            return
-        }
-        if (Files.isSymbolicLink(versionDir) || !Files.isDirectory(versionDir, LinkOption.NOFOLLOW_LINKS)) {
-            throw IOException("Refusing to remove unsafe or non-directory version entry: $candidate/$version")
-        }
-        val currentLink = candidateDir.resolve("current")
-        if (Files.isSymbolicLink(currentLink)) {
-            val rawTarget = readSymbolicLink(currentLink)
-            if (linkTargetsVersionDir(candidateDir, versionDir, rawTarget)) {
-                if (!removeCurrentIfPointingToVersion) {
-                    throw IOException("Refusing to uninstall active default version $candidate $version.")
-                }
-                Files.deleteIfExists(currentLink)
-            }
-        } else if (Files.exists(currentLink, LinkOption.NOFOLLOW_LINKS)) {
-            throw IOException("SDKMAN current entry for $candidate is not a symbolic link.")
-        }
-        val tmpDir = ensureSafeSubdirectory(canonicalHome, "tmp")
-        val stageRoot = ensureSafeSubdirectory(tmpDir, "stage")
-        val stagedUninstallDir = stageRoot.resolve("$UNINSTALL_STAGE_PREFIX${UUID.randomUUID()}")
-        ensureOwnerDirectoryWritable(versionDir)
-        try {
-            Files.move(versionDir, stagedUninstallDir, StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(versionDir, stagedUninstallDir)
-        }
+        val stagedUninstallDir =
+            stageUninstallVersion(
+                sdkmanHome = sdkmanHome,
+                candidate = candidate,
+                version = version,
+                removeCurrentIfPointingToVersion = removeCurrentIfPointingToVersion,
+            ) ?: return
         deleteDirectoryNoFollow(stagedUninstallDir)
     }
 
@@ -542,8 +591,8 @@ internal fun validateNativeSdkmanHome(path: Path): String? {
         if (!Files.isDirectory(candidates, LinkOption.NOFOLLOW_LINKS)) {
             return "The selected directory does not contain a candidates directory."
         }
-        for (optionalDir in listOf("etc", "var", "tmp", "bin", "src")) {
-            val child = normalized.resolve(optionalDir)
+        for (optionalDir in SDKMAN_OPTIONAL_CORE_DIRS) {
+            val child = normalized.resolveRelativeSegments(optionalDir)
             if (Files.isSymbolicLink(child)) {
                 return "The selected SDKMAN $optionalDir directory must not be a symbolic link."
             }
@@ -555,9 +604,27 @@ internal fun validateNativeSdkmanHome(path: Path): String? {
         if (Files.isSymbolicLink(initScript)) {
             return "The selected bin/sdkman-init.sh must not be a symbolic link."
         }
+        if (Files.exists(initScript, LinkOption.NOFOLLOW_LINKS) &&
+            !Files.isRegularFile(initScript, LinkOption.NOFOLLOW_LINKS)
+        ) {
+            return "The selected bin/sdkman-init.sh must be a regular file."
+        }
         null
     } catch (exception: IOException) {
         ZephyrLogger.warn("Unable to validate SDKMAN home directory.", exception)
         "Unable to inspect the selected SDKMAN home directory."
     }
 }
+
+private fun moveDirectoryAtomicallyOrFallback(
+    source: Path,
+    destination: Path,
+) {
+    try {
+        Files.move(source, destination, StandardCopyOption.ATOMIC_MOVE)
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(source, destination)
+    }
+}
+
+private fun Path.resolveRelativeSegments(relativePath: String): Path = relativePath.split('/').fold(this, Path::resolve)

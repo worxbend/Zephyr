@@ -7,6 +7,7 @@ import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.DesiredStateSourceKind
 import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.MAX_TOOLCHAIN_PROFILE_NAME_LENGTH
 import com.worxbend.zephyr.domain.RemoteAvailability
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -151,6 +152,10 @@ class PortablePreferencesTest {
                 "profile\tBackend\\rJVM\tjava\t21-tem",
                 "profile\tBackend\u0000JVM\tjava\t21-tem",
                 "profile\tBackend\u007FJVM\tjava\t21-tem",
+                "profile\t Backend\tjava\t21-tem",
+                "profile\tBackend \tjava\t21-tem",
+                "profile\t Backend \tjava\t21-tem",
+                "profile\t${"p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH + 1)}\tjava\t21-tem",
                 "profile\tBackend\t\t21-tem",
                 "profile\tBackend\t../java\t21-tem",
                 "profile\tBackend\tJava\t21-tem",
@@ -213,6 +218,8 @@ class PortablePreferencesTest {
                 "profile\tBackend\u009BJVM\tjava\t21-tem",
                 // Duplicate candidate within the same profile.
                 "profile\tBackend\tjava\t21-tem\nprofile\tBackend\tjava\t17-tem",
+                // Case-insensitive duplicate profile names across records.
+                "profile\tBackend\tjava\t21-tem\nprofile\tbackend\tgradle\t8.14",
             )
 
         invalidPayloads.forEach { payload ->
@@ -221,12 +228,15 @@ class PortablePreferencesTest {
             }
         }
 
-        // Same candidate across distinct profiles remains valid.
+        // Same candidate across distinct profiles and exact-length profile names remain valid.
+        val maxName = "p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
         val validMultiProfile =
             parsePortablePreferences(
-                "${base}profile\tBackend\tjava\t21-tem\nprofile\tLegacy\tjava\t17-tem\n",
+                "${base}profile\tBackend\tjava\t21-tem\nprofile\tBackend\tgradle\t8.14\nprofile\t$maxName\tjava\t17-tem\n",
             )
         assertEquals(2, validMultiProfile.toolchainProfiles.size)
+        assertEquals(listOf("java", "gradle"), validMultiProfile.toolchainProfiles[0].targets.map(InstallTarget::candidate))
+        assertEquals(maxName, validMultiProfile.toolchainProfiles[1].name)
     }
 
     @Test
@@ -243,12 +253,27 @@ class PortablePreferencesTest {
                 AppSettings(toolchainProfiles = listOf(ToolchainProfile("", listOf(InstallTarget("java", "21-tem"))))),
                 AppSettings(toolchainProfiles = listOf(ToolchainProfile("Backend\nJVM", listOf(InstallTarget("java", "21-tem"))))),
                 AppSettings(toolchainProfiles = listOf(ToolchainProfile("Backend\u0085JVM", listOf(InstallTarget("java", "21-tem"))))),
+                AppSettings(toolchainProfiles = listOf(ToolchainProfile(" Backend", listOf(InstallTarget("java", "21-tem"))))),
+                AppSettings(toolchainProfiles = listOf(ToolchainProfile("Backend ", listOf(InstallTarget("java", "21-tem"))))),
+                AppSettings(
+                    toolchainProfiles =
+                        listOf(
+                            ToolchainProfile("p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH + 1), listOf(InstallTarget("java", "21-tem"))),
+                        ),
+                ),
                 AppSettings(toolchainProfiles = listOf(ToolchainProfile("Empty", emptyList()))),
                 AppSettings(
                     toolchainProfiles =
                         listOf(
                             ToolchainProfile("Backend", listOf(InstallTarget("java", "21-tem"))),
                             ToolchainProfile("Backend", listOf(InstallTarget("gradle", "8.14"))),
+                        ),
+                ),
+                AppSettings(
+                    toolchainProfiles =
+                        listOf(
+                            ToolchainProfile("Backend", listOf(InstallTarget("java", "21-tem"))),
+                            ToolchainProfile("backend", listOf(InstallTarget("gradle", "8.14"))),
                         ),
                 ),
                 AppSettings(
@@ -323,6 +348,27 @@ class PortablePreferencesTest {
             ToolchainProfile("Backend\nJVM", validProfile.targets).validationIssue(),
         )
         assertEquals(
+            ToolchainProfileValidationIssue.OuterWhitespace,
+            ToolchainProfile(" Backend", validProfile.targets).validationIssue(),
+        )
+        assertEquals(
+            ToolchainProfileValidationIssue.OuterWhitespace,
+            ToolchainProfile("Backend ", validProfile.targets).validationIssue(),
+        )
+        assertEquals(
+            "Profile name cannot have leading or trailing whitespace.",
+            ToolchainProfile(" Backend ", validProfile.targets).validationError(),
+        )
+        assertEquals(
+            ToolchainProfileValidationIssue.NameTooLong,
+            ToolchainProfile("p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH + 1), validProfile.targets).validationIssue(),
+        )
+        assertEquals(
+            "Profile name cannot exceed $MAX_TOOLCHAIN_PROFILE_NAME_LENGTH characters.",
+            ToolchainProfile("p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH + 1), validProfile.targets).validationError(),
+        )
+        assertTrue(ToolchainProfile("p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH), validProfile.targets).isValid)
+        assertEquals(
             ToolchainProfileValidationIssue.EmptyTargets,
             ToolchainProfile("Empty", emptyList()).validationIssue(),
         )
@@ -350,6 +396,10 @@ class PortablePreferencesTest {
         )
         assertFalse(ToolchainProfile("Bad\u0085Name", validProfile.targets).isValid)
         assertEquals("Backend JVM", sanitizeToolchainProfileName("  Backend\n\u0085 JVM\t "))
+        assertEquals(
+            "a".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH - 1),
+            sanitizeToolchainProfileName("${"a".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH - 1)} ${"b".repeat(10)}"),
+        )
 
         val captured =
             captureActiveDefaultTargets(

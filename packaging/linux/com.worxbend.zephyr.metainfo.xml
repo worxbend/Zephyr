@@ -12,22 +12,23 @@
       behind an explicit transaction preview.
     </p>
     <p>
-      Zephyr uses the existing SDKMAN installation in your home directory and
-      does not replace SDKMAN's package management.
+      Zephyr implements the SDKMAN API v2 and $SDKMAN_DIR layout natively in
+      Kotlin, working either standalone or alongside an existing SDKMAN CLI
+      installation without running shell scripts.
     </p>
   </description>
   <launchable type="desktop-id">com.worxbend.zephyr.desktop</launchable>
   <provides>
     <binary>zephyr</binary>
   </provides>
-  <url type="homepage">https://github.com/w0rxbend/Zephyr</url>
-  <url type="bugtracker">https://github.com/w0rxbend/Zephyr/issues</url>
+  <url type="homepage">https://github.com/worxbend/Zephyr</url>
+  <url type="bugtracker">https://github.com/worxbend/Zephyr/issues</url>
   <developer id="com.worxbend">
     <name>Worxbend</name>
   </developer>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/w0rxbend/Zephyr/main/Screenshot-1.png</image>
+      <image>https://raw.githubusercontent.com/worxbend/Zephyr/main/Screenshot-1.png</image>
       <caption>Zephyr SDKMAN workbench</caption>
     </screenshot>
   </screenshots>

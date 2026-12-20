@@ -3,9 +3,12 @@ package com.worxbend.zephyr.sdkman
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.storage.AtomicDocumentStore
 import java.io.IOException
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 
 data class SdkmanConfig(
     val checksumEnable: Boolean = true,
@@ -127,7 +130,25 @@ internal class SdkmanConfigStore {
             return SdkmanConfig.Default
         }
         return try {
+            val attrs =
+                try {
+                    Files.readAttributes(configFile, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: NoSuchFileException) {
+                    return SdkmanConfig.Default
+                }
+            if (attrs.isSymbolicLink || !attrs.isRegularFile) {
+                ZephyrLogger.warn("Ignoring unsafe SDKMAN etc/config file.")
+                return SdkmanConfig.Default
+            }
+            if (attrs.size() > MAX_CONFIG_FILE_BYTES) {
+                ZephyrLogger.warn("Ignoring oversized SDKMAN etc/config file (${attrs.size()} bytes).")
+                return SdkmanConfig.Default
+            }
             val content = AtomicDocumentStore(configFile).read() ?: return SdkmanConfig.Default
+            if (content.toByteArray(StandardCharsets.UTF_8).size.toLong() > MAX_CONFIG_FILE_BYTES) {
+                ZephyrLogger.warn("Ignoring oversized SDKMAN etc/config payload.")
+                return SdkmanConfig.Default
+            }
             val parsed = SdkmanConfig.parse(content)
             if (parsed.insecureSslRequested) {
                 ZephyrLogger.warn(
@@ -157,13 +178,31 @@ internal class SdkmanConfigStore {
             throw IOException("SDKMAN etc path is not a directory.")
         }
         val configFile = etcDir.resolve("config")
-        val store = AtomicDocumentStore(configFile)
-        val existingLines =
+        val existingAttrs =
             try {
-                store.read()?.lines().orEmpty()
+                Files.readAttributes(configFile, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: NoSuchFileException) {
+                null
+            }
+        if (existingAttrs != null) {
+            if (existingAttrs.isSymbolicLink || !existingAttrs.isRegularFile) {
+                throw IOException("Unsafe SDKMAN etc/config: not a regular file.")
+            }
+            if (existingAttrs.size() > MAX_CONFIG_FILE_BYTES) {
+                throw IOException("SDKMAN etc/config exceeds maximum allowed size ($MAX_CONFIG_FILE_BYTES bytes).")
+            }
+        }
+        val store = AtomicDocumentStore(configFile)
+        val existingContent =
+            try {
+                store.read()
             } catch (exception: IllegalStateException) {
                 throw IOException("Unsafe SDKMAN etc/config: ${exception.message}", exception)
             }
+        if (existingContent != null && existingContent.toByteArray(StandardCharsets.UTF_8).size.toLong() > MAX_CONFIG_FILE_BYTES) {
+            throw IOException("SDKMAN etc/config exceeds maximum allowed size ($MAX_CONFIG_FILE_BYTES bytes).")
+        }
+        val existingLines = existingContent?.lines().orEmpty()
         val updatedKeys = normalizedUpdates.keys
         val remaining = normalizedUpdates.toMutableMap()
         val rewritten = mutableListOf<String>()
@@ -190,6 +229,9 @@ internal class SdkmanConfigStore {
         }
         remaining.forEach { (key, value) -> rewritten += "$key=$value" }
         val payload = if (rewritten.isEmpty()) "" else rewritten.joinToString("\n", postfix = "\n")
+        if (payload.toByteArray(StandardCharsets.UTF_8).size.toLong() > MAX_CONFIG_FILE_BYTES) {
+            throw IOException("Updated SDKMAN etc/config exceeds maximum allowed size ($MAX_CONFIG_FILE_BYTES bytes).")
+        }
         try {
             store.replace(payload)
         } catch (exception: IllegalStateException) {
@@ -216,5 +258,9 @@ internal class SdkmanConfigStore {
             normalized[key] = value
         }
         return normalized
+    }
+
+    companion object {
+        internal const val MAX_CONFIG_FILE_BYTES = 1L * 1024 * 1024
     }
 }

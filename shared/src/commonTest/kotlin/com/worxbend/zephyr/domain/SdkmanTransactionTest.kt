@@ -1,8 +1,10 @@
 package com.worxbend.zephyr.domain
 
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class SdkmanTransactionTest {
@@ -106,5 +108,42 @@ class SdkmanTransactionTest {
                     SdkmanTransaction.ToolchainActivation(badName, validPlan)
                 }
             }
+    }
+
+    @Test
+    fun toolchainActivationEnforcesProfileNameMaxLength() {
+        val validPlan = listOf(PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"))
+        val maxName = "p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+        val activation = SdkmanTransaction.ToolchainActivation(maxName, validPlan)
+        assertEquals(maxName, activation.profileName)
+
+        assertFailsWith<IllegalArgumentException> {
+            SdkmanTransaction.ToolchainActivation("p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH + 1), validPlan)
+        }
+    }
+
+    @Test
+    fun transactionDescriptionsAndStepLabelsReflectNativePureKotlinCore() {
+        val install = SdkmanTransaction.Install("java", "21.0.5-tem")
+        assertContains(install.description, "Zephyr")
+        assertContains(install.description, "SDKMAN API v2")
+        assertContains(install.description, "\$SDKMAN_DIR")
+        assertFalse(install.description.contains("SDKMAN will "))
+
+        val uninstall = SdkmanTransaction.Uninstall("java", "17.0.1-tem")
+        assertContains(uninstall.description, "Zephyr")
+        assertContains(uninstall.description, "\$SDKMAN_DIR")
+        assertFalse(uninstall.description.contains("SDKMAN will "))
+
+        assertContains(SdkmanTransaction.RefreshMetadata.description, "Zephyr")
+        assertContains(SdkmanTransaction.RefreshMetadata.description, "SDKMAN API v2")
+        assertContains(SdkmanTransaction.RefreshMetadata.description, "\$SDKMAN_DIR")
+        assertFalse(SdkmanTransaction.RefreshMetadata.description.contains("SDKMAN will "))
+
+        assertEquals("Verify & refresh metadata", SdkmanCommandAction.SelfUpdate.label)
+        assertFalse(SdkmanCommandAction.SelfUpdate.label.contains("Self-update", ignoreCase = true))
+        assertContains(SdkmanTransaction.SelfUpdate.description, "\$SDKMAN_DIR")
+        assertContains(SdkmanTransaction.SelfUpdate.description, "SDKMAN API v2 metadata")
+        assertContains(SdkmanTransaction.SelfUpdate.description, "pure-Kotlin core")
     }
 }

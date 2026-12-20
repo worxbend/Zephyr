@@ -74,12 +74,13 @@ packaging/snap/build-snap.sh
 
 Generated release files are written to `dist/`.
 
-For a version bump, update `zephyrVersion` in `gradle.properties` and the latest
-AppStream release in `packaging/linux/com.worxbend.zephyr.metainfo.xml` together.
-Snap adopts the Gradle version automatically. Also update the About screen and
-diagnostics support-bundle version labels. Test first, then commit and push a
-new matching version tag to publish. Creating a tag is a separate release
-operation, not part of merely configuring CI.
+For a version bump, update `zephyrVersion` in `gradle.properties`,
+`ZEPHYR_VERSION` in `shared/src/commonMain/kotlin/com/worxbend/zephyr/domain/ZephyrVersion.kt`,
+and the latest AppStream release in `packaging/linux/com.worxbend.zephyr.metainfo.xml`
+together (`packaging/release.py` verifies they match). Snap adopts the Gradle
+version automatically. Test first, then commit and push a new matching version
+tag to publish. Creating a tag is a separate release operation, not part of
+merely configuring CI.
 
 ## AppImage design
 
@@ -127,21 +128,23 @@ separate operator-controlled Store operation.
 ## Flatpak scope and Flathub preparation
 
 The release bundle wraps the same Compose application image used by the other
-formats in the Freedesktop 25.08 runtime. It requests home access because
-SDKMAN intentionally lives under the user's home directory, plus network,
-display, notification, Secret Service, and host-spawn access.
+formats in the Freedesktop 25.08 runtime. Because Zephyr's native pure-Kotlin
+SDKMAN core accesses SDKMAN API v2 over HTTPS and operates directly on
+`$SDKMAN_DIR` without spawning host Bash processes, the Flatpak manifest
+requests only home, network, display, notification, and Secret Service access
+and deliberately omits `org.freedesktop.Flatpak` host-spawn permission (which
+`packaging/release.py` enforces during bundle validation).
 
 Bundles include the Flathub runtime-repository URL so an installer can obtain
 the Freedesktop runtime. Install a downloaded bundle with
 `flatpak install --user ./Zephyr-VERSION-linux-ARCH.flatpak`. This is standalone
 bundle distribution, not a Flathub listing or an automatic-update application
-repository. The current launcher executes inside Flatpak: granting host-spawn
-permission alone does not redirect SDKMAN operations to the host. Full host
-toolchain integration needs separate runtime work and is not established by a
-successful bundle build.
-In particular, none of the currently supported terminal executables is present
-in the runtime, so activated host-terminal launch is unsupported by this bundle.
-Use AppImage or the classic Snap when that integration is required.
+repository. Core SDKMAN inventory, install, default switching, uninstall,
+cleanup, and metadata operations run natively inside Flatpak against
+`$SDKMAN_DIR`. However, none of the supported host terminal emulators is present
+inside the Freedesktop runtime, so activated host-terminal launch remains
+unsupported by this bundle; use AppImage or the classic Snap when activated
+terminal launch is required.
 
 `packaging/flatpak/com.worxbend.zephyr.yml` is directly buildable for release
 bundles. A future Flathub submission should instead compile from source inside

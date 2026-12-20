@@ -81,7 +81,7 @@ internal fun CandidateDetailScreen(
         remember(state.localOnlyScanProgress, state.protectedVersions, candidate) {
             candidate?.let { trustedCleanupVersions(state, it).toSet() }.orEmpty()
         }
-    val terminalLaunchController = rememberVersionTerminalLaunchController()
+    val terminalLaunchController = rememberVersionTerminalLaunchController(key = candidateName)
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle(
             candidate?.displayName ?: displayNameFor(candidateName),
@@ -328,7 +328,7 @@ internal fun VersionRow(
 ) {
     var updateMenuOpen by remember { mutableStateOf(false) }
     val clipboard = LocalAppServices.current.clipboardService
-    val fallbackController = if (onOpenTerminal == null) rememberVersionTerminalLaunchController() else null
+    val fallbackController = if (onOpenTerminal == null) rememberVersionTerminalLaunchController(key = candidateName) else null
     val effectiveLaunching =
         terminalLaunching || fallbackController?.isLaunching(candidateName, version.version) == true
     val effectiveResult =

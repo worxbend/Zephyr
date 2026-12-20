@@ -14,7 +14,10 @@ import yaml
 APP_ID = "com.worxbend.zephyr"
 APP_PATH = Path("desktopApp/build/compose/binaries/main/app") / APP_ID
 ELF_MACHINES = {"amd64": 62, "arm64": 183}
+SKIKO_ARCHES = {"amd64": "x64", "arm64": "arm64"}
 REQUIRED_RUNTIME_MODULES = frozenset({"java.net.http", "java.prefs", "java.desktop", "jdk.crypto.ec"})
+SEMVER_PATTERN = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+REQUIRED_TUNNELING_OPTION = "java-options=-Djdk.http.auth.tunneling.disabledSchemes="
 
 
 def check_runtime_modules(path: Path) -> None:
@@ -39,14 +42,50 @@ def check_elf(path: Path, arch: str) -> None:
         raise ValueError(f"ELF architecture mismatch: {path} has machine {machine}, expected {arch}")
 
 
+def check_skiko(image: Path, arch: str) -> None:
+    expected_name = f"libskiko-linux-{SKIKO_ARCHES[arch]}.so"
+    skiko = sorted((image / "lib/app").glob("libskiko-linux-*.so"))
+    if [path.name for path in skiko] != [expected_name]:
+        raise ValueError(f"Expected exact native Skiko library {expected_name}, found {[p.name for p in skiko]}")
+    check_elf(skiko[0], arch)
+
+
+def check_app_config(image: Path, version: str) -> None:
+    config_path = image / "lib/app" / f"{APP_ID}.cfg"
+    if not config_path.is_file():
+        raise ValueError(f"Application configuration is missing: {config_path}")
+    config = config_path.read_text()
+    versions = re.findall(r"^java-options=-Djpackage\.app-version=(.+)$", config, re.MULTILINE)
+    if versions != [version]:
+        raise ValueError(f"Bundled application version mismatch in {config_path}: expected {version!r}, got {versions!r}")
+    if REQUIRED_TUNNELING_OPTION not in config.splitlines():
+        raise ValueError(f"Bundled application configuration is missing {REQUIRED_TUNNELING_OPTION}")
+
+
+def check_appstream(path: Path, version: str) -> None:
+    if not path.is_file():
+        raise ValueError(f"Snap content missing: {path}")
+    component = ET.parse(path).getroot()
+    if component.findtext("id") != APP_ID:
+        raise ValueError(f"Packaged AppStream application ID mismatch: expected {APP_ID!r}, got {component.findtext('id')!r}")
+    release = component.find("releases/release")
+    if release is None or release.get("version") != version:
+        raise ValueError("Packaged AppStream release version mismatch")
+
+
 def prepare(root: Path, destination: Path, arch: str) -> str:
     version = release_version(root)
     image = root / APP_PATH
-    if not (image / "bin" / APP_ID).is_file():
+    launcher = image / "bin" / APP_ID
+    if not launcher.is_file():
         raise ValueError("Build :desktopApp:createDistributable first using Corretto 21 on the native Linux architecture")
-    check_elf(image / "bin" / APP_ID, arch)
+    if not os.access(launcher, os.X_OK):
+        raise ValueError(f"Prebuilt launcher is not executable: {launcher}")
+    check_elf(launcher, arch)
     check_elf(image / "lib/runtime/lib/server/libjvm.so", arch)
+    check_skiko(image, arch)
     check_runtime_modules(image / "lib/runtime/release")
+    check_app_config(image, version)
     state = ET.parse(image / "lib/app/.jpackage.xml").getroot()
     if state.attrib.get("platform") != "linux" or state.findtext("app-version") != version:
         raise ValueError("Prebuilt application version/platform does not match gradle.properties/Linux")
@@ -63,12 +102,14 @@ def prepare(root: Path, destination: Path, arch: str) -> str:
 
 def release_version(root: Path) -> str:
     values = re.findall(r"^zephyrVersion=(.+)$", (root / "gradle.properties").read_text(), re.M)
-    if len(values) != 1 or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", values[0]):
-        raise ValueError("gradle.properties must contain one numeric zephyrVersion=X.Y.Z")
+    if len(values) != 1 or not SEMVER_PATTERN.fullmatch(values[0]):
+        raise ValueError("gradle.properties must contain one numeric zephyrVersion=X.Y.Z without leading zeros")
     return values[0]
 
 
 def check_metadata(metadata: dict, version: str, arch: str) -> None:
+    if not isinstance(metadata, dict):
+        raise ValueError("Snap metadata must be a YAML mapping")
     expected = {"name": "zephyr", "version": version, "base": "core24",
                 "grade": "stable", "confinement": "classic", "architectures": [arch]}
     for key, value in expected.items():
@@ -80,6 +121,8 @@ def check_metadata(metadata: dict, version: str, arch: str) -> None:
 
 
 def validate(artifact: Path, version: str, arch: str) -> None:
+    if not SEMVER_PATTERN.fullmatch(version):
+        raise ValueError(f"Expected a numeric version without leading zeros, got {version!r}")
     scratch = Path(os.environ.get("TMPDIR", Path.home() / ".cache/zephyr"))
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="zephyr-snap-check.", dir=scratch) as directory:
@@ -94,16 +137,19 @@ def validate(artifact: Path, version: str, arch: str) -> None:
             raise ValueError("Snap launcher is not executable")
         if not list((image / "lib/app").glob("desktopApp-*.jar")):
             raise ValueError("Application jar is missing")
-        skiko = list((image / "lib/app").glob("libskiko-linux-*.so"))
-        if len(skiko) != 1:
-            raise ValueError("Expected one extracted native Skiko library")
-        check_elf(skiko[0], arch)
-        for relative in (f"usr/share/applications/{APP_ID}.desktop",
+        check_skiko(image, arch)
+        check_app_config(image, version)
+        for relative in ("meta/gui/zephyr.desktop",
+                         f"usr/share/applications/{APP_ID}.desktop",
                          f"usr/share/icons/hicolor/scalable/apps/{APP_ID}.svg",
                          f"usr/share/metainfo/{APP_ID}.metainfo.xml", "meta/gui/icon.png",
                          "snap/manifest.yaml", "snap/snapcraft.yaml"):
             if not (root / relative).is_file():
                 raise ValueError(f"Snap content missing: {relative}")
+        for desktop_rel in ("meta/gui/zephyr.desktop", f"usr/share/applications/{APP_ID}.desktop"):
+            if "[Desktop Entry]" not in (root / desktop_rel).read_text():
+                raise ValueError(f"Snap desktop entry is invalid: {desktop_rel}")
+        check_appstream(root / f"usr/share/metainfo/{APP_ID}.metainfo.xml", version)
         font_config = ET.parse(root / "etc/fonts/fonts.conf").getroot()
         if not any(node.get("prefix") == "relative" and node.text == "../../usr/share/fonts"
                    for node in font_config.findall("dir")):
@@ -111,6 +157,8 @@ def validate(artifact: Path, version: str, arch: str) -> None:
         if not list((root / "usr/share/fonts").rglob("*.ttf")):
             raise ValueError("Bundled fallback fonts are missing")
         manifest = yaml.safe_load((root / "snap/manifest.yaml").read_text())
+        if not isinstance(manifest, dict):
+            raise ValueError("Snap build manifest must be a YAML mapping")
         packages = manifest.get("parts", {}).get("runtime-dependencies", {}).get("stage-packages", [])
         if not packages or not any(str(package).startswith("libx11-6=") for package in packages):
             raise ValueError("Snap build metadata is missing versioned stage-package dependencies")
@@ -138,7 +186,7 @@ def main() -> None:
             print(prepare(args.root, args.destination, args.arch))
         else:
             validate(args.artifact, args.version, args.arch)
-    except (ValueError, OSError, ET.ParseError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, ET.ParseError, subprocess.CalledProcessError, yaml.YAMLError, RuntimeError) as error:
         parser.exit(1, f"Snap validation failed: {error}\n")
 
 

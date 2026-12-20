@@ -137,6 +137,37 @@ class ZephyrActionContractTest {
         assertFailsWith<IllegalArgumentException> {
             ZephyrActionDescriptor("zephyr.read.bad\u0000id", "Title", "Description", requiresReview = false)
         }
+        for (nonV1Id in listOf("plugin.custom", "zephyr.write.install", "zephyr.read.", "zephyr.review.", "zephyr.read.   ")) {
+            assertFailsWith<IllegalArgumentException>("id=$nonV1Id requiresReview=false") {
+                ZephyrActionDescriptor(nonV1Id, "Title", "Description", requiresReview = false)
+            }
+            assertFailsWith<IllegalArgumentException>("id=$nonV1Id requiresReview=true") {
+                ZephyrActionDescriptor(nonV1Id, "Title", "Description", requiresReview = true)
+            }
+        }
+
+        val maxParamKey = "k".repeat(MAX_ACTION_ID_LENGTH)
+        val validWithMaxParam =
+            ZephyrActionDescriptor(
+                id = "zephyr.read.custom-check",
+                title = "Title",
+                description = "Description",
+                requiresReview = false,
+                allowedParameters = setOf(maxParamKey),
+            )
+        assertEquals(setOf(maxParamKey), validWithMaxParam.allowedParameters)
+
+        for (badParamKey in listOf("", "   ", "k".repeat(MAX_ACTION_ID_LENGTH + 1), "bad\nkey", "bad\u0000key")) {
+            assertFailsWith<IllegalArgumentException>("paramKey=$badParamKey") {
+                ZephyrActionDescriptor(
+                    id = "zephyr.read.custom-check",
+                    title = "Title",
+                    description = "Description",
+                    requiresReview = false,
+                    allowedParameters = setOf(badParamKey),
+                )
+            }
+        }
     }
 
     @Test

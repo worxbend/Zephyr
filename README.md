@@ -1,7 +1,7 @@
 # Zephyr
 
-A desktop GUI for [SDKMAN](https://sdkman.io/) built with Kotlin Multiplatform and Compose Desktop.
-Zephyr wraps the SDKMAN CLI and local filesystem — it does not reimplement package management.
+A self-contained desktop manager for [SDKMAN](https://sdkman.io/) toolchains built with Kotlin Multiplatform and Compose Desktop.
+Zephyr implements the SDKMAN API v2 and `$SDKMAN_DIR` filesystem contracts natively in pure Kotlin — zero Bash or `sdkman-init.sh` execution — and works either standalone or alongside an existing SDKMAN CLI installation.
 
 [Explore the microsite and Linux installation guide](https://worxbend.github.io/Zephyr/).
 
@@ -11,7 +11,7 @@ Zephyr wraps the SDKMAN CLI and local filesystem — it does not reimplement pac
 
 Linux releases provide AppImage, Snap, and Flatpak bundles for `amd64` and
 `arm64`. Download the available artifacts and `SHA256SUMS` from
-[GitHub Releases](https://github.com/w0rxbend/Zephyr/releases). Packaging,
+[GitHub Releases](https://github.com/worxbend/Zephyr/releases). Packaging,
 local build commands, Snap Store prerequisites, and Flatpak/Flathub scope are
 documented in [`DISTRIBUTION.md`](DISTRIBUTION.md).
 
@@ -180,15 +180,15 @@ Navigation is grouped into Workspace, Discover, Maintenance, and application sec
 
 ### Enterprise proxy
 
-- Settings accepts an explicit proxy hostname, port, and optional username for SDKMAN network commands.
+- Settings accepts an explicit proxy hostname, port, and optional username for SDKMAN API v2 and artifact downloads.
 - Proxy passwords are stored and retrieved only through Linux Secret Service via `secret-tool`; if it is unavailable, Zephyr refuses to persist the password.
-- Credentials never enter app preferences or shell command text. They are URL-encoded and scoped to the SDKMAN child-process environment.
-- Connectivity diagnostics use the same proxy environment as SDKMAN reads while keeping credentials out of the curl argument list.
+- Credentials never enter app preferences, logs, or command-line arguments. They are bound to the configured proxy identity and supplied only to the scoped JDK 21 `HttpClient` proxy authenticator.
+- Connectivity diagnostics use the same native HTTP client and proxy route as SDKMAN metadata and artifact requests.
 
 ### Custom SDKMAN home
 
 - Settings can select a machine-specific SDKMAN home through the native directory chooser.
-- Zephyr validates that `bin/sdkman-init.sh` is a regular file and `candidates/` is a directory before saving the normalized path.
+- Zephyr validates that the selected home is a real non-symlink directory containing a non-symlink `candidates/` directory (and, if a coexisting CLI install is present, that `bin/sdkman-init.sh` is a non-symlink regular file) before saving the normalized path.
 - Clearing the override returns startup discovery to `SDKMAN_DIR` and then the standard user-home location; changes apply after restart.
 
 ### Portable preferences
@@ -218,8 +218,8 @@ Navigation is grouped into Workspace, Discover, Maintenance, and application sec
 ### Activated terminals
 
 - Installed JDK and SDK versions expose a **Terminal** action and matching right-click entry.
-- Zephyr opens a supported Linux terminal, sources SDKMAN, and runs `sdk use` only inside the launched child shell.
-- SDKMAN home, candidate, and version values travel through child-process environment variables rather than interpolated shell text; persisted defaults remain unchanged.
+- Zephyr opens a supported Linux terminal and activates the chosen version directly through child-process environment variables (`SDKMAN_DIR`, `<UPPERCASE_CANDIDATE>_HOME`, and prepending the version's `bin` directory or root to `PATH`) without sourcing `sdkman-init.sh`.
+- Activation works in both standalone and CLI-coexisting modes, keeps values out of interpolated shell text, and leaves persisted defaults unchanged.
 
 ### Environment snapshots
 
@@ -326,7 +326,7 @@ Shows the full SDKMAN remote catalog with display names, descriptions, stable ve
 
 ### Package detail pages
 
-- Version list merged from the local filesystem and `sdk list <candidate>` remote output.
+- Version list merged from the local filesystem and SDKMAN API v2 candidate version endpoints.
 - Each version row shows installed, default, available, and local-only status.
 - Actions per version: **Install**, **Set as Default**, **Uninstall**.
 - Non-default installed versions expose **Make default** directly.
@@ -377,8 +377,8 @@ Every SDKMAN mutation is reviewed before execution:
 ### SDKMAN maintenance
 
 - **Refresh** — reloads the local filesystem state.
-- **Metadata** — runs `sdk update` to refresh the remote candidate catalog. Runs automatically before the first Browse load, at most once per load and only while no task is running or under review; otherwise Browse shows cached metadata and refreshes on the next idle visit.
-- **Check Updates** — runs `sdk selfupdate` after a confirmation dialog. SDKMAN may update itself if a new version is available.
+- **Metadata** — queries SDKMAN API v2 to refresh the remote candidate catalog and atomically update `$SDKMAN_DIR/var/candidates`. Runs automatically before the first Browse load, at most once per load and only while no task is running or under review; otherwise Browse shows cached metadata and refreshes on the next idle visit.
+- **Check Updates** — verifies the native `$SDKMAN_DIR` layout, probes SDKMAN API connectivity, and refreshes `$SDKMAN_DIR/var/candidates` after confirmation (without running external shell `sdk selfupdate` scripts).
 
 ### Connectivity awareness
 
@@ -393,7 +393,7 @@ Every SDKMAN mutation is reviewed before execution:
 
 Diagnostics independently checks:
 
-- Required SDKMAN initialization and command scripts.
+- SDKMAN home directory safety and optional coexisting CLI paths (verifying `bin/sdkman-init.sh` is a regular non-symlink file when present).
 - Availability of the candidates directory.
 - Malformed, non-directory, or symlinked candidate entries.
 - Malformed, non-directory, or symlinked version entries.
@@ -421,22 +421,19 @@ The Overview health panel summarizes failures, while Diagnostics preserves every
 
 ## SDKMAN Integration
 
-Zephyr reads installed candidates directly from the filesystem:
+Zephyr implements the SDKMAN API v2 protocol and `$SDKMAN_DIR` filesystem contracts natively in Kotlin (see [`docs/SDKMAN_CORE_SPEC.md`](docs/SDKMAN_CORE_SPEC.md)), with zero Bash or `sdkman-init.sh` subprocess execution and zero remote shell hook execution:
 
 ```text
 ~/.sdkman/candidates/<candidate>/<version>/   ← installed version
-~/.sdkman/candidates/<candidate>/current      ← symlink to persisted default version
+~/.sdkman/candidates/<candidate>/current      ← relative symlink to persisted default version
+~/.sdkman/var/candidates                      ← cached candidate list from API v2
+~/.sdkman/var/metadata/<c>-<v>.headers        ← persisted broker X-Sdkman-* headers
+~/.sdkman/etc/config                          ← SDKMAN key=value configuration
 ```
 
-Remote versions come from `sdk list <candidate>`. The two sets are merged by version identifier to produce the local-only status.
-
-All CLI commands run through a non-interactive `/bin/bash` process after sourcing `sdkman-init.sh`:
-
-```bash
-source "$SDKMAN_DIR/bin/sdkman-init.sh" && sdk list java
-```
-
-The UI never constructs shell strings directly. All commands go through a typed `SdkmanCommand` sealed interface implemented in `jvmMain`.
+- **Standalone and CLI-coexisting modes:** Zephyr works out of the box without requiring Bash `sdkman-cli` to be installed (it can initialize `$SDKMAN_DIR` directly), while remaining 100% interoperable with an existing `sdkman-cli` or `sdkman-cli-native` installation.
+- **Native remote transport & extraction:** Catalogs, version lists, validation, and two-phase broker downloads run over JDK 21 `HttpClient` with strict HTTPS enforcement, JCA checksum verification (`SHA-512`, `SHA-256`, `SHA-1`, `MD5`), hardened `.zip`/`.tar.gz` extraction with zip-slip/zip-bomb guards, native Kotlin layout normalization, and atomic promotion.
+- **Typed command plans:** All mutations flow through validated domain plans and `SdkmanRepository` contracts; the UI never constructs shell strings.
 
 ---
 
@@ -454,13 +451,10 @@ Captured from the running Linux application, with SDKMAN paths hidden.
 
 ## Running
 
-Requires SDKMAN to be installed. If SDKMAN is not detected the app shows an error page with install instructions and a **Retry** button.
+Works standalone (Zephyr can initialize `$SDKMAN_DIR` directly if none exists yet) or alongside an existing SDKMAN CLI installation discovered via `SDKMAN_DIR`, `~/.sdkman`, or a custom home configured in Settings.
 
 ```bash
-# Hot reload (recommended during development)
-./gradlew :desktopApp:hotRun --auto
-
-# Standard run
+# Run the desktop application
 ./gradlew :desktopApp:run
 ```
 
@@ -516,22 +510,21 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for enforced boundaries and verification 
 
 | Module | Content |
 | --- | --- |
-| `shared/commonMain` | Domain models, repository interface, ViewModel, all Compose UI |
-| `shared/jvmMain` | SDKMAN filesystem integration (Okio), CLI execution (Apache Commons Exec) |
-| `shared/commonTest`, `shared/jvmTest` | UI interaction, integration, and parser tests |
-| `desktopApp` | JVM entry point and window configuration |
+| `shared/commonMain` | Domain models, repository/service contracts, application coordinators, ViewModel, all Compose UI |
+| `shared/jvmMain` | Native pure-Kotlin SDKMAN API v2 & `$SDKMAN_DIR` core (`java.net.http`, `java.nio.file`, Okio), desktop/preferences/Secret Service adapters |
+| `shared/commonTest`, `shared/jvmTest` | UI interaction, protocol/filesystem/archive integration, and parser tests |
+| `desktopApp` | JVM entry point, runtime composition, and window lifecycle |
 
-Source set boundaries are strict: `commonMain` contains no JVM-only APIs. Process execution, filesystem access, and OS environment reads live entirely in `jvmMain`.
+Source set boundaries are strict: `commonMain` contains no JVM-only APIs. Network transport, filesystem access, preferences/secret storage, and OS environment reads live entirely in `jvmMain`, and `jvmMain/sdkman` is statically guarded against process spawning and remote `/hooks/` calls.
 
 ### Key dependencies
 
 | Library | Use |
 | --- | --- |
-| Compose Multiplatform | UI framework |
-| Okio | `~/.sdkman` filesystem operations; `FakeFileSystem` in tests |
-| Apache Commons Exec | SDKMAN CLI process execution with timeouts and stream capture |
-| kotlinx.coroutines | Async state management, background dispatcher for IO |
-| androidx.lifecycle | `ViewModel` and `StateFlow`-based UI state |
+| Compose Multiplatform | UI framework and Material 3 desktop components |
+| Okio | `$SDKMAN_DIR` inspection and `FakeFileSystem` test doubles |
+| kotlinx.coroutines | Async state management, structured concurrency, and Swing/IO dispatchers |
+| JDK 21 (`java.net.http`, `java.nio.file`, `java.prefs`, `jdk.crypto.ec`) | Native SDKMAN API v2 HTTP/TLS client, atomic filesystem operations, archive/checksum verification, and desktop preferences |
 
 ---
 

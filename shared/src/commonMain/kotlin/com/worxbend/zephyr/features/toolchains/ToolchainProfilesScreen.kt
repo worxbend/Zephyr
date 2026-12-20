@@ -33,6 +33,7 @@ import com.worxbend.zephyr.ZephyrToolbarButton
 import com.worxbend.zephyr.compareProjectToolchainByState
 import com.worxbend.zephyr.desiredStateFromProfileOrNull
 import com.worxbend.zephyr.domain.DesiredToolchainState
+import com.worxbend.zephyr.domain.MAX_TOOLCHAIN_PROFILE_NAME_LENGTH
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
@@ -45,6 +46,7 @@ import com.worxbend.zephyr.settings.ToolchainProfileValidationIssue
 import com.worxbend.zephyr.settings.captureActiveDefaultTargets
 import com.worxbend.zephyr.settings.isValid
 import com.worxbend.zephyr.settings.sanitizeToolchainProfileName
+import com.worxbend.zephyr.settings.validationError
 import com.worxbend.zephyr.settings.validationIssue
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
@@ -133,6 +135,8 @@ internal fun ToolchainProfilesScreen(
                             when (validationIssue) {
                                 ToolchainProfileValidationIssue.BlankName,
                                 ToolchainProfileValidationIssue.ControlCharactersInName,
+                                ToolchainProfileValidationIssue.OuterWhitespace,
+                                ToolchainProfileValidationIssue.NameTooLong,
                                 -> {
                                     ProfileActivationStatus.InvalidName
                                 }
@@ -174,6 +178,7 @@ internal fun ToolchainProfilesScreen(
                             activationPlan = activationPlan,
                             desiredState = desiredState,
                             status = status,
+                            validationError = profile.validationError(),
                             missingCount = missingCount,
                             defaultChangeCount = defaultChangeCount,
                             targetBadges = targetBadges,
@@ -199,7 +204,7 @@ internal fun ToolchainProfilesScreen(
                                             }
 
                                             ProfileActivationStatus.InvalidName -> {
-                                                "Profile name is blank or contains unsupported control characters"
+                                                presentation.validationError ?: "Profile name is invalid"
                                             }
 
                                             ProfileActivationStatus.InvalidTargets -> {
@@ -277,11 +282,13 @@ internal fun ToolchainProfilesScreen(
                             ZephyrToolbarButton(
                                 label = "Delete profile",
                                 onClick = {
-                                    onSettingsChange {
-                                        it.copy(
-                                            toolchainProfiles =
-                                                it.toolchainProfiles.filterIndexed { i, _ -> i != index },
-                                        )
+                                    onSettingsChange { current ->
+                                        val updated = current.toolchainProfiles.removeProfileAtOrByValue(index, profile)
+                                        if (updated === current.toolchainProfiles) {
+                                            current
+                                        } else {
+                                            current.copy(toolchainProfiles = updated)
+                                        }
                                     }
                                 },
                             )
@@ -317,7 +324,9 @@ private fun ToolchainProfileCreationPanel(
         ) {
             OutlinedTextField(
                 value = profileName,
-                onValueChange = { profileName = it.filterNot(Char::isControlCharacter).take(60) },
+                onValueChange = {
+                    profileName = it.filterNot(Char::isControlCharacter).take(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+                },
                 modifier = Modifier.width(300.dp),
                 singleLine = true,
                 label = { Text("Profile name") },
@@ -361,14 +370,33 @@ private data class ToolchainProfilePresentation(
     val activationPlan: List<PlannedSdkmanCommand>,
     val desiredState: DesiredToolchainState?,
     val status: ProfileActivationStatus,
+    val validationError: String?,
     val missingCount: Int,
     val defaultChangeCount: Int,
     val targetBadges: List<ProfileTargetBadge>,
 )
+
+internal fun List<ToolchainProfile>.removeProfileAtOrByValue(
+    index: Int,
+    profile: ToolchainProfile,
+): List<ToolchainProfile> {
+    val removalIndex =
+        if (getOrNull(index) == profile) {
+            index
+        } else {
+            indexOf(profile)
+        }
+    return if (removalIndex >= 0) {
+        filterIndexed { i, _ -> i != removalIndex }
+    } else {
+        this
+    }
+}
 
 internal fun ProjectTargetStatus.badgeTone(): BadgeTone =
     when (this) {
         ProjectTargetStatus.Current -> BadgeTone.Success
         ProjectTargetStatus.DefaultChange -> BadgeTone.Primary
         ProjectTargetStatus.Install -> BadgeTone.Warning
+        ProjectTargetStatus.Invalid -> BadgeTone.Error
     }

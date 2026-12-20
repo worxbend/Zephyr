@@ -7,11 +7,20 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.stream.Stream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -247,6 +256,148 @@ class PlatformJvmTest {
                 }
             }
         }
+
+    @Test
+    fun readGsettingsTreatsCleanlyExitedHelperChildAsNormalCompletionWithoutGroupKill() =
+        runBlocking {
+            val helper = ProcessBuilder("/usr/bin/true").start()
+            assertTrue(helper.waitFor(5, TimeUnit.SECONDS))
+            val exitedHandle = helper.toHandle()
+            assertFalse(exitedHandle.isAlive)
+
+            withExecutable("exit 0") { executable ->
+                val signalCalls = mutableListOf<List<String>>()
+                val output =
+                    readGsettings(
+                        schema = "org.gnome.desktop.interface",
+                        key = "color-scheme",
+                        executable = executable.toFile(),
+                        timeoutMillis = 5_000L,
+                        launchProcess = {
+                            FakeGsettingsProcess(
+                                stdout = ByteArrayInputStream("'prefer-dark'\n".toByteArray(StandardCharsets.UTF_8)),
+                                descendantHandles = listOf(exitedHandle),
+                            )
+                        },
+                        signalLauncher = { builder ->
+                            synchronized(signalCalls) {
+                                signalCalls += builder.command().toList()
+                            }
+                            CompletedProcess()
+                        },
+                    )
+                assertEquals("'prefer-dark'", output?.trim())
+                assertTrue(signalCalls.isEmpty(), "Cleanly exited helper child must not trigger process-group kill: $signalCalls")
+            }
+        }
+
+    @Test
+    fun readGsettingsInterruptsBlockedReaderAndOffloadsBlockingStreamCloseOnTimeout() =
+        runBlocking {
+            withExecutable("exit 0") { executable ->
+                val readEntered = CountDownLatch(1)
+                val readerInterrupted = CountDownLatch(1)
+                val closeEntered = CountDownLatch(1)
+                val releaseClose = CountDownLatch(1)
+                val releaseRead = CountDownLatch(1)
+                val closeCalledOnCallerThread = AtomicBoolean(false)
+                val callerThread = Thread.currentThread()
+
+                val blockingInput =
+                    object : InputStream() {
+                        override fun read(): Int {
+                            readEntered.countDown()
+                            try {
+                                releaseRead.await(10, TimeUnit.SECONDS)
+                            } catch (_: InterruptedException) {
+                                readerInterrupted.countDown()
+                                throw IOException("reader interrupted")
+                            }
+                            return -1
+                        }
+
+                        override fun read(
+                            b: ByteArray,
+                            off: Int,
+                            len: Int,
+                        ): Int = read()
+
+                        override fun close() {
+                            if (Thread.currentThread() === callerThread) {
+                                closeCalledOnCallerThread.set(true)
+                            }
+                            closeEntered.countDown()
+                            releaseClose.await(10, TimeUnit.SECONDS)
+                        }
+                    }
+
+                val fakeProcess = FakeGsettingsProcess(stdout = blockingInput, initiallyAlive = true)
+                try {
+                    val startedNanos = System.nanoTime()
+                    val result =
+                        readGsettings(
+                            schema = "org.gnome.desktop.interface",
+                            key = "color-scheme",
+                            executable = executable.toFile(),
+                            timeoutMillis = 50L,
+                            launchProcess = { fakeProcess },
+                            signalLauncher = { CompletedProcess() },
+                        )
+                    val elapsedMillis = (System.nanoTime() - startedNanos) / 1_000_000
+                    assertNull(result)
+                    assertTrue(elapsedMillis < 3_000L, "Blocking stream close must be offloaded to daemon thread, took ${elapsedMillis}ms")
+                    assertTrue(readEntered.await(5, TimeUnit.SECONDS))
+                    assertTrue(readerInterrupted.await(5, TimeUnit.SECONDS), "Blocked reader thread must be interrupted on timeout")
+                    assertTrue(closeEntered.await(5, TimeUnit.SECONDS), "Stream close daemon should run")
+                    assertFalse(closeCalledOnCallerThread.get(), "Stream close must not block caller thread")
+                } finally {
+                    releaseRead.countDown()
+                    releaseClose.countDown()
+                    fakeProcess.destroyForcibly()
+                }
+            }
+        }
+
+    private class FakeGsettingsProcess(
+        private val stdout: InputStream,
+        private val descendantHandles: List<ProcessHandle> = emptyList(),
+        initiallyAlive: Boolean = false,
+    ) : Process() {
+        private val alive = AtomicBoolean(initiallyAlive)
+        private val exited = CountDownLatch(if (initiallyAlive) 1 else 0)
+
+        override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+
+        override fun getInputStream(): InputStream = stdout
+
+        override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+
+        override fun waitFor(): Int {
+            exited.await()
+            return 0
+        }
+
+        override fun exitValue(): Int {
+            if (alive.get()) throw IllegalThreadStateException("still alive")
+            return 0
+        }
+
+        override fun destroy() {
+            alive.set(false)
+            exited.countDown()
+        }
+
+        override fun destroyForcibly(): Process {
+            destroy()
+            return this
+        }
+
+        override fun isAlive(): Boolean = alive.get()
+
+        override fun pid(): Long = 42_424L
+
+        override fun descendants(): Stream<ProcessHandle> = descendantHandles.stream()
+    }
 
     private suspend fun withExecutable(
         body: String,

@@ -77,6 +77,7 @@ import com.worxbend.zephyr.domain.StorageInventory
 import com.worxbend.zephyr.domain.StorageMeasurement
 import com.worxbend.zephyr.domain.UninstallTarget
 import com.worxbend.zephyr.domain.VersionStorage
+import com.worxbend.zephyr.domain.ZEPHYR_VERSION
 import com.worxbend.zephyr.domain.recoveryGuidance
 import com.worxbend.zephyr.domain.resumableCommands
 import com.worxbend.zephyr.features.catalog.BrowseScreen
@@ -2478,6 +2479,10 @@ class HermeticFeatureRoutesTest {
                 ).performScrollTo().assertExists()
                 onNodeWithText("Selection is accepted only when bin/sdkman-init.sh and candidates/ are present.")
                     .assertDoesNotExist()
+                onNodeWithText("Use proxy for Zephyr's SDKMAN API v2 requests and downloads")
+                    .performScrollTo()
+                    .assertExists()
+                onNodeWithText("Use proxy for SDKMAN network commands").assertDoesNotExist()
 
                 runOnIdle { route = "overview" }
                 onNodeWithText("SDKMAN engine ready").performScrollTo().assertExists()
@@ -2496,8 +2501,13 @@ class HermeticFeatureRoutesTest {
                 onNodeWithContentDescription("Copy SDKMAN engine").assertExists()
                 onNodeWithText("CLI version").assertDoesNotExist()
                 onNodeWithText("Zephyr Native Core (SDKMAN API v2; CLI 5.19.0)").assertExists()
+                onNodeWithText("SDKMAN API v2 catalog and verification state").assertExists()
+                onNodeWithText("SDKMAN verification & sync").assertExists()
+                onNodeWithText("Catalog and updater state").assertDoesNotExist()
+                onNodeWithText("SDKMAN update").assertDoesNotExist()
 
                 runOnIdle { route = "about" }
+                onNodeWithText("Version $ZEPHYR_VERSION").performScrollTo().assertExists()
                 onNodeWithText("native Kotlin SDKMAN API v2 core", substring = true).performScrollTo().assertExists()
                 onNodeWithText("\$SDKMAN_DIR interoperability", substring = true).assertExists()
                 onNodeWithText("delegates package management to SDKMAN", substring = true).assertDoesNotExist()
@@ -2654,6 +2664,57 @@ class HermeticFeatureRoutesTest {
                 onNodeWithText("Installed gradle 9.0").assertIsDisplayed()
                 onNodeWithText("Outcome requires verification").assertIsDisplayed()
                 onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertExists()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun overviewFavoritedJavaNavigatesToJdkDetailRoute() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            val repository =
+                repositoryCalls.repository { method, _ ->
+                    when (method) {
+                        "detect" -> SdkmanStatus(true, "memory-home")
+                        "cliVersion" -> "5.19.0"
+                        "installedCandidates" -> emptyList<Any>()
+                        "cachedCatalog" -> null
+                        "catalog" -> emptyList<Any>()
+                        "checkConnectivity" -> ConnectivityStatus(ConnectivityState.Online)
+                        "mergedCandidate" -> null
+                        "integrityChecks" -> emptyList<Any>()
+                        "protectedVersions" -> emptySet<Any>()
+                        else -> repositoryCalls.reject(method)
+                    }
+                }
+            val viewModel = ZephyrViewModel(repository, UnconfinedTestDispatcher())
+            try {
+                assertEquals(ZephyrRoute.JdkDetail("java"), detailRouteFor("java", null))
+                assertEquals(ZephyrRoute.JdkDetail("custom-jdk"), detailRouteFor("custom-jdk", CandidateKind.Jdk))
+                assertEquals(ZephyrRoute.SdkDetail("gradle"), detailRouteFor("gradle", CandidateKind.Sdk))
+
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    MemoryRouteHost(ports) {
+                        OverviewScreen(
+                            state = ready,
+                            viewModel = viewModel,
+                            settings = AppSettings(favoriteCandidates = setOf("java", "gradle")),
+                            onSettingsChange = {},
+                        )
+                    }
+                }
+                waitForIdle()
+
+                onNodeWithText("JDK").performScrollTo().performClick()
+                waitForIdle()
+                assertEquals(ZephyrRoute.JdkDetail("java"), (viewModel.state.value as ZephyrUiState.Ready).route)
+
+                onNodeWithText("Gradle").performScrollTo().performClick()
+                waitForIdle()
+                assertEquals(ZephyrRoute.SdkDetail("gradle"), (viewModel.state.value as ZephyrUiState.Ready).route)
             } finally {
                 viewModel.close()
             }

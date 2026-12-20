@@ -31,6 +31,7 @@ fun SdkmanTransaction.recoveryGuidance(): RecoveryGuidance =
                     listOf(
                         RecoveryAction.RefreshMetadata,
                         RecoveryAction.OpenDiagnostics,
+                        RecoveryAction.Retry,
                     ),
             )
         }

@@ -7,6 +7,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.decodeToImageBitmap
+import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowState
@@ -47,12 +50,31 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.awt.Dimension
+import java.io.InputStream
 import kotlin.system.exitProcess
 
 private const val SETTINGS_NOT_SAVED_FAILURE = "Settings have not been durably saved."
 private const val SETTINGS_TIMEOUT_FAILURE = "Settings shutdown timed out; saving may still be in progress."
 private const val DEFAULT_SHUTDOWN_FAILURE = "Task shutdown or receipt persistence was not acknowledged."
 private const val SHUTDOWN_HOOK_TIMEOUT_MILLIS = 5_000L
+private const val WINDOW_ICON_RESOURCE = "com.worxbend.zephyr.png"
+
+internal fun loadWindowIcon(
+    resourcePath: String = WINDOW_ICON_RESOURCE,
+    openResource: (String) -> InputStream? = { path ->
+        Thread.currentThread().contextClassLoader?.getResourceAsStream(path)
+            ?: RuntimeAdapters::class.java.classLoader?.getResourceAsStream(path)
+    },
+): Painter? =
+    try {
+        openResource(resourcePath)?.use { stream ->
+            val bytes = stream.readBytes()
+            if (bytes.isEmpty()) null else BitmapPainter(bytes.decodeToImageBitmap())
+        }
+    } catch (failure: Exception) {
+        ZephyrLogger.warn("Unable to load desktop window icon.", failure)
+        null
+    }
 
 internal data class CloseAttempt(
     val token: Int,
@@ -167,9 +189,10 @@ internal fun runShutdownHook(
     runtime: AppRuntime,
     timeoutMillis: Long = SHUTDOWN_HOOK_TIMEOUT_MILLIS,
 ) {
+    require(timeoutMillis > 0L) { "Shutdown hook timeout must be positive." }
     runShutdownHook(
         isClosed = { runtime.isClosed },
-        requestClose = { runtime.requestClose(retry = false, settingsTimeoutMillis = timeoutMillis) },
+        requestClose = { runtime.requestCloseForShutdownHook(timeoutMillis = timeoutMillis) },
         closeBestEffort = runtime::closeBestEffort,
         timeoutMillis = timeoutMillis,
     )
@@ -181,6 +204,7 @@ internal fun runShutdownHook(
     closeBestEffort: () -> Unit,
     timeoutMillis: Long = SHUTDOWN_HOOK_TIMEOUT_MILLIS,
 ) {
+    require(timeoutMillis > 0L) { "Shutdown hook timeout must be positive." }
     if (isClosed()) return
     val saved =
         try {
@@ -224,10 +248,12 @@ fun main() {
                         )
                     }
 
+                val windowIcon = remember { loadWindowIcon() }
                 Window(
                     onCloseRequest = { closeStateMachine.requestWindowClose() },
                     state = remember { WindowState(width = 1280.dp, height = 820.dp) },
                     title = "Zephyr",
+                    icon = windowIcon,
                 ) {
                     LaunchedEffect(window) { window.minimumSize = Dimension(800, 600) }
                     val currentSettings by runtime.settings.state.collectAsState()

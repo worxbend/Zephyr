@@ -2,6 +2,7 @@ package com.worxbend.zephyr.sdkman
 
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.RemoteAvailability
+import com.worxbend.zephyr.domain.containsControlCharacters
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -135,6 +136,82 @@ class SdkmanApiResponseParserTest {
         assertNotNull(gradleItem)
         assertNull(kotlinItem.websiteUrl, "Credential-bearing website URL must be rejected")
         assertEquals("https://gradle.org/", gradleItem.websiteUrl)
+    }
+
+    @Test
+    fun parsesJavaVersionsListDefaultMarkersAsInstalledEvenWithoutStatusColumn() {
+        val tableWithoutStatus =
+            """
+            ================================================================================
+            Available Java Versions for Linux 64bit
+            ================================================================================
+             Vendor         | Use | Version            | Identifier
+            --------------------------------------------------------------------------------
+             Corretto       |     | 26.0.2.0+11.1      | 26.0.2.0+11.1-amzn
+             Temurin        | >>> | 25.0.5.1+2         | 25.0.5.1+2-tem
+             Zulu           | current | 21.0.5         | 21.0.5-zulu
+            ================================================================================
+            """.trimIndent()
+
+        val report = SdkmanApiResponseParser.parseJavaVersionsList(tableWithoutStatus)
+        assertTrue(report.isTrusted, report.issues.toString())
+
+        val corretto = report.versions.first { it.version == "26.0.2.0+11.1-amzn" }
+        val temurin = report.versions.first { it.version == "25.0.5.1+2-tem" }
+        val zulu = report.versions.first { it.version == "21.0.5-zulu" }
+
+        assertFalse(corretto.isDefault)
+        assertFalse(corretto.isInstalled)
+        assertTrue(temurin.isDefault)
+        assertTrue(temurin.isInstalled, "Default row marked with '>>>' must report isInstalled = true")
+        assertTrue(zulu.isDefault)
+        assertTrue(zulu.isInstalled, "Default row marked with 'current' must report isInstalled = true")
+    }
+
+    @Test
+    fun catalogParserSanitizesControlCharactersPreservesShortDashLinesAndExtractsLastValidVersionToken() {
+        val catalog =
+            """
+            ================================================================================
+            Available Candidates
+            ================================================================================
+            --------------------------------------------------------------------------------
+            Scala (JVM) (3.6.2)                                  https://www.scala-lang.org/
+
+            Object-oriented meets functional programming.
+            --- note: supports JVM\u0007 and native\u001b[31m targets\u0000\u007f\u0085.
+
+                                                                    ${'$'} sdk install scala
+            --------------------------------------------------------------------------------
+            Tool (2.0.0) (beta preview)                                https://example.org/
+
+            \u0000\u0007\u001b
+
+                                                                    ${'$'} sdk install tool
+            --------------------------------------------------------------------------------
+            """.trimIndent()
+                .replace("\\u0007", "\u0007")
+                .replace("\\u001b", "\u001b")
+                .replace("\\u0000", "\u0000")
+                .replace("\\u007f", "\u007f")
+                .replace("\\u0085", "\u0085")
+
+        val items = SdkmanApiResponseParser.parseCatalog(catalog, emptySet())
+        val scala = items.firstOrNull { it.name == "scala" }
+        val tool = items.firstOrNull { it.name == "tool" }
+        assertNotNull(scala)
+        assertNotNull(tool)
+
+        assertEquals("Scala", scala.displayName)
+        assertEquals("3.6.2", scala.stableVersion)
+        assertEquals("https://www.scala-lang.org/", scala.websiteUrl)
+        val scalaDesc = scala.description
+        assertNotNull(scalaDesc)
+        assertFalse(scalaDesc.containsControlCharacters(), "Description must not contain control characters: $scalaDesc")
+        assertTrue("--- note: supports JVM" in scalaDesc, "Short '---' line in description must not split candidate block")
+
+        assertEquals("2.0.0", tool.stableVersion)
+        assertNull(tool.description, "Control-character-only description must collapse to null")
     }
 
     private fun candidateVersion(version: String): CandidateVersion =

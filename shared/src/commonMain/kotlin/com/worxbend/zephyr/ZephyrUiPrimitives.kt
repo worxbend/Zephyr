@@ -271,9 +271,18 @@ internal fun CopyTextButton(
 ) {
     val clipboard = LocalAppServices.current.clipboardService
     var result by remember(text) { mutableStateOf<Boolean?>(null) }
+    val resultDescription =
+        when (result) {
+            true -> "Copied"
+            false -> "Copy failed"
+            null -> null
+        }
     val buttonModifier =
-        if (contentDescription != null) {
-            modifier.semantics { this.contentDescription = contentDescription }
+        if (contentDescription != null || resultDescription != null) {
+            modifier.semantics {
+                contentDescription?.let { this.contentDescription = it }
+                resultDescription?.let { stateDescription = it }
+            }
         } else {
             modifier
         }
@@ -283,13 +292,7 @@ internal fun CopyTextButton(
         },
         modifier = buttonModifier,
     ) {
-        Text(
-            when (result) {
-                true -> "Copied"
-                false -> "Copy failed"
-                null -> label
-            },
-        )
+        Text(resultDescription ?: label)
     }
 }
 
@@ -426,6 +429,8 @@ internal fun AccordionHeader(
     onClick: () -> Unit,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    actionLeadingGlyph: String? = null,
+    actionContentDescription: String? = null,
 ) {
     val metrics = LocalZephyrMetrics.current
     val rowShape = RoundedCornerShape(metrics.cornerRadius)
@@ -458,22 +463,38 @@ internal fun AccordionHeader(
         if (actionLabel != null && onAction != null) {
             var actionFocused by remember { mutableStateOf(false) }
             val actionShape = RoundedCornerShape(5.dp)
-            Text(
-                actionLabel,
+            Row(
                 modifier =
                     Modifier
+                        .heightIn(min = metrics.controlHeight)
                         .clip(actionShape)
                         .border(
                             width = 2.dp,
                             color = if (actionFocused) MaterialTheme.colorScheme.primary else Color.Transparent,
                             shape = actionShape,
                         ).onFocusChanged { actionFocused = it.isFocused }
+                        .semantics { actionContentDescription?.let { contentDescription = it } }
                         .clickable(role = Role.Button, onClick = onAction)
                         .padding(horizontal = 7.dp, vertical = 3.dp),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.SemiBold,
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                actionLeadingGlyph?.let { glyph ->
+                    Text(
+                        glyph,
+                        modifier = Modifier.clearAndSetSemantics {},
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Text(
+                    actionLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
     }
 }

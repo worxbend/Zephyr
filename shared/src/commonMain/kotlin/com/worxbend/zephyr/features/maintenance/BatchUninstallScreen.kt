@@ -40,6 +40,7 @@ import com.worxbend.zephyr.ZephyrDestructiveButton
 import com.worxbend.zephyr.ZephyrLazyScrollPane
 import com.worxbend.zephyr.ZephyrPanel
 import com.worxbend.zephyr.ZephyrRecordLayout
+import com.worxbend.zephyr.ZephyrSectionHeading
 import com.worxbend.zephyr.ZephyrToolbarButton
 import com.worxbend.zephyr.domain.BatchItemStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
@@ -182,7 +183,7 @@ internal fun BatchUninstallScreen(
             ) {
                 groupedItems.forEach { (candidate, versions) ->
                     item(key = "header:$candidate") {
-                        Text(candidate, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        ZephyrSectionHeading(candidate)
                     }
                     items(versions, key = { "${it.target.candidate}:${it.target.version}" }) { item ->
                         val id = "${item.target.candidate}:${item.target.version}"

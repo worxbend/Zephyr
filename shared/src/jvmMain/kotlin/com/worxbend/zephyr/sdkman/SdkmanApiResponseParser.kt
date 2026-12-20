@@ -7,6 +7,7 @@ import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.candidateKindFor
 import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.domain.displayNameFor
+import com.worxbend.zephyr.domain.isControlCharacter
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import java.net.URI
@@ -69,7 +70,7 @@ object SdkmanApiResponseParser {
         var blockStart = 0
         for (index in lines.indices) {
             val line = lines[index]
-            if (line.trim().startsWith("---")) {
+            if (structuralBoundary.matches(line.trim())) {
                 blockStart = index + 1
                 continue
             }
@@ -88,6 +89,9 @@ object SdkmanApiResponseParser {
                     .filterNot { it.trim().startsWith("$") }
                     .joinToString(" ") { it.trim() }
                     .replace(whitespace, " ")
+                    .filterNot(Char::isControlCharacter)
+                    .replace(whitespace, " ")
+                    .trim()
                     .ifBlank { null }
 
             val kind = candidateKindFor(name)
@@ -95,7 +99,7 @@ object SdkmanApiResponseParser {
             val stable =
                 title
                     ?.let { headerLine ->
-                        firstParenthesizedValue(headerLine) { value ->
+                        lastParenthesizedValue(headerLine) { value ->
                             !value.startsWith("http", ignoreCase = true) && isValidSdkmanVersion(value.trim())
                         }
                     }?.takeUnless(String::containsControlCharacters)
@@ -244,8 +248,8 @@ object SdkmanApiResponseParser {
             val useCell = useIndex?.let(cells::getOrNull)?.lowercase().orEmpty()
             val statusCell = statusIndex?.let(cells::getOrNull)?.lowercase().orEmpty()
             val isLocalOnly = statusCell == "local only"
-            val isInstalled = isLocalOnly || statusCell == "installed" || statusCell == "local"
             val isDefault = useCell == ">>>" || useCell == "current"
+            val isInstalled = isLocalOnly || statusCell == "installed" || statusCell == "local" || isDefault
             versions[identifier] =
                 CandidateVersion(
                     version = identifier,
@@ -327,18 +331,21 @@ object SdkmanApiResponseParser {
                     trimmed.startsWith("k-")
             }.dropLastWhile { it.trim().isBlank() }
 
-    private fun firstParenthesizedValue(
+    private fun lastParenthesizedValue(
         line: String,
         accept: (String) -> Boolean,
     ): String? {
         var from = 0
+        var lastMatch: String? = null
         while (true) {
             val open = line.indexOf('(', from)
-            if (open < 0) return null
+            if (open < 0) return lastMatch
             val close = line.indexOf(')', open + 1)
-            if (close < 0) return null
+            if (close < 0) return lastMatch
             val value = line.substring(open + 1, close)
-            if (value.isNotEmpty() && accept(value)) return value
+            if (value.isNotEmpty() && accept(value)) {
+                lastMatch = value
+            }
             from = close + 1
         }
     }
@@ -366,7 +373,13 @@ object SdkmanApiResponseParser {
 
     private fun looksLikeHtml(text: String): Boolean {
         val lower = text.lowercase()
-        return "<html" in lower || "<!doctype html" in lower || "<body" in lower
+        return "<!doctype" in lower ||
+            "<html" in lower ||
+            "<head" in lower ||
+            "<body" in lower ||
+            "<script" in lower ||
+            "<meta" in lower ||
+            "<title" in lower
     }
 
     private data class ParsedCandidateHeader(

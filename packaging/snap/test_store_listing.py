@@ -37,12 +37,15 @@ class StoreListingTest(unittest.TestCase):
 
     def test_description_explains_setup_and_permissions(self):
         description = self.recipe["description"]
-        for required in ("https://sdkman.io/install", "SDKMAN_DIR", "~/.sdkman",
+        for required in ("SDKMAN API v2", "pure Kotlin", "standalone",
+                         "SDKMAN_DIR", "~/.sdkman",
                          "runtime is included", "Internet access is required",
                          "classic confinement", "not restricted",
                          "supported terminal emulator"):
             with self.subTest(required=required):
                 self.assertIn(required, description)
+        self.assertNotIn("execute SDKMAN commands", description)
+        self.assertNotIn("https://sdkman.io/install", description)
         self.assertEqual(self.recipe["confinement"], "classic")
 
     def test_listing_media_matches_reviewed_manifest(self):

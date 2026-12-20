@@ -12,6 +12,7 @@ import com.worxbend.zephyr.data.currentEpochMillis
 import com.worxbend.zephyr.domain.ActivityAction
 import com.worxbend.zephyr.domain.ActivitySeverity
 import com.worxbend.zephyr.domain.LocalOnlyAudit
+import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.logging.ZephyrLogger
@@ -88,7 +89,6 @@ class ZephyrViewModel(
             workScope = workScope,
             operationMutex = operationMutex,
             currentOperationState = { transactions.currentState },
-            launchOperation = ::launchOperation,
             launchQueuedOperation = ::launchQueuedOperation,
             beginRefresh = ::beginRefresh,
             releaseBusyToken = ::releaseBusyToken,
@@ -170,7 +170,11 @@ class ZephyrViewModel(
         return outcome.succeeded(completedWithinBudget)
     }
 
+    fun hasPendingOperationPersistence(): Boolean = transactions.hasPendingOperationPersistence()
+
     suspend fun retryOperationPersistence(): Boolean = transactions.retryOperationPersistence()
+
+    suspend fun retryOperationPersistenceIfNeeded(): Boolean = transactions.retryOperationPersistenceIfNeeded()
 
     /** In-session recovery after a save failure; the coordinator never overwrites an unreadable ledger. */
     fun retryOperationLedgerSave() = transactions.retryOperationLedgerSave()
@@ -285,16 +289,13 @@ class ZephyrViewModel(
 
     fun clearMessages() {
         if (_state.value !is ZephyrUiState.Ready) return
-        val acknowledgedActivity = activityLedger.acknowledgeFirstUnacknowledged()
+        activityLedger.acknowledgeFirstUnacknowledged()
         _state.updateReady { ready ->
             ready.copy(
                 errorMessage = null,
                 lastOutcome = null,
                 activityEvents = activityLedger.currentEvents(),
             )
-        }
-        if (acknowledgedActivity) {
-            activityLedger.persistAsync()
         }
     }
 
@@ -304,10 +305,8 @@ class ZephyrViewModel(
 
     fun dismissActivity(eventId: Long) {
         if (_state.value !is ZephyrUiState.Ready) return
-        val changed = activityLedger.acknowledge(eventId)
-        if (changed) {
+        if (activityLedger.acknowledge(eventId)) {
             syncActivityEventsToState()
-            activityLedger.persistAsync()
         }
     }
 
@@ -403,6 +402,8 @@ class ZephyrViewModel(
                     invalidatedState.copy(
                         detailLoadingCandidate = null,
                         isCatalogLoading = false,
+                        journalExportInProgress = false,
+                        diagnosticsExportInProgress = false,
                         pendingTransaction = null,
                         pendingTransactionDiskImpact = null,
                         transactionPreviewLoading = false,
@@ -474,13 +475,17 @@ class ZephyrViewModel(
             _state.value = ZephyrUiState.SdkmanMissing(detected.reason ?: "SDKMAN could not be found.")
             return
         }
-        _state.value =
+        val (ready, pendingCompletedEntry) =
             hydrateReadyState(
                 detected = detected,
                 route = ZephyrRoute.Overview,
                 storageInventoryGeneration = maxOf(nextStorageGeneration, reads.currentStorageGeneration),
                 mode = mode,
             )
+        _state.value = ready
+        if (pendingCompletedEntry != null) {
+            transactions.clearPendingCompletedEntry(pendingCompletedEntry)
+        }
         transactions.projectOperationState()
         syncActivityEventsToState()
         reads.refreshConnectivity()
@@ -491,20 +496,24 @@ class ZephyrViewModel(
         route: ZephyrRoute,
         storageInventoryGeneration: Long,
         mode: HydrationMode,
-    ): ZephyrUiState.Ready {
+    ): Pair<ZephyrUiState.Ready, OperationJournalEntry?> {
         val snapshot = reads.loadStartupSnapshot(detected, fallbackMode = mode is HydrationMode.Fallback)
         transactions.initialize()
         val activityEvents = activityLedger.reload()
-        return buildHydratedReadyState(
-            snapshot = snapshot,
-            route = route,
-            operationState = transactions.currentState,
-            activityEvents = activityEvents,
-            localOnlyAuditGeneration = audits.currentGeneration,
-            storageInventoryGeneration = storageInventoryGeneration,
-            transactionPreviewGeneration = transactions.currentPreviewGeneration,
-            fallbackError = (mode as? HydrationMode.Fallback)?.fallbackError,
-        )
+        val pendingCompletedEntry = transactions.peekPendingCompletedEntry()
+        val ready =
+            buildHydratedReadyState(
+                snapshot = snapshot,
+                route = route,
+                operationState = transactions.currentState,
+                activityEvents = activityEvents,
+                localOnlyAuditGeneration = audits.currentGeneration,
+                storageInventoryGeneration = storageInventoryGeneration,
+                transactionPreviewGeneration = transactions.currentPreviewGeneration,
+                fallbackError = (mode as? HydrationMode.Fallback)?.fallbackError,
+                pendingCompletedEntry = pendingCompletedEntry,
+            )
+        return ready to pendingCompletedEntry
     }
 
     private fun nextBusyToken(): Long = nextBusyTokenCounter.getAndUpdate { it + 1L }
@@ -557,28 +566,6 @@ class ZephyrViewModel(
                 )
             } else {
                 ready
-            }
-        }
-    }
-
-    private fun launchOperation(
-        onRefused: (() -> Unit)? = null,
-        block: suspend (onAfterUnlock: (() -> Unit) -> Unit) -> Unit,
-    ) {
-        workScope.launch {
-            if (!operationMutex.tryLock()) {
-                onRefused?.invoke()
-                return@launch
-            }
-            var afterUnlock: (() -> Unit)? = null
-            try {
-                try {
-                    block { cleanup -> afterUnlock = cleanup }
-                } finally {
-                    operationMutex.unlock()
-                }
-            } finally {
-                afterUnlock?.invoke()
             }
         }
     }

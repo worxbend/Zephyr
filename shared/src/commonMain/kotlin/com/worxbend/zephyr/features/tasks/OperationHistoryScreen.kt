@@ -42,7 +42,7 @@ import com.worxbend.zephyr.domain.OperationStepStatus
 import com.worxbend.zephyr.domain.RecoveryAction
 import com.worxbend.zephyr.domain.hasIndeterminateSteps
 import com.worxbend.zephyr.domain.recoveryGuidance
-import com.worxbend.zephyr.domain.resumableCommands
+import com.worxbend.zephyr.domain.resumeTransaction
 import com.worxbend.zephyr.domain.searchOperationJournal
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 
@@ -181,7 +181,7 @@ internal fun OperationJournalCard(
 ) {
     val metrics = LocalZephyrMetrics.current
     val canReview = !isLive && entry.status != OperationStatus.Running
-    val resumableCommands = remember(entry) { entry.resumableCommands() }
+    val resumableCommands = remember(entry) { entry.resumeTransaction()?.commands.orEmpty() }
     val sortedSteps = remember(entry) { entry.steps.sortedBy { it.index } }
     val tone =
         when (entry.status) {

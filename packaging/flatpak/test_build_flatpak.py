@@ -52,7 +52,11 @@ fi
         self.binary(self.skiko_x64, 62)
         self.config = self.image / "lib/app/com.worxbend.zephyr.cfg"
         self.config.parent.mkdir(parents=True, exist_ok=True)
-        self.config.write_text("[JavaOptions]\njava-options=-Djpackage.app-version=1.1.0\n")
+        self.config.write_text(
+            "[JavaOptions]\n"
+            "java-options=-Djpackage.app-version=1.1.0\n"
+            "java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+        )
         self.runtime_release = self.image / "lib/runtime/release"
         self.runtime_release.parent.mkdir(parents=True, exist_ok=True)
         self.runtime_release.write_text(
@@ -115,7 +119,11 @@ fi
 
     def test_accepts_files_without_trailing_newlines(self):
         (self.root / "gradle.properties").write_text("zephyrVersion=1.1.0")
-        self.config.write_text("[JavaOptions]\njava-options=-Djpackage.app-version=1.1.0")
+        self.config.write_text(
+            "[JavaOptions]\n"
+            "java-options=-Djpackage.app-version=1.1.0\n"
+            "java-options=-Djdk.http.auth.tunneling.disabledSchemes="
+        )
         self.runtime_release.write_text(
             'JAVA_VERSION="21.0.11"\n'
             'MODULES="java.base java.prefs java.desktop java.net.http jdk.crypto.ec"'
@@ -209,6 +217,10 @@ fi
     def test_rejects_missing_configuration(self):
         self.config.unlink()
         self.reject("configuration is missing")
+
+    def test_rejects_missing_tunneling_disabled_schemes_option(self):
+        self.config.write_text("[JavaOptions]\njava-options=-Djpackage.app-version=1.1.0\n")
+        self.reject("disabledSchemes=")
 
     def test_rejects_unsupported_host(self):
         self.env["TEST_ARCH"] = "riscv64"

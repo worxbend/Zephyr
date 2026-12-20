@@ -3,13 +3,14 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.storage.AtomicDocumentStore
 import com.worxbend.zephyr.storage.resolveXdgDirectory
+import com.worxbend.zephyr.storage.runInterruptibleStorageIo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.nio.channels.ClosedByInterruptException
 import java.nio.charset.CharacterCodingException
 import java.nio.file.Path
 
@@ -22,6 +23,7 @@ internal class JvmOperationStore(
     destination: Path = defaultOperationStorePath(),
     private val sensitivePaths: () -> List<String> = ::defaultSensitiveExportPaths,
     private val retentionLimit: Int = DEFAULT_OPERATION_RETENTION,
+    private val readDocument: (() -> String?)? = null,
 ) : OperationStore {
     private val document = AtomicDocumentStore(destination)
     private val mutex = Mutex()
@@ -34,7 +36,7 @@ internal class JvmOperationStore(
     override suspend fun load(): List<OperationJournalEntry> =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                runInterruptible {
+                runInterruptibleStorageIo {
                     checkReadable().sortedByDescending(OperationJournalEntry::startedAtEpochMillis).take(retentionLimit)
                 }
             }
@@ -44,7 +46,7 @@ internal class JvmOperationStore(
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 // Interrupting the blocking work is safe: replacement is temp-file-then-atomic-move.
-                runInterruptible {
+                runInterruptibleStorageIo {
                     // Revalidate even if load was not called or the file changed after successful hydration.
                     checkReadable()
                     val retained = entries.sortedByDescending(OperationJournalEntry::startedAtEpochMillis).take(retentionLimit)
@@ -57,13 +59,14 @@ internal class JvmOperationStore(
         blocked?.let { throw it }
         val content =
             try {
-                document.read()
+                readDocument?.invoke() ?: document.read()
             } catch (cancellation: CancellationException) {
                 throw cancellation
+            } catch (interrupted: ClosedByInterruptException) {
+                throw interrupted
             } catch (malformed: CharacterCodingException) {
                 throw poison(UnreadableOperationLedgerException(malformed))
             } catch (environmental: IOException) {
-                // Includes ClosedByInterruptException: the original is untouched, so the next call re-reads it.
                 throw UnreadableOperationLedgerException(environmental)
             } catch (failure: Exception) {
                 throw poison(UnreadableOperationLedgerException(failure))

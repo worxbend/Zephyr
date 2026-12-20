@@ -122,6 +122,9 @@ tasks.withType<Test>().configureEach {
         val fixtures = fixtureRoot.get().asFile
         val preferences = preferencesRoot.get().asFile
         val home = homeRoot.get().asFile
+        fixtures.deleteRecursively()
+        preferences.deleteRecursively()
+        home.deleteRecursively()
         val xdgConfig = home.resolve(".config")
         val xdgCache = home.resolve(".cache")
         val xdgState = home.resolve(".local/state")
@@ -135,6 +138,22 @@ tasks.withType<Test>().configureEach {
         environment("XDG_CONFIG_HOME", xdgConfig.absolutePath)
         environment("XDG_CACHE_HOME", xdgCache.absolutePath)
         environment("XDG_STATE_HOME", xdgState.absolutePath)
-        environment.remove("SDKMAN_DIR")
+        for (variable in listOf(
+            "SDKMAN_DIR",
+            "GTK_THEME",
+            "gtk_theme",
+            "RUNNER_TEMP",
+            "runner_temp",
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        )) {
+            environment.remove(variable)
+        }
     }
 }

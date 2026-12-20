@@ -40,6 +40,13 @@ internal suspend fun readGsettings(
     executable: File = File("/usr/bin/gsettings"),
     timeoutMillis: Long = GSETTINGS_TIMEOUT_MILLIS,
     maxOutputBytes: Int = GSETTINGS_MAX_OUTPUT_BYTES,
+    launchProcess: (List<String>) -> Process = { command ->
+        ProcessBuilder(command)
+            .redirectInput(ProcessBuilder.Redirect.from(File(NULL_DEVICE)))
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+    },
+    signalLauncher: (ProcessBuilder) -> Process = ProcessBuilder::start,
 ): String? {
     require(timeoutMillis > 0) { "Timeout must be positive." }
     require(maxOutputBytes > 0) { "Maximum output size must be positive." }
@@ -65,11 +72,7 @@ internal suspend fun readGsettings(
         val wakeUp = Channel<Unit>(Channel.CONFLATED)
 
         try {
-            val started =
-                ProcessBuilder(command)
-                    .redirectInput(ProcessBuilder.Redirect.from(File(NULL_DEVICE)))
-                    .redirectError(ProcessBuilder.Redirect.DISCARD)
-                    .start()
+            val started = launchProcess(command)
             process = started
 
             val readResult = CompletableFuture<BoundedReadResult>()
@@ -111,7 +114,7 @@ internal suspend fun readGsettings(
                     }
                     if (!started.isAlive) {
                         recordDescendants(started, knownDescendants)
-                        completedNormally = knownDescendants.isEmpty()
+                        completedNormally = knownDescendants.values.none(ProcessHandle::isAlive)
                         output = if (started.exitValue() == 0) outcome.text else null
                         break
                     }
@@ -133,11 +136,11 @@ internal suspend fun readGsettings(
             null
         } finally {
             wakeUp.close()
-            process?.let { active ->
-                cleanupProcess(active, knownDescendants, isolated, completedNormally)
-            }
             if (!completedNormally) {
                 readerThread?.interrupt()
+            }
+            process?.let { active ->
+                cleanupProcess(active, knownDescendants, isolated, completedNormally, signalLauncher)
             }
         }
     }
@@ -174,34 +177,52 @@ private fun cleanupProcess(
     knownDescendants: MutableMap<Long, ProcessHandle>,
     isolated: Boolean,
     completedNormally: Boolean,
+    signalLauncher: (ProcessBuilder) -> Process,
 ) {
-    if (!completedNormally) {
-        recordDescendants(process, knownDescendants)
-        knownDescendants.values.toList().asReversed().forEach { descendant ->
-            if (descendant.isAlive) descendant.destroyForcibly()
-        }
-        if (process.isAlive) {
-            process.destroyForcibly()
-        }
-        if (isolated) {
-            signalProcessGroupKill(process.pid())
-        }
+    if (completedNormally) {
+        closeQuietly(process.outputStream)
+        closeQuietly(process.inputStream)
+        closeQuietly(process.errorStream)
+        return
     }
-    closeQuietly(process.outputStream)
-    closeQuietly(process.inputStream)
-    closeQuietly(process.errorStream)
+    recordDescendants(process, knownDescendants)
+    knownDescendants.values.toList().asReversed().forEach { descendant ->
+        if (descendant.isAlive) descendant.destroyForcibly()
+    }
+    if (process.isAlive) {
+        process.destroyForcibly()
+    }
+    if (isolated) {
+        signalProcessGroupKill(process.pid(), signalLauncher)
+    }
+    // Closing Java pipe streams can contend with a blocked reader lock: never join an unbounded reader/closer.
+    Thread(
+        {
+            closeQuietly(process.outputStream)
+            closeQuietly(process.inputStream)
+            closeQuietly(process.errorStream)
+        },
+        "zephyr-gsettings-close",
+    ).apply {
+        isDaemon = true
+        start()
+    }
 }
 
-private fun signalProcessGroupKill(pid: Long) {
+private fun signalProcessGroupKill(
+    pid: Long,
+    signalLauncher: (ProcessBuilder) -> Process,
+) {
     if (pid <= 1L) return
     var killer: Process? = null
     try {
         killer =
-            ProcessBuilder(KILL_PATH, "-KILL", "--", "-$pid")
-                .redirectInput(ProcessBuilder.Redirect.from(File(NULL_DEVICE)))
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start()
+            signalLauncher(
+                ProcessBuilder(KILL_PATH, "-KILL", "--", "-$pid")
+                    .redirectInput(ProcessBuilder.Redirect.from(File(NULL_DEVICE)))
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD),
+            )
         if (!killer.waitFor(GROUP_KILL_WAIT_MILLIS, TimeUnit.MILLISECONDS)) {
             killer.destroyForcibly()
         }

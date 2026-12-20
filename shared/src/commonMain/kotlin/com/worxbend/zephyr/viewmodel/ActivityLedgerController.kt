@@ -94,24 +94,36 @@ internal class ActivityLedgerController(
         return updated
     }
 
-    fun acknowledgeFirstUnacknowledged(): Boolean =
-        updateSnapshot { current ->
-            val targetId = current.events.firstOrNull { !it.acknowledged }?.id
-            if (targetId == null) {
-                current to false
-            } else {
-                current.acknowledgeTarget(targetId) to true
+    fun acknowledgeFirstUnacknowledged(): Boolean {
+        val changed =
+            updateSnapshot { current ->
+                val targetId = current.events.firstOrNull { !it.acknowledged }?.id
+                if (targetId == null) {
+                    current to false
+                } else {
+                    current.acknowledgeTarget(targetId) to true
+                }
             }
+        if (changed) {
+            persistAsync()
         }
+        return changed
+    }
 
-    fun acknowledge(eventId: Long): Boolean =
-        updateSnapshot { current ->
-            if (current.events.none { it.id == eventId && !it.acknowledged }) {
-                current to false
-            } else {
-                current.acknowledgeTarget(eventId) to true
+    fun acknowledge(eventId: Long): Boolean {
+        val changed =
+            updateSnapshot { current ->
+                if (current.events.none { it.id == eventId && !it.acknowledged }) {
+                    current to false
+                } else {
+                    current.acknowledgeTarget(eventId) to true
+                }
             }
+        if (changed) {
+            persistAsync()
         }
+        return changed
+    }
 
     internal suspend fun reload(): LoadResult<List<ActivityEvent>> {
         drainPendingJobs()
@@ -285,12 +297,12 @@ internal class ActivityLedgerController(
     }
 
     private fun Snapshot.acknowledgeTarget(targetId: Long): Snapshot {
-        val isPreHydrationBuffered = !hydrated && bufferedWhileLoading.any { it.id == targetId }
+        val isBuffered = bufferedWhileLoading.any { it.id == targetId }
         return copy(
             events = events.acknowledgeById(targetId),
             bufferedWhileLoading = bufferedWhileLoading.acknowledgeById(targetId),
             acknowledgedIdsWhileLoading =
-                if (loading && !isPreHydrationBuffered) {
+                if (loading && !isBuffered) {
                     acknowledgedIdsWhileLoading + targetId
                 } else {
                     acknowledgedIdsWhileLoading

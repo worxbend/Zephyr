@@ -13,6 +13,7 @@ import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
+import com.worxbend.zephyr.domain.ZEPHYR_VERSION
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermission
@@ -152,6 +153,7 @@ class JvmDiagnosticsExporterTest {
                 val report = exportedPath.readText()
 
                 assertTrue(report.contains("Zephyr Support Bundle"))
+                assertTrue(report.contains("Zephyr: $ZEPHYR_VERSION"))
                 assertTrue(report.contains("Integrity"))
                 assertTrue(report.contains("Session operations"))
                 assertTrue(report.contains("Connectivity route: Proxy"))

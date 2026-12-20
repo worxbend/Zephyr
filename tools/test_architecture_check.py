@@ -489,6 +489,133 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
                 )
                 self.assertEqual([(1, LAYOUT), (2, "SDKMAN_CORE_NATIVE")], [(item.line, item.rule) for item in violations])
 
+    def test_desktop_factories_and_jvm_shared_adapter_symbols_are_blocked_in_common(self):
+        for factory in (
+            "createDesktopProxyConfigurationService",
+            "createDesktopSdkmanHomeConfigurationService",
+        ):
+            with self.subTest(factory=factory, form="direct"):
+                self.assertIn("COMMON_FACTORY", self.rules(f"val svc = {factory}()", "FutureScreen.kt"))
+            with self.subTest(factory=factory, form="import"):
+                self.assertIn("COMMON_FACTORY", self.rules(f"import {PACKAGE}.data.{factory}", "FutureScreen.kt"))
+            with self.subTest(factory=factory, form="alias"):
+                violations = [
+                    item for item in self.check(
+                        f"import {PACKAGE}.data.{factory} as makeSvc\nval svc = makeSvc()\n",
+                        "FutureScreen.kt",
+                    )
+                    if item.rule == "COMMON_FACTORY"
+                ]
+                self.assertEqual([1, 2], [item.line for item in violations])
+
+        adapter_cases = (
+            ("data", "SwingDocumentDialogs"),
+            ("data", "DocumentExtensionFileFilter"),
+            ("settings", "PreferencesSettingsPersistence"),
+            ("data", "DesktopProxyConfigurationService"),
+            ("data", "ProxyEnvironmentProvider"),
+            ("data", "DesktopSdkmanHomeConfigurationService"),
+            ("data", "SdkmanHomePathResolver"),
+            ("data", "ProxySecretStore"),
+            ("data", "configureSensitiveLogPaths"),
+            ("logging", "redactSensitiveText"),
+            ("logging", "registerLogSensitivePathsProvider"),
+        )
+        for pkg, symbol in adapter_cases:
+            with self.subTest(symbol=symbol, form="direct"):
+                self.assertIn("COMMON_ADAPTER", self.rules(f"val leaked = {symbol}", "FutureScreen.kt"))
+            with self.subTest(symbol=symbol, form="import"):
+                self.assertIn("COMMON_ADAPTER", self.rules(f"import {PACKAGE}.{pkg}.{symbol}", "FutureScreen.kt"))
+            with self.subTest(symbol=symbol, form="alias"):
+                violations = [
+                    item for item in self.check(
+                        f"import {PACKAGE}.{pkg}.{symbol} as Hidden\nval leaked = Hidden()\n",
+                        "FutureScreen.kt",
+                    )
+                    if item.rule == "COMMON_ADAPTER"
+                ]
+                self.assertEqual([1, 2], [item.line for item in violations])
+
+    def test_repository_discovers_jvm_shared_package_top_level_factories(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            common_root = root / COMMON / "com/worxbend/zephyr"
+            common_root.mkdir(parents=True)
+            (common_root / "Screen.kt").write_text(
+                f"package {PACKAGE}\n"
+                f"import {PACKAGE}.data.createCustomDesktopBridge as makeBridge\n"
+                "val direct = createCustomDesktopAdapter()\n"
+                "val aliased = makeBridge()\n"
+                "val okPrivate = createPrivateJvmHelper()\n"
+                "val okMember = createNestedMemberFactory()\n",
+                encoding="utf-8",
+            )
+            jvm_data = root / JVM_MAIN / "com/worxbend/zephyr/data"
+            jvm_data.mkdir(parents=True)
+            (jvm_data / "DesktopFactories.kt").write_text(
+                f"package {PACKAGE}.data\n"
+                "fun createCustomDesktopAdapter(): Any = Any()\n"
+                "internal suspend fun <T> createCustomDesktopBridge(): Any = Any()\n"
+                "private fun createPrivateJvmHelper(): Any = Any()\n"
+                "class Holder {\n"
+                "    fun createNestedMemberFactory(): Any = Any()\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.write_sdkman_fixture(root)
+            violations, common_count, sdkman_count = check_repository(root)
+            self.assertEqual(1, common_count)
+            self.assertEqual(1, sdkman_count)
+            self.assertEqual(
+                [(2, "COMMON_FACTORY"), (3, "COMMON_FACTORY"), (4, "COMMON_FACTORY")],
+                [(item.line, item.rule) for item in violations],
+            )
+
+    def test_sdkman_core_native_decodes_unicode_hooks_and_blocks_process_spawning_adapters(self):
+        hook_cases = (
+            ("leading_hooks", 'val url = "hooks/post/$candidate"', [1]),
+            ("unicode_slash_hooks", 'val url = "\\u002fhooks\\u002fpost"', [1]),
+            ("unicode_h_hooks", 'val url = "https://api.sdkman.io/2/\\u0068ooks/post"', [1]),
+            ("unicode_upper_hooks", 'val url = "\\u0048OOKS\\u002fpre/java"', [1]),
+            ("raw_multiline_leading_hooks", 'val url = """\nhooks/post/java/21\n"""', [2]),
+        )
+        for label, source, expected_lines in hook_cases:
+            with self.subTest(case=label):
+                violations = self.check_sdkman(source)
+                self.assertEqual(expected_lines, [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+
+        for benign in (
+            'val raw = """\\u0068ooks/post"""',
+            'val escaped = "\\\\u0068ooks/post"',
+            'val webhook = "https://example.com/webhooks/post"',
+        ):
+            with self.subTest(benign=benign):
+                self.assertEqual([], self.check_sdkman(benign))
+
+        for adapter in (
+            "SecretToolExecutor",
+            "JvmTerminalLauncher",
+            "JvmBrowserLauncher",
+            "JvmDesktopNotificationService",
+        ):
+            with self.subTest(adapter=adapter, form="direct_import_and_call"):
+                violations = self.check_sdkman(
+                    f"import {PACKAGE}.data.{adapter}\nval runner = {adapter}()\n"
+                )
+                self.assertEqual([1, 2], [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+            with self.subTest(adapter=adapter, form="aliased_import_and_call"):
+                violations = self.check_sdkman(
+                    f"import {PACKAGE}.data.{adapter} as Spawner\nval runner = Spawner()\n"
+                )
+                self.assertEqual([1, 2], [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+            with self.subTest(adapter=adapter, form="qualified_reference"):
+                violations = self.check_sdkman(f"val runner = {PACKAGE}.data.{adapter}()\n")
+                self.assertEqual([1], [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+
     def test_cli_checks_sdkman_core_native_rule(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
             root = Path(temporary)

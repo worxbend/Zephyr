@@ -209,6 +209,64 @@ class UpdateCenterTest {
         assertEquals(forward, reversed)
     }
 
+    @Test
+    fun ignoresCandidatesWithZeroInstalledVersions() {
+        val emptyVersions =
+            candidate(
+                name = "gradle",
+                defaultVersion = null,
+                installedVersions = emptyList(),
+            )
+        val onlyUninstalledVersion =
+            Candidate(
+                name = "kotlin",
+                displayName = "Kotlin",
+                kind = CandidateKind.Sdk,
+                installedVersions =
+                    listOf(
+                        CandidateVersion(
+                            version = "2.1.0",
+                            isInstalled = false,
+                            isDefault = true,
+                            isRemoteAvailable = true,
+                        ),
+                    ),
+                defaultVersion = "2.1.0",
+                hasLocalOnlyVersions = false,
+                localOnlyVersionCount = 0,
+                localOnlyVersions = emptyList(),
+            )
+        val catalog =
+            listOf(
+                catalog("gradle", "8.14"),
+                catalog("kotlin", "2.2.0"),
+                catalog("maven", "3.9.9"),
+            )
+
+        assertTrue(stableCandidateTargets(listOf(emptyVersions, onlyUninstalledVersion), catalog).isEmpty())
+        assertTrue(availableCandidateUpdates(listOf(emptyVersions, onlyUninstalledVersion), catalog).isEmpty())
+        assertEquals(
+            null,
+            updateNotification(
+                policy = UpdateNotificationPolicy.UpdatesOnly,
+                candidates = listOf(emptyVersions, onlyUninstalledVersion),
+                catalog = catalog,
+            ),
+        )
+
+        val installedMaven = candidate("maven", "3.9.8")
+        val updates = availableCandidateUpdates(listOf(emptyVersions, onlyUninstalledVersion, installedMaven), catalog)
+        assertEquals(listOf("maven"), updates.map(CandidateUpdate::candidate))
+        assertEquals(
+            "maven:3.9.9:Missing",
+            updateNotification(
+                policy = UpdateNotificationPolicy.UpdatesOnly,
+                candidates = listOf(emptyVersions, onlyUninstalledVersion, installedMaven),
+                catalog = catalog,
+            )?.signature,
+        )
+    }
+
     private fun candidate(
         name: String,
         defaultVersion: String?,

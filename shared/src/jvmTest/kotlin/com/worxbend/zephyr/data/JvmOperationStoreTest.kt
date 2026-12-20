@@ -9,12 +9,15 @@ import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.UpdateActivationTarget
+import com.worxbend.zephyr.storage.AtomicDocumentStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assume.assumeTrue
+import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -22,6 +25,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -360,4 +364,54 @@ class JvmOperationStoreTest {
             defaultOperationStorePath(xdgStateHome = "/var/tmp/xdg-state", userHome = "/home/tester"),
         )
     }
+
+    @Test
+    fun closedByInterruptDuringLoadOrSaveRethrowsCancellationWithoutPoisoningStore() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-op-closed-by-interrupt-")
+            try {
+                val path = directory.resolve("tasks.ledger")
+                val interruptRead = AtomicBoolean(false)
+                val interruptWrite = AtomicBoolean(false)
+                val document = AtomicDocumentStore(path)
+                val store =
+                    JvmOperationStore(
+                        destination = path,
+                        sensitivePaths = {
+                            if (interruptWrite.getAndSet(false)) {
+                                Thread.currentThread().interrupt()
+                            }
+                            emptyList()
+                        },
+                        readDocument = {
+                            if (interruptRead.getAndSet(false)) {
+                                Thread.currentThread().interrupt()
+                            }
+                            document.read()
+                        },
+                    )
+                val first = OperationJournalEntry(1, SdkmanTransaction.Install("gradle", "9.0"), 100)
+                val second = OperationJournalEntry(2, SdkmanTransaction.Install("maven", "3.9"), 200)
+                store.save(listOf(first))
+
+                interruptRead.set(true)
+                val loadCancel = assertFailsWith<CancellationException> { store.load() }
+                assertEquals("Storage I/O was interrupted.", loadCancel.message)
+                assertTrue(generateSequence<Throwable>(loadCancel) { it.cause }.any { it is ClosedByInterruptException })
+                assertFalse(Thread.currentThread().isInterrupted)
+                assertEquals(listOf(first), store.load())
+
+                interruptWrite.set(true)
+                val saveCancel = assertFailsWith<CancellationException> { store.save(listOf(second, first)) }
+                assertEquals("Storage I/O was interrupted.", saveCancel.message)
+                assertTrue(generateSequence<Throwable>(saveCancel) { it.cause }.any { it is ClosedByInterruptException })
+                assertFalse(Thread.currentThread().isInterrupted)
+                assertEquals(listOf(first), store.load())
+
+                store.save(listOf(second, first))
+                assertEquals(listOf(second, first), store.load())
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
 }

@@ -43,6 +43,7 @@ internal class SecretToolExecutor(
     private val outputLimit: Int = 65_536,
     private val launchProcess: (List<String>) -> Process = { ProcessBuilder(it).start() },
     private val signalLauncher: (ProcessBuilder) -> Process = ProcessBuilder::start,
+    private val procRoot: Path = PROC_ROOT,
 ) {
     init {
         require(timeoutMillis > 0 && cleanupMillis > 0 && outputLimit > 0)
@@ -325,9 +326,10 @@ internal class SecretToolExecutor(
     }
 
     private fun hasLiveSessionMembers(leaderPid: Long): Boolean {
-        if (leaderPid <= 1L || !Files.isDirectory(PROC_ROOT)) return false
+        if (leaderPid <= 1L) return false
+        if (!Files.isDirectory(procRoot)) return true
         return try {
-            Files.list(PROC_ROOT).use { entries ->
+            Files.list(procRoot).use { entries ->
                 entries.anyMatch { entry ->
                     val name = entry.fileName?.toString() ?: return@anyMatch false
                     if (name.isEmpty() || !name.all { it in '0'..'9' }) return@anyMatch false
@@ -337,7 +339,7 @@ internal class SecretToolExecutor(
                 }
             }
         } catch (_: IOException) {
-            false
+            true
         }
     }
 

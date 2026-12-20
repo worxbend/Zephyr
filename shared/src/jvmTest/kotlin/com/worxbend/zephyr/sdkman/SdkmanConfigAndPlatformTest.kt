@@ -1,11 +1,14 @@
 package com.worxbend.zephyr.sdkman
 
 import java.io.IOException
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SdkmanConfigAndPlatformTest {
@@ -172,6 +175,188 @@ class SdkmanConfigAndPlatformTest {
             }
         } finally {
             root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun configStoreEnforcesOneMiBBoundOnLoadAndUpdateAndFallsBackSafely() {
+        val root = sdkmanTestDirectory("sdkman-config-bounds-")
+        try {
+            val store = SdkmanConfigStore()
+
+            // 1. Existing etc/config exceeding 1 MiB falls back to Default on load and throws on updateKeys.
+            val oversizedHome = root.resolve("oversized-home")
+            Files.createDirectories(oversizedHome.resolve("etc"))
+            val oversizedConfig = oversizedHome.resolve("etc/config")
+            val oversizedPayload =
+                "sdkman_beta_channel=true\n" +
+                    "# " +
+                    "a".repeat(SdkmanConfigStore.MAX_CONFIG_FILE_BYTES.toInt()) +
+                    "\n"
+            Files.writeString(oversizedConfig, oversizedPayload)
+            assertTrue(Files.size(oversizedConfig) > SdkmanConfigStore.MAX_CONFIG_FILE_BYTES)
+
+            assertEquals(SdkmanConfig.Default, store.load(oversizedHome))
+            assertFailsWith<IOException> {
+                store.updateKeys(oversizedHome, mapOf("sdkman_debug_mode" to "true"))
+            }
+            assertEquals(oversizedPayload.toByteArray(StandardCharsets.UTF_8).size.toLong(), Files.size(oversizedConfig))
+
+            // 2. Existing etc/config just under 1 MiB loads cleanly, but updateKeys pushing payload > 1 MiB fails closed.
+            val nearLimitHome = root.resolve("near-limit-home")
+            Files.createDirectories(nearLimitHome.resolve("etc"))
+            val nearLimitConfig = nearLimitHome.resolve("etc/config")
+            val header = "sdkman_beta_channel=true\n# "
+            val paddingSize = (SdkmanConfigStore.MAX_CONFIG_FILE_BYTES - header.length - 32).toInt()
+            val nearLimitPayload = header + "b".repeat(paddingSize) + "\n"
+            Files.writeString(nearLimitConfig, nearLimitPayload)
+            assertTrue(store.load(nearLimitHome).betaChannel)
+
+            assertFailsWith<IOException> {
+                store.updateKeys(nearLimitHome, mapOf("custom_overflow_key" to "x".repeat(128)))
+            }
+            assertEquals(nearLimitPayload, Files.readString(nearLimitConfig))
+
+            // 3. Symlinked etc/ directory and symlinked etc/config fall back to Default on load.
+            val outsideEtc = root.resolve("outside-etc")
+            Files.createDirectories(outsideEtc)
+            Files.writeString(outsideEtc.resolve("config"), "sdkman_beta_channel=true\n")
+
+            val symlinkEtcHome = root.resolve("symlink-etc-home")
+            Files.createDirectories(symlinkEtcHome)
+            Files.createSymbolicLink(symlinkEtcHome.resolve("etc"), outsideEtc)
+            assertEquals(SdkmanConfig.Default, store.load(symlinkEtcHome))
+
+            val symlinkConfigHome = root.resolve("symlink-config-home")
+            Files.createDirectories(symlinkConfigHome.resolve("etc"))
+            Files.createSymbolicLink(symlinkConfigHome.resolve("etc/config"), outsideEtc.resolve("config"))
+            assertEquals(SdkmanConfig.Default, store.load(symlinkConfigHome))
+
+            // 4. sdkman_insecure_ssl=true is recorded as requested while preserving other settings.
+            val insecureSslHome = root.resolve("insecure-ssl-home")
+            Files.createDirectories(insecureSslHome.resolve("etc"))
+            Files.writeString(
+                insecureSslHome.resolve("etc/config"),
+                "sdkman_insecure_ssl=true\nsdkman_debug_mode=true\n",
+            )
+            val insecureLoaded = store.load(insecureSslHome)
+            assertTrue(insecureLoaded.insecureSslRequested)
+            assertTrue(insecureLoaded.debugMode)
+
+            // 5. Unreadable etc/config (directory at config path, and unreadable regular file when POSIX enforces it) falls back.
+            val dirAsConfigHome = root.resolve("dir-as-config-home")
+            Files.createDirectories(dirAsConfigHome.resolve("etc/config"))
+            assertEquals(SdkmanConfig.Default, store.load(dirAsConfigHome))
+
+            val unreadableHome = root.resolve("unreadable-config-home")
+            Files.createDirectories(unreadableHome.resolve("etc"))
+            val unreadableFile = unreadableHome.resolve("etc/config")
+            Files.writeString(unreadableFile, "sdkman_beta_channel=true\n")
+            try {
+                Files.setPosixFilePermissions(unreadableFile, PosixFilePermissions.fromString("---------"))
+                if (!Files.isReadable(unreadableFile)) {
+                    assertEquals(SdkmanConfig.Default, store.load(unreadableHome))
+                }
+            } catch (_: UnsupportedOperationException) {
+                // Non-POSIX filesystems are still covered by the directory-at-config-path check above.
+            } finally {
+                runCatching {
+                    Files.setPosixFilePermissions(unreadableFile, PosixFilePermissions.fromString("rw-------"))
+                }
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun detectFromHostFromCodeOrNullAndIsLinuxCoverAllSupportedPlatformsAndAliases() {
+        data class HostDetectionCase(
+            val osName: String,
+            val osArch: String,
+            val rosetta2Compatible: Boolean,
+            val expected: SdkmanPlatform,
+        )
+
+        val hostCases =
+            listOf(
+                HostDetectionCase("Linux", "amd64", false, SdkmanPlatform.LinuxX64),
+                HostDetectionCase("Linux", "x86_64", false, SdkmanPlatform.LinuxX64),
+                HostDetectionCase("Linux", "aarch64", false, SdkmanPlatform.LinuxArm64),
+                HostDetectionCase("Linux", "arm64", false, SdkmanPlatform.LinuxArm64),
+                HostDetectionCase("Linux", "i386", false, SdkmanPlatform.LinuxX32),
+                HostDetectionCase("Linux", "i686", false, SdkmanPlatform.LinuxX32),
+                HostDetectionCase("Linux", "x86", false, SdkmanPlatform.LinuxX32),
+                HostDetectionCase("Linux", "arm", false, SdkmanPlatform.LinuxArm32Hf),
+                HostDetectionCase("Linux", "armv6l", false, SdkmanPlatform.LinuxArm32Hf),
+                HostDetectionCase("Linux", "armv7l", false, SdkmanPlatform.LinuxArm32Hf),
+                HostDetectionCase("Linux", "armv8l", false, SdkmanPlatform.LinuxArm32Hf),
+                HostDetectionCase("Linux", "riscv64", false, SdkmanPlatform.Exotic),
+                HostDetectionCase("Mac OS X", "aarch64", false, SdkmanPlatform.DarwinArm64),
+                HostDetectionCase("Mac OS X", "arm64", false, SdkmanPlatform.DarwinArm64),
+                HostDetectionCase("Mac OS X", "aarch64", true, SdkmanPlatform.DarwinX64),
+                HostDetectionCase("Darwin", "arm64", true, SdkmanPlatform.DarwinX64),
+                HostDetectionCase("Mac OS X", "x86_64", false, SdkmanPlatform.DarwinX64),
+                HostDetectionCase("Mac OS X", "amd64", false, SdkmanPlatform.DarwinX64),
+                HostDetectionCase("Mac OS X", "ppc64", false, SdkmanPlatform.DarwinX64),
+                HostDetectionCase("Windows 11", "amd64", false, SdkmanPlatform.WindowsX64),
+                HostDetectionCase("Windows 10", "x86_64", false, SdkmanPlatform.WindowsX64),
+                HostDetectionCase("Windows 11", "aarch64", false, SdkmanPlatform.Exotic),
+                HostDetectionCase("Windows 10", "x86", false, SdkmanPlatform.Exotic),
+                HostDetectionCase("FreeBSD", "amd64", false, SdkmanPlatform.Exotic),
+                HostDetectionCase("", "", false, SdkmanPlatform.Exotic),
+            )
+        hostCases.forEach { case ->
+            assertEquals(
+                case.expected,
+                SdkmanPlatform.detectFromHost(
+                    osName = case.osName,
+                    osArch = case.osArch,
+                    rosetta2Compatible = case.rosetta2Compatible,
+                ),
+                "detectFromHost(${case.osName}, ${case.osArch}, rosetta2=${case.rosetta2Compatible})",
+            )
+        }
+
+        val codeCases =
+            listOf(
+                "linuxx64" to SdkmanPlatform.LinuxX64,
+                "LINUXARM64" to SdkmanPlatform.LinuxArm64,
+                " linuxx32 " to SdkmanPlatform.LinuxX32,
+                "linuxarm32hf" to SdkmanPlatform.LinuxArm32Hf,
+                "linuxarm32sf" to SdkmanPlatform.LinuxArm32Sf,
+                "darwinx64" to SdkmanPlatform.DarwinX64,
+                "darwinarm64" to SdkmanPlatform.DarwinArm64,
+                "windowsx64" to SdkmanPlatform.WindowsX64,
+                "exotic" to SdkmanPlatform.Exotic,
+                "linux" to SdkmanPlatform.LinuxX64,
+                "linux64" to SdkmanPlatform.LinuxX64,
+                "darwin" to SdkmanPlatform.DarwinX64,
+                "cygwin_nt-10.0" to SdkmanPlatform.WindowsX64,
+                "mingw64_nt-10.0" to SdkmanPlatform.WindowsX64,
+                "msys_nt-10.0" to SdkmanPlatform.WindowsX64,
+            )
+        codeCases.forEach { (code, expected) ->
+            assertEquals(expected, SdkmanPlatform.fromCodeOrNull(code), "fromCodeOrNull($code)")
+        }
+        listOf("", "   ", "solaris", "freebsd", "unknown").forEach { invalid ->
+            assertNull(SdkmanPlatform.fromCodeOrNull(invalid), "Expected null for $invalid")
+        }
+
+        val expectedLinuxPlatforms =
+            setOf(
+                SdkmanPlatform.LinuxX64,
+                SdkmanPlatform.LinuxArm64,
+                SdkmanPlatform.LinuxX32,
+                SdkmanPlatform.LinuxArm32Hf,
+                SdkmanPlatform.LinuxArm32Sf,
+            )
+        SdkmanPlatform.entries.forEach { platform ->
+            assertEquals(
+                platform in expectedLinuxPlatforms,
+                platform.isLinux,
+                "Unexpected isLinux for $platform",
+            )
         }
     }
 }

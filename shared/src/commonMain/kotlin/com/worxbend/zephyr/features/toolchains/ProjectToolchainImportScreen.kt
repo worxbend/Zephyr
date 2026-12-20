@@ -7,7 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -28,6 +28,7 @@ import com.worxbend.zephyr.LocalAppServices
 import com.worxbend.zephyr.LocalZephyrMetrics
 import com.worxbend.zephyr.PageTitle
 import com.worxbend.zephyr.PanelHeading
+import com.worxbend.zephyr.ProjectTargetStatus
 import com.worxbend.zephyr.ZephyrLazyScrollPane
 import com.worxbend.zephyr.ZephyrPanel
 import com.worxbend.zephyr.ZephyrRecordLayout
@@ -133,7 +134,10 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
                     modifier = Modifier.fillMaxSize(),
                     spacing = metrics.spacing,
                 ) {
-                    items(diff, key = { "${it.target.candidate}:${it.target.version}" }) { item ->
+                    itemsIndexed(
+                        diff,
+                        key = { index, item -> "$index:${item.target.candidate}:${item.target.version}" },
+                    ) { _, item ->
                         ZephyrPanel(Modifier.fillMaxWidth()) {
                             ZephyrRecordLayout(
                                 modifier = Modifier.fillMaxWidth().padding(metrics.panelPadding),
@@ -144,8 +148,12 @@ internal fun ProjectToolchainImportScreen(state: ZephyrUiState.Ready) {
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
-                                            displayNameByCandidate[item.target.candidate]
-                                                ?: displayNameFor(item.target.candidate),
+                                            if (item.status == ProjectTargetStatus.Invalid) {
+                                                "Invalid SDKMAN target identifier"
+                                            } else {
+                                                displayNameByCandidate[item.target.candidate]
+                                                    ?: displayNameFor(item.target.candidate)
+                                            },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )

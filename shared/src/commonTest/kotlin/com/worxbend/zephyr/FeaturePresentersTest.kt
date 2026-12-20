@@ -1,8 +1,13 @@
 package com.worxbend.zephyr
 
+import com.worxbend.zephyr.data.BrowserLauncher
 import com.worxbend.zephyr.data.ProjectToolchainService
 import com.worxbend.zephyr.data.ProjectWorkspaceDocument
 import com.worxbend.zephyr.data.SdkmanHomeSelectionResult
+import com.worxbend.zephyr.data.TerminalLaunchResult
+import com.worxbend.zephyr.data.TerminalLauncher
+import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.features.settings.SettingsPresenter
 import com.worxbend.zephyr.features.toolchains.EnvironmentSnapshotPresenter
 import com.worxbend.zephyr.features.toolchains.ProjectToolchainPresenter
@@ -13,11 +18,13 @@ import com.worxbend.zephyr.settings.ThemePreference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -414,5 +421,202 @@ class FeaturePresentersTest {
             runCurrent()
             assertEquals("Project toolchain operation failed.", toolchainPresenter.state.value.error)
             toolchainPresenter.close()
+        }
+
+    @Test
+    fun versionTerminalLaunchControllerHandlesPreDispatchCancellationConcurrencyRetryAndClose() =
+        runTest {
+            val calls = mutableListOf<String>()
+            val gates = mutableMapOf<String, CompletableDeferred<TerminalLaunchResult>>()
+            val launcher =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ): TerminalLaunchResult = error("Expected launchAsync")
+
+                    override suspend fun launchAsync(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ): TerminalLaunchResult {
+                        val key = "$candidate:$version"
+                        calls += key
+                        return gates.getValue(key).await()
+                    }
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ): TerminalLaunchResult = TerminalLaunchResult(true, "Workspace")
+                }
+
+            val cancelledBeforeDispatch = VersionTerminalLaunchController(launcher, backgroundScope, launchDispatcher = null)
+            cancelledBeforeDispatch.launch("/sdkman", "java", "21-tem")
+            assertTrue(cancelledBeforeDispatch.isLaunching("java", "21-tem"))
+            assertEquals(0, calls.size)
+            cancelledBeforeDispatch.close()
+            runCurrent()
+            assertFalse(cancelledBeforeDispatch.isLaunching("java", "21-tem"))
+            assertEquals(0, calls.size)
+            assertNull(cancelledBeforeDispatch.resultFor("java", "21-tem"))
+            assertTrue(backgroundScope.isActive, "Closing controller child scope must leave parent scope active")
+
+            val controller = VersionTerminalLaunchController(launcher, backgroundScope, launchDispatcher = null)
+            val gate21 = CompletableDeferred<TerminalLaunchResult>()
+            val gate17 = CompletableDeferred<TerminalLaunchResult>()
+            gates["java:21-tem"] = gate21
+            gates["java:17-tem"] = gate17
+
+            controller.launch("/sdkman", "java", "21-tem")
+            controller.launch("/sdkman", "java", "21-tem")
+            controller.launch("/sdkman", "java", "17-tem")
+            runCurrent()
+            assertEquals(listOf("java:21-tem", "java:17-tem"), calls)
+            assertTrue(controller.isLaunching("java", "21-tem"))
+            assertTrue(controller.isLaunching("java", "17-tem"))
+
+            gate21.complete(TerminalLaunchResult(false, "Terminal emulator unavailable"))
+            gate17.complete(TerminalLaunchResult(true, "Opened Java 17"))
+            runCurrent()
+            assertFalse(controller.isLaunching("java", "21-tem"))
+            assertFalse(controller.isLaunching("java", "17-tem"))
+            assertEquals("Terminal emulator unavailable", controller.resultFor("java", "21-tem")?.message)
+            assertEquals(true, controller.resultFor("java", "17-tem")?.launched)
+
+            val retryGate = CompletableDeferred<TerminalLaunchResult>()
+            gates["java:21-tem"] = retryGate
+            controller.launch("/sdkman", "java", "21-tem")
+            assertTrue(controller.isLaunching("java", "21-tem"))
+            assertNull(controller.resultFor("java", "21-tem"), "Starting a retry must clear stale per-key failure messages")
+            runCurrent()
+
+            retryGate.complete(TerminalLaunchResult(true, "Opened Java 21"))
+            runCurrent()
+            assertEquals(TerminalLaunchResult(true, "Opened Java 21"), controller.resultFor("java", "21-tem"))
+
+            val closeGate = CompletableDeferred<TerminalLaunchResult>()
+            gates["gradle:9.0"] = closeGate
+            controller.launch("/sdkman", "gradle", "9.0")
+            runCurrent()
+            assertTrue(controller.isLaunching("gradle", "9.0"))
+
+            controller.close()
+            closeGate.complete(TerminalLaunchResult(true, "Late completion"))
+            runCurrent()
+            assertFalse(controller.isLaunching("gradle", "9.0"))
+            assertNull(controller.resultFor("gradle", "9.0"), "Closed controller must suppress late result publication")
+
+            val callsBeforePostClose = calls.size
+            controller.launch("/sdkman", "kotlin", "2.1.0")
+            controller.launch("", "kotlin", "2.1.0")
+            runCurrent()
+            assertEquals(callsBeforePostClose, calls.size)
+            assertNull(controller.resultFor("kotlin", "2.1.0"))
+            assertTrue(backgroundScope.isActive)
+        }
+
+    @Test
+    fun releaseNotesLaunchControllerHandlesPreDispatchCancellationConcurrencyRetryAndClose() =
+        runTest {
+            val calls = mutableListOf<String>()
+            val gates = mutableMapOf<String, CompletableDeferred<Boolean>>()
+            val launcher =
+                object : BrowserLauncher {
+                    override fun openHttps(url: String): Boolean = error("Expected openHttpsAsync")
+
+                    override suspend fun openHttpsAsync(url: String): Boolean {
+                        calls += url
+                        return gates.getValue(url).await()
+                    }
+                }
+            val gradleUpdate =
+                CandidateUpdate(
+                    candidate = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    currentVersion = "8.14",
+                    targetVersion = "9.0",
+                    state = StableTargetState.Missing,
+                )
+            val kotlinUpdate =
+                CandidateUpdate(
+                    candidate = "kotlin",
+                    displayName = "Kotlin",
+                    kind = CandidateKind.Sdk,
+                    currentVersion = "2.0.0",
+                    targetVersion = "2.1.0",
+                    state = StableTargetState.Missing,
+                )
+            val gradleUrl = "https://docs.gradle.org/9.0/release-notes.html"
+            val kotlinUrl = "https://kotlinlang.org/docs/whatsnew21.html"
+
+            val cancelledBeforeDispatch = ReleaseNotesLaunchController(launcher, backgroundScope, launchDispatcher = null)
+            cancelledBeforeDispatch.open(gradleUpdate, gradleUrl)
+            assertTrue(cancelledBeforeDispatch.isOpening("gradle:9.0"))
+            assertEquals(0, calls.size)
+            cancelledBeforeDispatch.close()
+            runCurrent()
+            assertFalse(cancelledBeforeDispatch.isOpening("gradle:9.0"))
+            assertEquals(0, calls.size)
+            assertNull(cancelledBeforeDispatch.statusMessage)
+            assertTrue(backgroundScope.isActive)
+
+            val controller = ReleaseNotesLaunchController(launcher, backgroundScope, launchDispatcher = null)
+            val gradleGate = CompletableDeferred<Boolean>()
+            val kotlinGate = CompletableDeferred<Boolean>()
+            gates[gradleUrl] = gradleGate
+            gates[kotlinUrl] = kotlinGate
+
+            controller.open(gradleUpdate, gradleUrl)
+            controller.open(gradleUpdate, gradleUrl)
+            controller.open(kotlinUpdate, kotlinUrl)
+            runCurrent()
+            assertEquals(listOf(gradleUrl, kotlinUrl), calls)
+            assertTrue(controller.isOpening("gradle:9.0"))
+            assertTrue(controller.isOpening("kotlin:2.1.0"))
+
+            gradleGate.complete(false)
+            runCurrent()
+            assertFalse(controller.isOpening("gradle:9.0"))
+            assertEquals("A browser could not be opened for the validated release-notes URL.", controller.statusMessage)
+
+            val retryGate = CompletableDeferred<Boolean>()
+            gates[gradleUrl] = retryGate
+            controller.open(gradleUpdate, gradleUrl)
+            assertTrue(controller.isOpening("gradle:9.0"))
+            assertNull(controller.statusMessage, "Starting a retry must clear stale failure status")
+            runCurrent()
+
+            retryGate.complete(true)
+            kotlinGate.complete(true)
+            runCurrent()
+            assertFalse(controller.isOpening("gradle:9.0"))
+            assertFalse(controller.isOpening("kotlin:2.1.0"))
+            assertEquals("Opened upstream release notes for Kotlin.", controller.statusMessage)
+
+            val lateGate = CompletableDeferred<Boolean>()
+            gates[gradleUrl] = lateGate
+            controller.open(gradleUpdate, gradleUrl)
+            runCurrent()
+            assertTrue(controller.isOpening("gradle:9.0"))
+
+            controller.close()
+            lateGate.complete(false)
+            runCurrent()
+            assertFalse(controller.isOpening("gradle:9.0"))
+            assertEquals(
+                "Opened upstream release notes for Kotlin.",
+                controller.statusMessage,
+                "Closed controller must not publish late outcomes",
+            )
+
+            val callsBeforePostClose = calls.size
+            controller.open(gradleUpdate, gradleUrl)
+            runCurrent()
+            assertEquals(callsBeforePostClose, calls.size)
+            assertTrue(backgroundScope.isActive)
         }
 }

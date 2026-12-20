@@ -3,6 +3,7 @@ package com.worxbend.zephyr.sdkman
 import com.worxbend.zephyr.data.CandidateMetadataCache
 import com.worxbend.zephyr.data.CommandSatisfaction
 import com.worxbend.zephyr.domain.CandidateCatalogItem
+import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CommandOutcomeStatus
 import com.worxbend.zephyr.domain.ConnectivityOutcome
 import com.worxbend.zephyr.domain.ConnectivityState
@@ -20,6 +21,7 @@ import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageMeasurement
 import com.worxbend.zephyr.domain.StorageUnknownReason
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -977,6 +979,592 @@ class JvmSdkmanRepositoryTest {
                 assertFalse(unreadableOutcome.success)
                 assertTrue("protected store locked" in unreadableOutcome.message, unreadableOutcome.message)
                 assertTrue(Files.isDirectory(unreadableHome.resolve("candidates/gradle/8.0"), LinkOption.NOFOLLOW_LINKS))
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun setDefaultAndUninstallClassifyIoExceptionsHonestlyAsFailedOrIndeterminate() =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-io-honest-")
+            try {
+                // --- setDefault() IOException cases ---
+                // 1. Prior default intact and target still unsatisfied -> honest Failed
+                val intactHome = root.resolve("set-default-intact")
+                Files.createDirectories(intactHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(intactHome.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    intactHome.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("8.0"),
+                )
+                var deleteTargetBeforeSetDefault = false
+                val preSetDefaultFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun canonicalize(path: Path): Path {
+                            val result = super.canonicalize(path)
+                            if (deleteTargetBeforeSetDefault && path.name == "current") {
+                                deleteTargetBeforeSetDefault = false
+                                Files.delete(intactHome.resolve("candidates/gradle/9.0"))
+                            }
+                            return result
+                        }
+                    }
+                val intactRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = preSetDefaultFs,
+                        sdkmanHomeResolver = { intactHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                    )
+                deleteTargetBeforeSetDefault = true
+                val failedDefault = intactRepo.setDefault("gradle", "9.0")
+                assertFalse(failedDefault.success)
+                assertEquals(CommandOutcomeStatus.Failed, failedDefault.status)
+
+                // 2. Prior default altered (removed) during failed setDefault -> honest Indeterminate
+                val alteredHome = root.resolve("set-default-altered")
+                Files.createDirectories(alteredHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(alteredHome.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    alteredHome.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("8.0"),
+                )
+                var alterCurrentAndTarget = false
+                val alteredFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun canonicalize(path: Path): Path {
+                            val result = super.canonicalize(path)
+                            if (alterCurrentAndTarget && path.name == "current") {
+                                alterCurrentAndTarget = false
+                                // Remove current (altering prior default from 8.0 -> Absent) and remove 9.0 so setDefaultLink throws IOException
+                                Files.delete(alteredHome.resolve("candidates/gradle/current"))
+                                Files.delete(alteredHome.resolve("candidates/gradle/9.0"))
+                            }
+                            return result
+                        }
+                    }
+                val alteredRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = alteredFs,
+                        sdkmanHomeResolver = { alteredHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                    )
+                alterCurrentAndTarget = true
+                val alteredOutcome = alteredRepo.setDefault("gradle", "9.0")
+                assertFalse(alteredOutcome.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, alteredOutcome.status)
+
+                // 3. Post-error default lookup unverifiable (stat IOException) -> honest Indeterminate
+                val unverifiedHome = root.resolve("set-default-unverified")
+                Files.createDirectories(unverifiedHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(unverifiedHome.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    unverifiedHome.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("8.0"),
+                )
+                var triggerUnverified = false
+                var failCurrentStat = false
+                val unverifiedFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            if (failCurrentStat && path.name == "current") {
+                                throw IOException("cannot stat current after error")
+                            }
+                            return super.metadataOrNull(path)
+                        }
+
+                        override fun canonicalize(path: Path): Path {
+                            val result = super.canonicalize(path)
+                            if (triggerUnverified && path.name == "current") {
+                                triggerUnverified = false
+                                failCurrentStat = true
+                                Files.delete(unverifiedHome.resolve("candidates/gradle/9.0"))
+                            }
+                            return result
+                        }
+                    }
+                val unverifiedRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = unverifiedFs,
+                        sdkmanHomeResolver = { unverifiedHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                    )
+                triggerUnverified = true
+                val unverifiedOutcome = unverifiedRepo.setDefault("gradle", "9.0")
+                assertFalse(unverifiedOutcome.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, unverifiedOutcome.status)
+
+                // --- uninstall() IOException cases ---
+                // 4. IOException before moving version (version intact) -> honest Failed
+                val uninstallHome = root.resolve("uninstall-io")
+                Files.createDirectories(uninstallHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(uninstallHome.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    uninstallHome.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("9.0"),
+                )
+                val failingMoveManager =
+                    SdkmanFilesystemManager(
+                        moveDirectory = { _, _ -> throw IOException("simulated move failure") },
+                    )
+                val failedUninstallRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { uninstallHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                        filesystemManager = failingMoveManager,
+                    )
+                val failedUninstall = failedUninstallRepo.uninstall("gradle", "8.0")
+                assertFalse(failedUninstall.success)
+                assertEquals(CommandOutcomeStatus.Failed, failedUninstall.status)
+                assertTrue(Files.isDirectory(uninstallHome.resolve("candidates/gradle/8.0"), LinkOption.NOFOLLOW_LINKS))
+
+                // 5. IOException after version moved out (or unverifiable post-check) -> honest Indeterminate
+                val indeterminateUninstallManager =
+                    SdkmanFilesystemManager(
+                        moveDirectory = { src, dst ->
+                            Files.move(src, dst)
+                            throw IOException("simulated post-move I/O failure")
+                        },
+                    )
+                val indeterminateUninstallRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { uninstallHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient(),
+                        filesystemManager = indeterminateUninstallManager,
+                    )
+                val indeterminateUninstall = indeterminateUninstallRepo.uninstall("gradle", "8.0")
+                assertFalse(indeterminateUninstall.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, indeterminateUninstall.status)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun multiVersionCleanLocalOnlyAggregatesSuccessPartialFailIndeterminateAndAlreadySatisfied() =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-clean-multi-")
+            try {
+                // 1. All succeed
+                val okHome = root.resolve("ok-home")
+                Files.createDirectories(okHome.resolve("candidates/gradle/7.0"))
+                Files.createDirectories(okHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(okHome.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    okHome.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("9.0"),
+                )
+                val api = StubSdkmanApiClient(versionsByCandidate = mutableMapOf("gradle" to listOf("9.0")))
+                val okRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { okHome.toString().toPath() },
+                        apiClient = api,
+                    )
+                val allOk = okRepo.cleanLocalOnly("gradle", listOf("7.0", "8.0"))
+                assertTrue(allOk.success, allOk.message)
+                assertEquals(CommandOutcomeStatus.Applied, allOk.status)
+                assertFalse(Files.exists(okHome.resolve("candidates/gradle/7.0"), LinkOption.NOFOLLOW_LINKS))
+                assertFalse(Files.exists(okHome.resolve("candidates/gradle/8.0"), LinkOption.NOFOLLOW_LINKS))
+
+                // 2. Partial fail (one succeeds, one fails with Failed -> overall Failed)
+                val partialHome = root.resolve("partial-home")
+                Files.createDirectories(partialHome.resolve("candidates/gradle/7.0"))
+                Files.createDirectories(partialHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(partialHome.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    partialHome.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("9.0"),
+                )
+                val partialMoveManager =
+                    SdkmanFilesystemManager(
+                        moveDirectory = { src, dst ->
+                            if (src.fileName.toString() == "8.0") {
+                                throw IOException("cannot move 8.0")
+                            }
+                            Files.move(src, dst)
+                        },
+                    )
+                val partialRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { partialHome.toString().toPath() },
+                        apiClient = api,
+                        filesystemManager = partialMoveManager,
+                    )
+                val partialOutcome = partialRepo.cleanLocalOnly("gradle", listOf("7.0", "8.0"))
+                assertFalse(partialOutcome.success)
+                assertEquals(CommandOutcomeStatus.Failed, partialOutcome.status)
+                assertFalse(Files.exists(partialHome.resolve("candidates/gradle/7.0"), LinkOption.NOFOLLOW_LINKS))
+                assertTrue(Files.exists(partialHome.resolve("candidates/gradle/8.0"), LinkOption.NOFOLLOW_LINKS))
+
+                // 3. Failed + Indeterminate escalates aggregate status to Indeterminate
+                val escalateHome = root.resolve("escalate-home")
+                Files.createDirectories(escalateHome.resolve("candidates/gradle/7.0"))
+                Files.createDirectories(escalateHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(escalateHome.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    escalateHome.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("9.0"),
+                )
+                val escalateMoveManager =
+                    SdkmanFilesystemManager(
+                        moveDirectory = { src, dst ->
+                            when (src.fileName.toString()) {
+                                "7.0" -> {
+                                    throw IOException("intact fail on 7.0")
+                                }
+
+                                "8.0" -> {
+                                    Files.move(src, dst)
+                                    throw IOException("post-move indeterminate on 8.0")
+                                }
+
+                                else -> {
+                                    Files.move(src, dst)
+                                }
+                            }
+                        },
+                    )
+                val escalateRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { escalateHome.toString().toPath() },
+                        apiClient = api,
+                        filesystemManager = escalateMoveManager,
+                    )
+                val escalateOutcome = escalateRepo.cleanLocalOnly("gradle", listOf("7.0", "8.0"))
+                assertFalse(escalateOutcome.success)
+                assertEquals(CommandOutcomeStatus.Indeterminate, escalateOutcome.status)
+
+                // 4. All AlreadySatisfied (both removed externally while versionReport is in flight)
+                val absentHome = root.resolve("already-absent-home")
+                Files.createDirectories(absentHome.resolve("candidates/gradle/7.0"))
+                Files.createDirectories(absentHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(absentHome.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    absentHome.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("9.0"),
+                )
+                val deletingDuringFetchApi =
+                    StubSdkmanApiClient(
+                        versionsByCandidate = mutableMapOf("gradle" to listOf("9.0")),
+                        onFetchAllVersions = {
+                            Files.deleteIfExists(absentHome.resolve("candidates/gradle/7.0"))
+                            Files.deleteIfExists(absentHome.resolve("candidates/gradle/8.0"))
+                        },
+                    )
+                val alreadyRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { absentHome.toString().toPath() },
+                        apiClient = deletingDuringFetchApi,
+                    )
+                val alreadyOutcome = alreadyRepo.cleanLocalOnly("gradle", listOf("7.0", "8.0"))
+                assertTrue(alreadyOutcome.success, alreadyOutcome.message)
+                assertEquals(CommandOutcomeStatus.AlreadySatisfied, alreadyOutcome.status)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun installHandlesValidationRejectionUnsupportedArchivesApiRedactionAndVersionsAndCachedCatalog(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-install-edges-")
+            try {
+                val home = root.resolve("sdkman")
+                Files.createDirectories(home.resolve("candidates"))
+
+                // 1. validateVersion = false stops before resolveBrokerDownload
+                val unavailableApi =
+                    StubSdkmanApiClient(
+                        onValidateVersion = { _, _ -> false },
+                    )
+                val unavailableRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home.toString().toPath() },
+                        apiClient = unavailableApi,
+                    )
+                val notAvailable = unavailableRepo.install("kotlin", "2.5.0")
+                assertFalse(notAvailable.success)
+                assertTrue("not available" in notAvailable.message, notAvailable.message)
+                assertFalse(unavailableApi.calls.any { it.startsWith("resolveBrokerDownload") })
+
+                // 2. Unsupported archive type in BrokerDownloadSpec (TarBz2)
+                val bz2SpecApi =
+                    StubSdkmanApiClient(
+                        archiveProvider = { _, _ -> SdkmanArchiveType.TarBz2 to "bz2-bytes".toByteArray() },
+                    )
+                val bz2Repo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home.toString().toPath() },
+                        apiClient = bz2SpecApi,
+                    )
+                val bz2Outcome = bz2Repo.install("kotlin", "2.5.0")
+                assertFalse(bz2Outcome.success)
+                assertTrue("not supported" in bz2Outcome.message, bz2Outcome.message)
+                assertFalse(bz2SpecApi.calls.any { it.startsWith("downloadArtifact") })
+
+                // 3. Unsupported archive type resolved after download (BrokerDownloadSpec Unknown -> DownloadedArtifact TarBz2)
+                val unknownThenBz2Api =
+                    object : StubSdkmanApiClient() {
+                        override suspend fun resolveBrokerDownload(
+                            candidate: String,
+                            version: String,
+                            platform: SdkmanPlatform,
+                            config: SdkmanConfig,
+                            timeout: kotlin.time.Duration,
+                        ): BrokerDownloadSpec =
+                            super.resolveBrokerDownload(candidate, version, platform, config, timeout).copy(
+                                archiveType = SdkmanArchiveType.Unknown,
+                            )
+
+                        override suspend fun downloadArtifact(
+                            spec: BrokerDownloadSpec,
+                            destination: java.nio.file.Path,
+                            config: SdkmanConfig,
+                            timeout: kotlin.time.Duration,
+                            maxBytes: Long,
+                        ): DownloadedArtifact =
+                            super.downloadArtifact(spec, destination, config, timeout, maxBytes).copy(
+                                resolvedArchiveType = SdkmanArchiveType.TarBz2,
+                            )
+                    }
+                val postDownloadUnsupportedRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home.toString().toPath() },
+                        apiClient = unknownThenBz2Api,
+                    )
+                val postDownloadOutcome = postDownloadUnsupportedRepo.install("kotlin", "2.5.0")
+                assertFalse(postDownloadOutcome.success)
+                assertTrue("Unsupported archive format" in postDownloadOutcome.message, postDownloadOutcome.message)
+
+                // 4. SdkmanApiException redacts sensitive SDKMAN home path and credentials
+                val leakyApi =
+                    object : StubSdkmanApiClient() {
+                        override suspend fun resolveBrokerDownload(
+                            candidate: String,
+                            version: String,
+                            platform: SdkmanPlatform,
+                            config: SdkmanConfig,
+                            timeout: kotlin.time.Duration,
+                        ): BrokerDownloadSpec =
+                            throw SdkmanApiException(
+                                "Failed fetching https://user:secretpass@proxy.example/dl for $home",
+                            )
+                    }
+                val leakyRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home.toString().toPath() },
+                        apiClient = leakyApi,
+                    )
+                val redactedOutcome = leakyRepo.install("kotlin", "2.5.0")
+                assertFalse(redactedOutcome.success)
+                assertFalse("secretpass" in redactedOutcome.message, "Credentials must be redacted: ${redactedOutcome.message}")
+                assertFalse(home.toString() in redactedOutcome.message, "Home path must be redacted: ${redactedOutcome.message}")
+
+                // 5. versions(candidate) and cachedCatalog()
+                val cachedEntry =
+                    CandidateMetadataCache(
+                        items =
+                            listOf(
+                                CandidateCatalogItem(
+                                    name = "kotlin",
+                                    displayName = "Kotlin",
+                                    stableVersion = "2.5.0",
+                                    description = "JVM language",
+                                    websiteUrl = "https://kotlinlang.org",
+                                    kind = CandidateKind.Sdk,
+                                    isInstalled = false,
+                                ),
+                            ),
+                        cachedAtEpochMillis = 1_700_000_000_000L,
+                    )
+                val cacheStore =
+                    object : CandidateMetadataCacheStore {
+                        override fun load(): CandidateMetadataCache = cachedEntry
+
+                        override fun save(items: List<CandidateCatalogItem>) = Unit
+                    }
+                val readRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home.toString().toPath() },
+                        candidateCacheStore = cacheStore,
+                        apiClient = StubSdkmanApiClient(),
+                    )
+                assertEquals(cachedEntry, readRepo.cachedCatalog())
+                val kotlinVersions = readRepo.versions("kotlin")
+                assertTrue(kotlinVersions.any { it.version == "2.5.0" })
+
+                val emptyVersionsRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home.toString().toPath() },
+                        apiClient = StubSdkmanApiClient(versionsByCandidate = mutableMapOf("kotlin" to emptyList())),
+                    )
+                assertFailsWith<IllegalStateException> { emptyVersionsRepo.versions("kotlin") }
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun uninstallPreventsProtectedVersionToctouDuringSweep() =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-uninstall-pin-toctou-")
+            try {
+                val home = root.resolve("sdkman")
+                Files.createDirectories(home.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(home.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    home.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("9.0"),
+                )
+                val store = InMemoryProtectedVersionStore()
+                var loads = 0
+                val racingStore =
+                    object : ProtectedVersionStore {
+                        override fun load(): Set<ProtectedVersion> {
+                            loads += 1
+                            // 1st load: initial pre-check sees unpinned; 2nd load: final check under protectedVersionsMutex sees concurrent pin
+                            return if (loads >= 2) setOf(ProtectedVersion("gradle", "8.0")) else store.load()
+                        }
+
+                        override fun save(versions: Set<ProtectedVersion>) = store.save(versions)
+                    }
+                val repo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { home.toString().toPath() },
+                        protectedVersionStore = racingStore,
+                        apiClient = FailingSdkmanApiClient(),
+                    )
+                val outcome = repo.uninstall("gradle", "8.0")
+                assertFalse(outcome.success)
+                assertTrue("Unpin" in outcome.message, outcome.message)
+                assertTrue(Files.isDirectory(home.resolve("candidates/gradle/8.0"), LinkOption.NOFOLLOW_LINKS))
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun serializesOperationsPreventsProtectedLostUpdatesAndInvalidatesCacheOnHomeSwitch() =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-concurrency-r10-03-")
+            try {
+                // 1. operationMutex serialization preserves active sibling staging directory during concurrent sweep
+                val homeA = root.resolve("home-a")
+                Files.createDirectories(homeA.resolve("candidates/gradle/9.0"))
+                val installEnteredHook = CompletableDeferred<Unit>()
+                val allowInstallFinish = CompletableDeferred<Unit>()
+                val installRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { homeA.toString().toPath() },
+                        ioDispatcher = Dispatchers.IO,
+                        apiClient = StubSdkmanApiClient(),
+                        hookNormalizer = { candidate, version, platform, extractDir ->
+                            installEnteredHook.complete(Unit)
+                            runBlocking { allowInstallFinish.await() }
+                            SdkmanHookNormalizer.normalize(candidate, version, platform, extractDir)
+                        },
+                    )
+                val installDeferred = async(Dispatchers.Default) { installRepo.install("kotlin", "2.5.0") }
+                installEnteredHook.await()
+                // While install holds operationMutex with an active tmp/stage/op-* dir, launch setDefault (which sweeps tmp/stage/op-*)
+                val setDefaultDeferred = async(Dispatchers.Default) { installRepo.setDefault("gradle", "9.0") }
+                // Active staging dir must still exist while install is paused because setDefault is serialized on operationMutex
+                val activeStageDirs = Files.list(homeA.resolve("tmp/stage")).use { it.toList() }
+                assertTrue(activeStageDirs.isNotEmpty(), "Active op-* staging directory must not be swept by concurrent operation")
+                assertFalse(setDefaultDeferred.isCompleted, "Concurrent setDefault must wait on operationMutex")
+                allowInstallFinish.complete(Unit)
+                val installRes = installDeferred.await()
+                val defaultRes = setDefaultDeferred.await()
+                assertTrue(installRes.success, installRes.message)
+                assertTrue(defaultRes.success, defaultRes.message)
+                assertTrue(Files.isDirectory(homeA.resolve("candidates/kotlin/2.5.0"), LinkOption.NOFOLLOW_LINKS))
+
+                // 2. protectedVersionsMutex prevents lost updates across concurrent setVersionProtected calls
+                val firstLoadEntered = CompletableDeferred<Unit>()
+                val allowFirstSave = CompletableDeferred<Unit>()
+                val backingPins = AtomicReference(emptySet<ProtectedVersion>())
+                var loadCount = 0
+                val synchronizedStore =
+                    object : ProtectedVersionStore {
+                        override fun load(): Set<ProtectedVersion> {
+                            val current = backingPins.get()
+                            loadCount += 1
+                            if (loadCount == 1) {
+                                firstLoadEntered.complete(Unit)
+                                runBlocking { allowFirstSave.await() }
+                            }
+                            return current
+                        }
+
+                        override fun save(versions: Set<ProtectedVersion>) {
+                            backingPins.set(versions)
+                        }
+                    }
+                val pinRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { homeA.toString().toPath() },
+                        protectedVersionStore = synchronizedStore,
+                        ioDispatcher = Dispatchers.IO,
+                        apiClient = FailingSdkmanApiClient(),
+                    )
+                val pin1 = async(Dispatchers.Default) { pinRepo.setVersionProtected("gradle", "9.0", true) }
+                firstLoadEntered.await()
+                val pin2 = async(Dispatchers.Default) { pinRepo.setVersionProtected("kotlin", "2.5.0", true) }
+                assertFalse(pin2.isCompleted, "Second setVersionProtected must serialize on protectedVersionsMutex")
+                allowFirstSave.complete(Unit)
+                assertTrue(pin1.await().success)
+                assertTrue(pin2.await().success)
+                assertEquals(
+                    setOf(ProtectedVersion("gradle", "9.0"), ProtectedVersion("kotlin", "2.5.0")),
+                    pinRepo.protectedVersions(),
+                )
+
+                // 3. Injected sdkmanHomeResolver switching from homeA to homeB invalidates catalog cache
+                val homeB = root.resolve("home-b")
+                Files.createDirectories(homeB.resolve("candidates/java/21.0.5-tem"))
+                val activeHome = AtomicReference(homeA.toString().toPath())
+                val switchApi = StubSdkmanApiClient()
+                val switchRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { activeHome.get() },
+                        apiClient = switchApi,
+                    )
+                val catalogA = switchRepo.catalog()
+                assertEquals(1, switchApi.calls.count { it == "fetchCandidatesCatalogRaw" })
+                assertTrue(catalogA.first { it.name == "kotlin" }.isInstalled)
+
+                // Switch resolver from homeA to homeB and refresh environment via detect()
+                activeHome.set(homeB.toString().toPath())
+                assertTrue(switchRepo.detect().isInstalled)
+                val catalogB = switchRepo.catalog()
+                assertEquals(2, switchApi.calls.count { it == "fetchCandidatesCatalogRaw" })
+                assertFalse(catalogB.first { it.name == "kotlin" }.isInstalled)
+                assertTrue(catalogB.first { it.name == "java" }.isInstalled)
             } finally {
                 root.toFile().deleteRecursively()
             }

@@ -68,7 +68,7 @@ data class OperationJournalEntry(
 }
 
 fun OperationJournalEntry.resumableCommands(): List<PlannedSdkmanCommand> {
-    if (status == OperationStatus.Running) return emptyList()
+    if (status == OperationStatus.Running || status == OperationStatus.Succeeded) return emptyList()
     val unverifiedInstallTargets =
         steps
             .asSequence()

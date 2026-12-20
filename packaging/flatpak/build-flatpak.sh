@@ -72,16 +72,22 @@ config="$compose_image/lib/app/com.worxbend.zephyr.cfg"
 [[ -f $config ]] || fail "Compose application configuration is missing: $config"
 image_version=
 version_matches=0
+tunneling_option_found=0
 while IFS= read -r line || [[ -n $line ]]; do
     case $line in
         java-options=-Djpackage.app-version=*)
             image_version=${line#java-options=-Djpackage.app-version=}
             version_matches=$((version_matches + 1))
             ;;
+        'java-options=-Djdk.http.auth.tunneling.disabledSchemes=')
+            tunneling_option_found=1
+            ;;
     esac
 done < "$config"
 [[ $version_matches == 1 && $image_version == "$version" ]] || \
     fail "Compose image version '$image_version' does not match requested '$version'."
+[[ $tunneling_option_found == 1 ]] || \
+    fail "Compose application configuration is missing java-options=-Djdk.http.auth.tunneling.disabledSchemes=: $config"
 
 runtime_release="$compose_image/lib/runtime/release"
 [[ -f $runtime_release ]] || fail "Bundled runtime release file is missing: $runtime_release"

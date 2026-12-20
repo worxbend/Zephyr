@@ -351,4 +351,110 @@ class OperationJournalTest {
         assertEquals(emptyList(), runningWithFailedStep.resumableCommands())
         assertNull(runningWithFailedStep.resumeTransaction())
     }
+
+    @Test
+    fun succeededJournalEntryNeverExposesResumableCommandsEvenWithDefaultPendingSteps() {
+        val install = SdkmanTransaction.Install("gradle", "8.14")
+        val succeededWithPendingDefaultSteps =
+            OperationJournalEntry(
+                id = 21,
+                transaction = install,
+                startedAtEpochMillis = 1_000,
+                completedAtEpochMillis = 1_100,
+                status = OperationStatus.Succeeded,
+                outcome = "Installed",
+            )
+        val update =
+            SdkmanTransaction.UpdateActivation(
+                listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = true)),
+            )
+        val succeededUpdateWithPendingSteps =
+            OperationJournalEntry(
+                id = 22,
+                transaction = update,
+                startedAtEpochMillis = 1_200,
+                completedAtEpochMillis = 1_300,
+                status = OperationStatus.Succeeded,
+                outcome = "Completed",
+            )
+        val succeededWithFailedStep =
+            succeededUpdateWithPendingSteps.copy(
+                steps =
+                    listOf(
+                        OperationStep(0, update.commands[0], OperationStepStatus.Failed),
+                        OperationStep(1, update.commands[1], OperationStepStatus.Skipped),
+                    ),
+            )
+
+        assertEquals(emptyList(), succeededWithPendingDefaultSteps.resumableCommands())
+        assertNull(succeededWithPendingDefaultSteps.resumeTransaction())
+        assertEquals(emptyList(), succeededUpdateWithPendingSteps.resumableCommands())
+        assertNull(succeededUpdateWithPendingSteps.resumeTransaction())
+        assertEquals(emptyList(), succeededWithFailedStep.resumableCommands())
+        assertNull(succeededWithFailedStep.resumeTransaction())
+    }
+
+    @Test
+    fun resumesMixedStateUpdateActivationPreservingCompletedInstalls() {
+        val update =
+            SdkmanTransaction.UpdateActivation(
+                listOf(
+                    UpdateActivationTarget("java", "21-tem", requiresInstall = true),
+                    UpdateActivationTarget("gradle", "8.14", requiresInstall = true),
+                ),
+            )
+        val partialInstallFailure =
+            OperationJournalEntry(
+                id = 23,
+                transaction = update,
+                startedAtEpochMillis = 2_000,
+                completedAtEpochMillis = 2_100,
+                status = OperationStatus.Failed,
+                steps =
+                    listOf(
+                        OperationStep(0, update.commands[0], OperationStepStatus.Succeeded, completedAtEpochMillis = 2_050),
+                        OperationStep(1, update.commands[1], OperationStepStatus.Failed, completedAtEpochMillis = 2_100),
+                        OperationStep(2, update.commands[2], OperationStepStatus.Skipped),
+                        OperationStep(3, update.commands[3], OperationStepStatus.Pending),
+                    ),
+            )
+
+        assertEquals(
+            listOf(update.commands[1], update.commands[2], update.commands[3]),
+            partialInstallFailure.resumableCommands(),
+        )
+        assertEquals(
+            SdkmanTransaction.UpdateActivation(
+                listOf(
+                    UpdateActivationTarget("java", "21-tem", requiresInstall = false),
+                    UpdateActivationTarget("gradle", "8.14", requiresInstall = true),
+                ),
+            ),
+            partialInstallFailure.resumeTransaction(),
+        )
+
+        val partialDefaultInterruption =
+            OperationJournalEntry(
+                id = 24,
+                transaction = update,
+                startedAtEpochMillis = 3_000,
+                completedAtEpochMillis = 3_150,
+                status = OperationStatus.Interrupted,
+                steps =
+                    listOf(
+                        OperationStep(0, update.commands[0], OperationStepStatus.Succeeded, completedAtEpochMillis = 3_050),
+                        OperationStep(1, update.commands[1], OperationStepStatus.Succeeded, completedAtEpochMillis = 3_100),
+                        OperationStep(2, update.commands[2], OperationStepStatus.Succeeded, completedAtEpochMillis = 3_120),
+                        OperationStep(3, update.commands[3], OperationStepStatus.Interrupted, completedAtEpochMillis = 3_150),
+                    ),
+            )
+
+        assertEquals(listOf(update.commands[3]), partialDefaultInterruption.resumableCommands())
+        assertEquals(
+            SdkmanTransaction.UpdateActivation(
+                listOf(UpdateActivationTarget("gradle", "8.14", requiresInstall = false)),
+            ),
+            partialDefaultInterruption.resumeTransaction(),
+        )
+    }
 }

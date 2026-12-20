@@ -6,6 +6,7 @@ import com.worxbend.zephyr.domain.ConnectivityOutcome
 import com.worxbend.zephyr.domain.ConnectivityRouteKind
 import com.worxbend.zephyr.domain.boundedConnectivityLatencyMillis
 import com.worxbend.zephyr.domain.containsControlCharacters
+import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
@@ -42,6 +43,7 @@ import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.security.cert.CertPathBuilderException
@@ -56,13 +58,29 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlin.time.toJavaDuration
 
-class JdkHttpSdkmanApiClient(
+class JdkHttpSdkmanApiClient internal constructor(
     private val candidatesApiBase: String = SdkmanApiClient.DEFAULT_CANDIDATES_API_BASE,
     private val brokerApiBase: String = SdkmanApiClient.DEFAULT_BROKER_API_BASE,
     private val proxyEnvironmentProvider: ProxyEnvironmentProvider = ProxyEnvironmentProvider { emptyMap() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val userAgent: String = DEFAULT_USER_AGENT,
+    private val onStreamReadProgress: () -> Unit,
 ) : SdkmanApiClient {
+    constructor(
+        candidatesApiBase: String = SdkmanApiClient.DEFAULT_CANDIDATES_API_BASE,
+        brokerApiBase: String = SdkmanApiClient.DEFAULT_BROKER_API_BASE,
+        proxyEnvironmentProvider: ProxyEnvironmentProvider = ProxyEnvironmentProvider { emptyMap() },
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        userAgent: String = DEFAULT_USER_AGENT,
+    ) : this(
+        candidatesApiBase = candidatesApiBase,
+        brokerApiBase = brokerApiBase,
+        proxyEnvironmentProvider = proxyEnvironmentProvider,
+        ioDispatcher = ioDispatcher,
+        userAgent = userAgent,
+        onStreamReadProgress = {},
+    )
+
     private val normalizedCandidatesBase = candidatesApiBase.trimEnd('/')
     private val normalizedBrokerBase = brokerApiBase.trimEnd('/')
     private val allowLoopbackHttp: Boolean =
@@ -98,7 +116,7 @@ class JdkHttpSdkmanApiClient(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (exception: Exception) {
-                    classifyConnectivityException(exception)
+                    classifyConnectivityException(exception, usingProxy = route == ConnectivityRouteKind.Proxy)
                 } finally {
                     resolvedProxy?.wipePassword()
                 }
@@ -121,6 +139,13 @@ class JdkHttpSdkmanApiClient(
             val resolvedProxy = resolveConfiguredProxy()
             val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
             ensureSuccessText(response, "fetch candidate list")
+            if (isHtmlResponse(response)) {
+                throw SdkmanApiException(
+                    "SDKMAN candidates/all returned an unexpected HTML response.",
+                    response.statusCode,
+                    cause = ServiceRejectionCause(ServiceRejectionCause.Reason.CaptivePortal, "Unexpected HTML candidate list response."),
+                )
+            }
             val ids =
                 SdkmanApiResponseParser.parseCandidateIdsCsvStrict(response.body)
                     ?: throw SdkmanApiException(
@@ -142,7 +167,7 @@ class JdkHttpSdkmanApiClient(
             val resolvedProxy = resolveConfiguredProxy()
             val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
             ensureSuccessText(response, "fetch candidate catalog")
-            if (looksLikeHtml(response.body)) {
+            if (isHtmlResponse(response)) {
                 throw SdkmanApiException(
                     "SDKMAN candidates/list returned an unexpected HTML response.",
                     response.statusCode,
@@ -158,6 +183,7 @@ class JdkHttpSdkmanApiClient(
         timeout: Duration,
     ): String? =
         withContext(ioDispatcher) {
+            require(isValidSdkmanCandidateName(candidate)) { "Invalid SDKMAN candidate name." }
             val uri = URI.create("$normalizedCandidatesBase/candidates/default/${encodePathSegment(candidate)}")
             val resolvedProxy = resolveConfiguredProxy()
             val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
@@ -165,8 +191,9 @@ class JdkHttpSdkmanApiClient(
                 return@withContext null
             }
             ensureSuccessText(response, "fetch default version for $candidate")
+            if (isHtmlResponse(response)) return@withContext null
             val trimmed = response.body.trim()
-            if (trimmed.isEmpty() || looksLikeHtml(trimmed) || !isValidSdkmanVersion(trimmed)) null else trimmed
+            if (trimmed.isEmpty() || !isValidSdkmanVersion(trimmed)) null else trimmed
         }
 
     override suspend fun validateVersion(
@@ -177,6 +204,8 @@ class JdkHttpSdkmanApiClient(
         timeout: Duration,
     ): Boolean =
         withContext(ioDispatcher) {
+            require(isValidSdkmanCandidateName(candidate)) { "Invalid SDKMAN candidate name." }
+            require(isValidSdkmanVersion(version)) { "Invalid SDKMAN version identifier." }
             val uri =
                 URI.create(
                     "$normalizedCandidatesBase/candidates/validate/" +
@@ -199,6 +228,7 @@ class JdkHttpSdkmanApiClient(
         timeout: Duration,
     ): List<String> =
         withContext(ioDispatcher) {
+            require(isValidSdkmanCandidateName(candidate)) { "Invalid SDKMAN candidate name." }
             val uri =
                 URI.create(
                     "$normalizedCandidatesBase/candidates/${encodePathSegment(candidate)}/" +
@@ -207,7 +237,7 @@ class JdkHttpSdkmanApiClient(
             val resolvedProxy = resolveConfiguredProxy()
             val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
             ensureSuccessText(response, "fetch all versions for $candidate")
-            if (looksLikeHtml(response.body)) {
+            if (isHtmlResponse(response)) {
                 throw SdkmanApiException(
                     "SDKMAN versions/all returned an unexpected HTML response.",
                     response.statusCode,
@@ -230,6 +260,9 @@ class JdkHttpSdkmanApiClient(
         timeout: Duration,
     ): String =
         withContext(ioDispatcher) {
+            require(isValidSdkmanCandidateName(candidate)) { "Invalid SDKMAN candidate name." }
+            require(current == null || isValidSdkmanVersion(current)) { "Invalid SDKMAN current version identifier." }
+            require(installed.all(::isValidSdkmanVersion)) { "Invalid SDKMAN installed version identifier." }
             val encodedCurrent = encodeQueryValue(current.orEmpty())
             val encodedInstalled = encodeQueryValue(installed.joinToString(","))
             val uri =
@@ -240,7 +273,7 @@ class JdkHttpSdkmanApiClient(
             val resolvedProxy = resolveConfiguredProxy()
             val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
             ensureSuccessText(response, "fetch version list for $candidate")
-            if (looksLikeHtml(response.body)) {
+            if (isHtmlResponse(response)) {
                 throw SdkmanApiException(
                     "SDKMAN versions/list returned an unexpected HTML response.",
                     response.statusCode,
@@ -258,6 +291,8 @@ class JdkHttpSdkmanApiClient(
         timeout: Duration,
     ): BrokerDownloadSpec =
         withContext(ioDispatcher) {
+            require(isValidSdkmanCandidateName(candidate)) { "Invalid SDKMAN candidate name." }
+            require(isValidSdkmanVersion(version)) { "Invalid SDKMAN version identifier." }
             val brokerUri =
                 URI.create(
                     "$normalizedBrokerBase/download/${encodePathSegment(candidate)}/" +
@@ -265,6 +300,7 @@ class JdkHttpSdkmanApiClient(
                 )
             validateTargetUri(brokerUri)
             val resolvedProxy = resolveConfiguredProxy()
+            val usingProxy = resolvedProxy != null && !resolvedProxy.bypasses(brokerUri.host.orEmpty())
             val requestTimeout = effectiveTimeout(timeout, config, isArtifactDownload = false)
             val operation = "resolve broker download"
             withHttpClient(config, resolvedProxy) { client ->
@@ -278,7 +314,7 @@ class JdkHttpSdkmanApiClient(
                                 .header("User-Agent", userAgent)
                                 .header("Accept", "*/*")
                                 .build()
-                        val response = sendRequest(client, request, HttpResponse.BodyHandlers.discarding(), operation)
+                        val response = sendRequest(client, request, HttpResponse.BodyHandlers.discarding(), operation, usingProxy)
                         val status = response.statusCode()
                         if (canRetry && status in RETRYABLE_HTTP_STATUS_CODES) {
                             throw RetryableRequestFailure(
@@ -347,17 +383,24 @@ class JdkHttpSdkmanApiClient(
     ): DownloadedArtifact =
         withContext(ioDispatcher) {
             require(maxBytes > 0L) { "maxBytes must be positive." }
+            validateDownloadDestination(destination)
             val initialUri = parseTargetUri(spec.downloadUrl, "downloading ${spec.candidate} ${spec.version}")
             validateTargetUri(initialUri)
             val resolvedProxy = resolveConfiguredProxy()
             val requestTimeout = effectiveTimeout(timeout, config, isArtifactDownload = true)
             val operation = "download ${spec.candidate} ${spec.version}"
+            var destinationOpened = false
             withHttpClient(config, resolvedProxy) { client ->
                 executeWithRetries(
                     config = config,
                     attemptTimeout = requestTimeout,
                     isArtifactDownload = true,
-                    onRetryCleanup = { runCatching { Files.deleteIfExists(destination) } },
+                    onRetryCleanup = {
+                        if (destinationOpened) {
+                            runCatching { Files.deleteIfExists(destination) }
+                            destinationOpened = false
+                        }
+                    },
                 ) { attemptDeadline, canRetry ->
                     withRequestDeadline(attemptDeadline, operation) {
                         val attemptStart = TimeSource.Monotonic.markNow()
@@ -366,6 +409,7 @@ class JdkHttpSdkmanApiClient(
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             validateTargetUri(currentUri)
+                            val usingProxy = resolvedProxy != null && !resolvedProxy.bypasses(currentUri.host.orEmpty())
                             val hopTimeout = remainingHopTimeout(attemptStart, attemptDeadline, operation)
                             val request =
                                 HttpRequest
@@ -381,12 +425,14 @@ class JdkHttpSdkmanApiClient(
                                     request = request,
                                     bodyHandler = HttpResponse.BodyHandlers.ofInputStream(),
                                     operation = operation,
+                                    usingProxy = usingProxy,
                                 )
+                            val responseBody: InputStream? = response.body()
                             var bodyHandled = false
                             try {
                                 val status = response.statusCode()
                                 if (status in REDIRECT_STATUS_CODES) {
-                                    response.body().closeQuietly()
+                                    responseBody.closeQuietly()
                                     bodyHandled = true
                                     hops += 1
                                     if (hops > MAX_REDIRECT_HOPS) {
@@ -418,7 +464,7 @@ class JdkHttpSdkmanApiClient(
                                     continue
                                 }
                                 if (status !in HTTP_OK_RANGE) {
-                                    response.body().closeQuietly()
+                                    responseBody.closeQuietly()
                                     bodyHandled = true
                                     val error =
                                         SdkmanApiException(
@@ -432,7 +478,7 @@ class JdkHttpSdkmanApiClient(
                                 }
                                 val advertisedLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L)
                                 if (advertisedLength > maxBytes) {
-                                    response.body().closeQuietly()
+                                    responseBody.closeQuietly()
                                     bodyHandled = true
                                     throw SdkmanApiException(
                                         "Artifact for ${spec.candidate} ${spec.version} exceeds maximum allowed " +
@@ -461,8 +507,22 @@ class JdkHttpSdkmanApiClient(
                                             contentDisposition = contentDisposition,
                                         )
                                     }
+                                val stream =
+                                    responseBody
+                                        ?: throw SdkmanApiException(
+                                            "Artifact download returned an empty response body for ${spec.candidate} ${spec.version}.",
+                                            statusCode = status,
+                                        )
                                 bodyHandled = true
-                                val bytesWritten = streamToFile(response.body(), destination, maxBytes, operation)
+                                val bytesWritten =
+                                    streamToFile(
+                                        stream = stream,
+                                        destination = destination,
+                                        maxBytes = maxBytes,
+                                        operation = operation,
+                                        usingProxy = usingProxy,
+                                        onDestinationOpened = { destinationOpened = true },
+                                    )
                                 return@withRequestDeadline DownloadedArtifact(
                                     file = destination,
                                     bytesWritten = bytesWritten,
@@ -471,7 +531,7 @@ class JdkHttpSdkmanApiClient(
                                 )
                             } finally {
                                 if (!bodyHandled) {
-                                    response.body().closeQuietly()
+                                    responseBody.closeQuietly()
                                 }
                             }
                         }
@@ -501,6 +561,7 @@ class JdkHttpSdkmanApiClient(
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         validateTargetUri(currentUri)
+                        val usingProxy = resolvedProxy != null && !resolvedProxy.bypasses(currentUri.host.orEmpty())
                         val operation = "query ${sanitizeUri(currentUri)}"
                         val hopTimeout = remainingHopTimeout(attemptStart, attemptDeadline, operation)
                         val request =
@@ -511,12 +572,13 @@ class JdkHttpSdkmanApiClient(
                                 .header("User-Agent", userAgent)
                                 .header("Accept", "text/plain, */*;q=0.5")
                                 .build()
-                        val response = sendRequest(client, request, HttpResponse.BodyHandlers.ofInputStream(), operation)
+                        val response = sendRequest(client, request, HttpResponse.BodyHandlers.ofInputStream(), operation, usingProxy)
+                        val responseBody: InputStream? = response.body()
                         var bodyHandled = false
                         try {
                             val status = response.statusCode()
                             if (followRedirects && status in REDIRECT_STATUS_CODES) {
-                                response.body().closeQuietly()
+                                responseBody.closeQuietly()
                                 bodyHandled = true
                                 hops += 1
                                 if (hops > MAX_REDIRECT_HOPS) {
@@ -541,7 +603,7 @@ class JdkHttpSdkmanApiClient(
                                 continue
                             }
                             if (canRetry && status in RETRYABLE_HTTP_STATUS_CODES) {
-                                response.body().closeQuietly()
+                                responseBody.closeQuietly()
                                 bodyHandled = true
                                 throw RetryableRequestFailure(
                                     SdkmanApiException(
@@ -550,9 +612,18 @@ class JdkHttpSdkmanApiClient(
                                     ),
                                 )
                             }
+                            if (status !in HTTP_OK_RANGE) {
+                                responseBody.closeQuietly()
+                                bodyHandled = true
+                                return@withRequestDeadline TextHttpResponse(
+                                    statusCode = status,
+                                    headers = response.headers(),
+                                    body = "",
+                                )
+                            }
                             val advertisedLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L)
                             if (advertisedLength > SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES) {
-                                response.body().closeQuietly()
+                                responseBody.closeQuietly()
                                 bodyHandled = true
                                 throw SdkmanApiException(
                                     "SDKMAN response exceeded safety limit (${SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES} bytes).",
@@ -565,7 +636,17 @@ class JdkHttpSdkmanApiClient(
                                 )
                             }
                             bodyHandled = true
-                            val bodyBytes = readBoundedStream(response.body(), SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES, operation)
+                            val bodyBytes =
+                                if (responseBody != null) {
+                                    readBoundedStream(
+                                        stream = responseBody,
+                                        maxBytes = SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES,
+                                        operation = operation,
+                                        usingProxy = usingProxy,
+                                    )
+                                } else {
+                                    ByteArray(0)
+                                }
                             return@withRequestDeadline TextHttpResponse(
                                 statusCode = status,
                                 headers = response.headers(),
@@ -573,7 +654,7 @@ class JdkHttpSdkmanApiClient(
                             )
                         } finally {
                             if (!bodyHandled) {
-                                response.body().closeQuietly()
+                                responseBody.closeQuietly()
                             }
                         }
                     }
@@ -733,6 +814,7 @@ class JdkHttpSdkmanApiClient(
         request: HttpRequest,
         bodyHandler: HttpResponse.BodyHandler<T>,
         operation: String,
+        usingProxy: Boolean,
     ): HttpResponse<T> {
         val future = client.sendAsync(request, bodyHandler)
         return try {
@@ -767,7 +849,7 @@ class JdkHttpSdkmanApiClient(
                     "SDKMAN network request failed while attempting to $operation: ${unwrapped.javaClass.simpleName}",
                     cause = unwrapped,
                 )
-            if (isRetryableNetworkFailure(unwrapped)) {
+            if (isRetryableNetworkFailure(unwrapped, usingProxy = usingProxy)) {
                 throw RetryableRequestFailure(apiException)
             }
             throw apiException
@@ -778,6 +860,7 @@ class JdkHttpSdkmanApiClient(
         stream: InputStream,
         maxBytes: Long,
         operation: String,
+        usingProxy: Boolean,
     ): ByteArray {
         val cancelJob = Job(parent = currentCoroutineContext()[Job])
         val cancelHandle =
@@ -799,7 +882,7 @@ class JdkHttpSdkmanApiClient(
                             input.read(buffer)
                         } catch (io: IOException) {
                             currentCoroutineContext().ensureActive()
-                            throw wrapStreamIoException(io, operation, retryable = true)
+                            throw wrapStreamIoException(io, operation, retryable = true, usingProxy = usingProxy)
                         }
                     if (read < 0) break
                     total += read
@@ -814,6 +897,7 @@ class JdkHttpSdkmanApiClient(
                         )
                     }
                     output.write(buffer, 0, read)
+                    onStreamReadProgress()
                 }
                 currentCoroutineContext().ensureActive()
                 output.toByteArray()
@@ -826,7 +910,7 @@ class JdkHttpSdkmanApiClient(
             throw retryable
         } catch (io: IOException) {
             currentCoroutineContext().ensureActive()
-            throw wrapStreamIoException(io, operation, retryable = true)
+            throw wrapStreamIoException(io, operation, retryable = true, usingProxy = usingProxy)
         } finally {
             cancelHandle.dispose()
             cancelJob.complete()
@@ -838,8 +922,12 @@ class JdkHttpSdkmanApiClient(
         destination: Path,
         maxBytes: Long,
         operation: String,
+        usingProxy: Boolean,
+        onDestinationOpened: () -> Unit = {},
     ): Long {
+        validateDownloadDestination(destination)
         var total = 0L
+        var destinationOpened = false
         val cancelJob = Job(parent = currentCoroutineContext()[Job])
         val cancelHandle =
             cancelJob.invokeOnCompletion { cause ->
@@ -856,7 +944,10 @@ class JdkHttpSdkmanApiClient(
                         StandardOpenOption.CREATE,
                         StandardOpenOption.TRUNCATE_EXISTING,
                         StandardOpenOption.WRITE,
+                        LinkOption.NOFOLLOW_LINKS,
                     ).use { output ->
+                        destinationOpened = true
+                        onDestinationOpened()
                         val buffer = ByteArray(STREAM_BUFFER_SIZE)
                         while (true) {
                             currentCoroutineContext().ensureActive()
@@ -865,7 +956,7 @@ class JdkHttpSdkmanApiClient(
                                     input.read(buffer)
                                 } catch (io: IOException) {
                                     currentCoroutineContext().ensureActive()
-                                    throw wrapStreamIoException(io, operation, retryable = true)
+                                    throw wrapStreamIoException(io, operation, retryable = true, usingProxy = usingProxy)
                                 }
                             if (read < 0) break
                             total += read
@@ -887,7 +978,9 @@ class JdkHttpSdkmanApiClient(
             }
             total
         } catch (failure: Throwable) {
-            runCatching { Files.deleteIfExists(destination) }
+            if (destinationOpened) {
+                runCatching { Files.deleteIfExists(destination) }
+            }
             when (failure) {
                 is CancellationException,
                 is SdkmanApiException,
@@ -898,7 +991,7 @@ class JdkHttpSdkmanApiClient(
 
                 is IOException -> {
                     currentCoroutineContext().ensureActive()
-                    throw wrapStreamIoException(failure, operation, retryable = false)
+                    throw wrapStreamIoException(failure, operation, retryable = false, usingProxy = usingProxy)
                 }
 
                 else -> {
@@ -911,10 +1004,40 @@ class JdkHttpSdkmanApiClient(
         }
     }
 
+    private fun validateDownloadDestination(destination: Path) {
+        val normalized = destination.toAbsolutePath().normalize()
+        val parent = normalized.parent
+        if (parent != null) {
+            if (Files.exists(parent, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(parent)) {
+                    throw SdkmanApiException("Refusing to write downloaded archive into a symlinked parent directory.")
+                }
+                if (!Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
+                    throw SdkmanApiException("Download destination parent is not a directory.")
+                }
+            } else {
+                var ancestor: Path? = parent
+                while (ancestor != null && !Files.exists(ancestor, LinkOption.NOFOLLOW_LINKS)) {
+                    ancestor = ancestor.parent
+                }
+                if (ancestor != null && Files.isSymbolicLink(ancestor)) {
+                    throw SdkmanApiException("Refusing to write downloaded archive into a symlinked parent directory.")
+                }
+            }
+        }
+        if (Files.isSymbolicLink(normalized)) {
+            throw SdkmanApiException("Refusing to write downloaded archive to a symbolic link destination.")
+        }
+        if (Files.exists(normalized, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            throw SdkmanApiException("Download destination is not a regular file.")
+        }
+    }
+
     private fun wrapStreamIoException(
         io: IOException,
         operation: String,
         retryable: Boolean,
+        usingProxy: Boolean,
     ): Exception {
         val unwrapped = unwrapAsyncWrapper(io)
         val timedOut = isTimeoutThrowable(unwrapped)
@@ -931,7 +1054,7 @@ class JdkHttpSdkmanApiClient(
                     cause = unwrapped,
                 )
             }
-        val shouldRetry = retryable && (timedOut || isRetryableNetworkFailure(unwrapped))
+        val shouldRetry = retryable && (timedOut || isRetryableNetworkFailure(unwrapped, usingProxy = usingProxy))
         return if (shouldRetry) RetryableRequestFailure(apiException) else apiException
     }
 
@@ -1003,6 +1126,16 @@ class JdkHttpSdkmanApiClient(
                 cause = ServiceRejectionCause(ServiceRejectionCause.Reason.UnsafeRedirect, "URL lacked a valid host."),
             )
         }
+        val hasInvalidPort =
+            (uri.port != -1 && uri.port !in 1..65535) ||
+                (hasExplicitPortColon(uri) && uri.port !in 1..65535)
+        if (hasInvalidPort) {
+            throw SdkmanApiException(
+                "Refusing SDKMAN URL with an invalid port.",
+                statusCode = redirectStatusCode,
+                cause = ServiceRejectionCause(ServiceRejectionCause.Reason.UnsafeRedirect, "URL specified an invalid port."),
+            )
+        }
         if (scheme == "https") return
         if (scheme == "http" && allowLoopbackHttp && isLoopbackHost(host)) return
         throw SdkmanApiException(
@@ -1033,7 +1166,7 @@ class JdkHttpSdkmanApiClient(
             response.statusCode in HTTP_OK_RANGE -> {
                 val body = response.body.trim()
                 when {
-                    body.isEmpty() || looksLikeHtml(body) -> ConnectivityOutcome.Service
+                    body.isEmpty() || isHtmlResponse(response) -> ConnectivityOutcome.Service
                     else -> ConnectivityOutcome.Online
                 }
             }
@@ -1043,7 +1176,10 @@ class JdkHttpSdkmanApiClient(
             }
         }
 
-    private fun classifyConnectivityException(exception: Exception): ConnectivityOutcome {
+    internal fun classifyConnectivityException(
+        exception: Exception,
+        usingProxy: Boolean,
+    ): ConnectivityOutcome {
         val apiException = findCause<SdkmanApiException>(exception)
         return when {
             apiException?.statusCode == HTTP_PROXY_AUTH_REQUIRED -> {
@@ -1054,12 +1190,12 @@ class JdkHttpSdkmanApiClient(
                 ConnectivityOutcome.Timeout
             }
 
-            isProxyAuthThrowable(exception) -> {
-                ConnectivityOutcome.ProxyAuthentication
-            }
-
             isTlsThrowable(exception) -> {
                 ConnectivityOutcome.Tls
+            }
+
+            isProxyAuthThrowable(exception, usingProxy = usingProxy) -> {
+                ConnectivityOutcome.ProxyAuthentication
             }
 
             apiException?.statusCode != null -> {
@@ -1110,6 +1246,9 @@ class JdkHttpSdkmanApiClient(
         val password: CharArray?,
         val noProxyHosts: Set<String>,
     ) {
+        private val passwordLock = Any()
+        private var wiped: Boolean = false
+
         fun bypasses(targetHost: String): Boolean {
             if (noProxyHosts.isEmpty()) return false
             val host = normalizeBracketedHost(targetHost).lowercase()
@@ -1122,25 +1261,48 @@ class JdkHttpSdkmanApiClient(
             }
         }
 
+        internal fun createPasswordAuthentication(): PasswordAuthentication? {
+            val user = username ?: return null
+            val copy =
+                synchronized(passwordLock) {
+                    if (wiped) return null
+                    password?.copyOf() ?: CharArray(0)
+                }
+            return try {
+                PasswordAuthentication(user, copy)
+            } finally {
+                copy.fill('\u0000')
+            }
+        }
+
         internal fun wipePassword() {
-            password?.fill('\u0000')
+            synchronized(passwordLock) {
+                wiped = true
+                password?.fill('\u0000')
+            }
         }
 
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is ResolvedProxy) return false
-            return host == other.host &&
-                port == other.port &&
-                username == other.username &&
-                (password contentEquals other.password) &&
-                noProxyHosts == other.noProxyHosts
+            if (host != other.host || port != other.port || username != other.username || noProxyHosts != other.noProxyHosts) {
+                return false
+            }
+            val selfCopy = synchronized(passwordLock) { password?.copyOf() }
+            val otherCopy = synchronized(other.passwordLock) { other.password?.copyOf() }
+            return try {
+                selfCopy contentEquals otherCopy
+            } finally {
+                selfCopy?.fill('\u0000')
+                otherCopy?.fill('\u0000')
+            }
         }
 
         override fun hashCode(): Int {
             var result = host.hashCode()
             result = 31 * result + port
             result = 31 * result + (username?.hashCode() ?: 0)
-            result = 31 * result + (password?.contentHashCode() ?: 0)
+            result = 31 * result + synchronized(passwordLock) { password?.contentHashCode() ?: 0 }
             result = 31 * result + noProxyHosts.hashCode()
             return result
         }
@@ -1187,9 +1349,7 @@ class JdkHttpSdkmanApiClient(
             if (!actualHost.equals(expectedHost, ignoreCase = true) || requestingPort != proxy.port) {
                 return null
             }
-            val user = proxy.username ?: return null
-            val pass = proxy.password?.copyOf() ?: CharArray(0)
-            return PasswordAuthentication(user, pass)
+            return proxy.createPasswordAuthentication()
         }
     }
 
@@ -1211,6 +1371,8 @@ class JdkHttpSdkmanApiClient(
         private val HTTP_OK_RANGE = 200..299
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
         private val RETRYABLE_HTTP_STATUS_CODES = setOf(408, 429, 500, 502, 503, 504)
+        private val HTTP_407_PATTERN = Regex("""\bhttp/\d(?:\.\d)?\s+407\b""")
+        private val PROXY_407_STATUS_PATTERN = Regex("""\b407\b""")
 
         internal fun effectiveTimeout(
             requested: Duration,
@@ -1292,19 +1454,21 @@ class JdkHttpSdkmanApiClient(
             )
         }
 
+        private fun hasExplicitPortColon(uri: URI): Boolean {
+            val rawAuthority = uri.rawAuthority.orEmpty()
+            val hostPort = rawAuthority.substringAfter('@', rawAuthority)
+            return if (hostPort.startsWith('[')) {
+                hostPort.substringAfter(']', "").startsWith(':')
+            } else {
+                ':' in hostPort
+            }
+        }
+
         private fun parseProxyPort(
             uri: URI,
             envKey: String,
         ): Int {
-            val rawAuthority = uri.rawAuthority.orEmpty()
-            val hostPort = rawAuthority.substringAfter('@', rawAuthority)
-            val hasExplicitColon =
-                if (hostPort.startsWith('[')) {
-                    hostPort.substringAfter(']', "").startsWith(':')
-                } else {
-                    ':' in hostPort
-                }
-            if (hasExplicitColon) {
+            if (hasExplicitPortColon(uri)) {
                 if (uri.port !in 1..65535) {
                     throw SdkmanApiException("Configured proxy in $envKey does not specify a valid port.")
                 }
@@ -1351,9 +1515,24 @@ class JdkHttpSdkmanApiClient(
             return normalized == "localhost" || normalized == "127.0.0.1" || normalized == "::1"
         }
 
+        private fun isHtmlResponse(response: TextHttpResponse): Boolean {
+            val hasHtmlContentType =
+                response.headers.allValues("Content-Type").any { rawHeader ->
+                    val mediaType = rawHeader.substringBefore(';').trim().lowercase()
+                    mediaType == "text/html" || mediaType == "application/xhtml+xml"
+                }
+            return hasHtmlContentType || looksLikeHtml(response.body)
+        }
+
         private fun looksLikeHtml(body: String): Boolean {
             val lower = body.lowercase()
-            return "<html" in lower || "<!doctype html" in lower || "<body" in lower
+            return "<!doctype" in lower ||
+                "<html" in lower ||
+                "<head" in lower ||
+                "<body" in lower ||
+                "<script" in lower ||
+                "<meta" in lower ||
+                "<title" in lower
         }
 
         private inline fun <reified T : Throwable> findCause(error: Throwable): T? {
@@ -1417,27 +1596,52 @@ class JdkHttpSdkmanApiClient(
                     cause is SocketTimeoutException
             }
 
-        private fun isProxyAuthThrowable(error: Throwable): Boolean =
+        private fun isProxyAuthThrowable(
+            error: Throwable,
+            usingProxy: Boolean,
+        ): Boolean =
             anyCause(error) { cause ->
                 if (cause is SdkmanApiException && cause.statusCode == HTTP_PROXY_AUTH_REQUIRED) {
                     return@anyCause true
                 }
                 val msg = cause.message.orEmpty().lowercase()
-                "407" in msg ||
+                val hasHttp407 =
+                    HTTP_407_PATTERN.containsMatchIn(msg) ||
+                        (
+                            (
+                                "unable to tunnel through proxy" in msg ||
+                                    "proxy returns" in msg ||
+                                    "tunnel failed" in msg ||
+                                    "proxy-authenticate" in msg
+                            ) &&
+                                PROXY_407_STATUS_PATTERN.containsMatchIn(msg)
+                        )
+                val hasExplicitProxyAuthMessage =
                     "proxy authentication" in msg ||
-                    "proxy credential" in msg ||
-                    "too many authentication attempts" in msg ||
-                    "no credentials provided" in msg
+                        "proxy credential" in msg
+                val hasProxyAuthFilterMessage =
+                    usingProxy &&
+                        (
+                            "too many authentication attempts" in msg ||
+                                "no credentials provided" in msg ||
+                                "no authenticator set" in msg
+                        )
+                hasHttp407 || hasExplicitProxyAuthMessage || hasProxyAuthFilterMessage
             }
 
-        private fun isRetryableNetworkFailure(error: Throwable): Boolean {
+        private fun isRetryableNetworkFailure(
+            error: Throwable,
+            usingProxy: Boolean,
+        ): Boolean {
             if (isTlsThrowable(error)) return false
-            if (isProxyAuthThrowable(error)) return false
+            if (isProxyAuthThrowable(error, usingProxy = usingProxy)) return false
             return anyCause(error) { it is IOException && it !is SdkmanApiException }
         }
 
-        private fun InputStream.closeQuietly() {
-            runCatching { close() }
+        private fun InputStream?.closeQuietly() {
+            if (this != null) {
+                runCatching { close() }
+            }
         }
     }
 }

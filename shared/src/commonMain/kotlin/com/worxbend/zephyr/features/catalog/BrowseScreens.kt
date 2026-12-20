@@ -655,11 +655,23 @@ private fun JdkVersionGroupsList(
                         onClick = { onToggleGroup(title) },
                         actionLabel =
                             providerCode?.let {
-                                if (favorite) "★ Favorite" else "☆ Favorite"
+                                if (favorite) "Favorited" else "Favorite"
                             },
                         onAction =
                             providerCode?.let { code ->
                                 { onToggleFavoriteVendor(code, favorite) }
+                            },
+                        actionLeadingGlyph =
+                            providerCode?.let {
+                                if (favorite) "★" else "☆"
+                            },
+                        actionContentDescription =
+                            providerCode?.let {
+                                if (favorite) {
+                                    "Remove $title from favorite vendors"
+                                } else {
+                                    "Add $title to favorite vendors"
+                                }
                             },
                     )
                 }

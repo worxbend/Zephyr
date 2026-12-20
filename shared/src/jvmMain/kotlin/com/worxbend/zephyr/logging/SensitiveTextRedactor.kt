@@ -228,7 +228,7 @@ private fun redactUrlCredentials(url: String): String {
         val schemeEnd = url.indexOf("://", scanCursor)
         if (schemeEnd < 0) break
         val authorityStart = schemeEnd + 3
-        if (!hasValidNonFileSchemeBefore(url, schemeEnd)) {
+        if (!hasValidNonFileSchemeBefore(url, schemeEnd, minStart = scanCursor, allowSlashBefore = true, allowUnderscoreBefore = true)) {
             scanCursor = authorityStart
             continue
         }
@@ -325,7 +325,7 @@ private fun redactFallbackUrlCredentials(text: String): String {
         val schemeEnd = text.indexOf("://", cursor)
         if (schemeEnd < 0) break
         val authorityStart = schemeEnd + 3
-        if (!hasValidNonFileSchemeBefore(text, schemeEnd, minStart = cursor, allowSlashBefore = true)) {
+        if (!hasValidNonFileSchemeBefore(text, schemeEnd, minStart = cursor, allowSlashBefore = true, allowUnderscoreBefore = true)) {
             cursor = authorityStart
             continue
         }
@@ -364,13 +364,22 @@ private fun hasValidNonFileSchemeBefore(
     schemeEnd: Int,
     minStart: Int = 0,
     allowSlashBefore: Boolean = true,
-): Boolean = findNonFileSchemeStart(url, schemeEnd, minStart = minStart, allowSlashBefore = allowSlashBefore) >= 0
+    allowUnderscoreBefore: Boolean = false,
+): Boolean =
+    findNonFileSchemeStart(
+        text = url,
+        schemeEnd = schemeEnd,
+        minStart = minStart,
+        allowSlashBefore = allowSlashBefore,
+        allowUnderscoreBefore = allowUnderscoreBefore,
+    ) >= 0
 
 private fun findNonFileSchemeStart(
     text: String,
     schemeEnd: Int,
     minStart: Int = 0,
     allowSlashBefore: Boolean = true,
+    allowUnderscoreBefore: Boolean = false,
 ): Int {
     var runStart = schemeEnd
     while (runStart > minStart && isSchemeContinuationChar(text[runStart - 1])) {
@@ -379,7 +388,10 @@ private fun findNonFileSchemeStart(
     if (runStart == schemeEnd) return -1
     var candidate = runStart
     while (candidate < schemeEnd) {
-        if (text[candidate].isAsciiLetter() && isAllowedBeforeScheme(text, candidate, allowSlashBefore)) {
+        if (
+            text[candidate].isAsciiLetter() &&
+            (candidate > runStart || isAllowedBeforeScheme(text, candidate, allowSlashBefore, allowUnderscoreBefore))
+        ) {
             val length = schemeEnd - candidate
             return if (length == 4 && text.regionMatches(candidate, "file", 0, 4, ignoreCase = true)) {
                 -1
@@ -387,9 +399,22 @@ private fun findNonFileSchemeStart(
                 candidate
             }
         }
-        val nextPlus = text.indexOf('+', candidate)
-        if (nextPlus < 0 || nextPlus >= schemeEnd) return -1
-        candidate = nextPlus + 1
+        val nextDelimiter = findNextSchemeDelimiter(text, candidate, schemeEnd)
+        if (nextDelimiter < 0) return -1
+        candidate = nextDelimiter + 1
+    }
+    return -1
+}
+
+private fun findNextSchemeDelimiter(
+    text: String,
+    start: Int,
+    endExclusive: Int,
+): Int {
+    for (index in start until endExclusive) {
+        when (text[index]) {
+            '+', '-', '.' -> return index
+        }
     }
     return -1
 }
@@ -398,73 +423,313 @@ private fun isAllowedBeforeScheme(
     text: String,
     schemeStart: Int,
     allowSlashBefore: Boolean,
+    allowUnderscoreBefore: Boolean,
 ): Boolean {
     if (schemeStart == 0) return true
     val before = text[schemeStart - 1]
     if (before == '/') return allowSlashBefore
-    return !(before.isLetterOrDigit() || before == '_' || before == '.' || before == '\\' || before == '-')
+    if (before == '_') return allowUnderscoreBefore
+    return !(before.isLetterOrDigit() || before == '.' || before == '\\' || before == '-')
 }
 
 private fun Char.isAsciiLetter(): Boolean = this in 'A'..'Z' || this in 'a'..'z'
 
 private fun isSchemeContinuationChar(ch: Char): Boolean = ch.isAsciiLetter() || ch in '0'..'9' || ch == '+' || ch == '.' || ch == '-'
 
-private fun redactAuthorizationHeaders(text: String): String =
-    AUTH_HEADER.replace(text) { match ->
-        val matched = match.value
-        var valueStart = 0
-        while (valueStart < matched.length && matched[valueStart] != ':' && matched[valueStart] != '=') {
-            valueStart += 1
-        }
-        valueStart += 1
-        while (valueStart < matched.length && (matched[valueStart] == ' ' || matched[valueStart] == '\t')) {
-            valueStart += 1
-        }
-        val prefix = matched.substring(0, valueStart)
-        val value = matched.substring(valueStart)
-        when (val first = value.firstOrNull()) {
-            '"', '\'' -> {
-                val closed = value.length >= 2 && value.last() == first && !isEscapedQuote(value, value.lastIndex, 1)
-                if (closed) "$prefix$first<redacted-credentials>$first" else "$prefix$first<redacted-credentials>"
-            }
+private data class ScannedAuthValue(
+    val endExclusive: Int,
+    val replacement: String,
+)
 
-            '[' -> {
-                if (isClosedBracketedValue(value)) "$prefix[<redacted-credentials>]" else "$prefix[<redacted-credentials>"
-            }
+private fun redactAuthorizationHeaders(text: String): String {
+    var cursor = 0
+    var copiedUntil = 0
+    var result: StringBuilder? = null
+    val enclosingStack = ArrayDeque<Char>()
+    var stackCursor = 0
+    var noDoubleQuoteUntil = -1
+    var noSingleQuoteUntil = -1
 
-            else -> {
-                "$prefix<redacted-credentials>"
-            }
-        }
-    }
+    while (cursor < text.length) {
+        val match = AUTH_HEADER_PREFIX.find(text, cursor) ?: break
+        val matchStart = match.range.first
+        val valueStart = match.range.last + 1
+        if (valueStart >= text.length) break
 
-private fun isClosedBracketedValue(value: String): Boolean {
-    if (value.length < 2 || value.first() != '[' || value.last() != ']') return false
-    var index = 1
-    val end = value.lastIndex
-    while (index < end) {
-        val ch = value[index]
-        if (ch == '"' || ch == '\'') {
-            index += 1
-            var closed = false
-            while (index < end) {
-                if (value[index] == '\\') {
-                    index += 2
-                } else if (value[index] == ch) {
+        // Advance enclosing delimiter state up to matchStart in linear time.
+        var index = stackCursor
+        while (index < matchStart) {
+            val ch = text[index]
+            when {
+                ch == '\r' || ch == '\n' -> {
+                    enclosingStack.clear()
                     index += 1
-                    closed = true
-                    break
-                } else {
+                }
+
+                ch == '"' && index >= noDoubleQuoteUntil -> {
+                    val end = findClosedQuoteBefore(text, index, matchStart, '"')
+                    if (end >= 0) {
+                        index = end + 1
+                    } else {
+                        noDoubleQuoteUntil = matchStart
+                        index += 1
+                    }
+                }
+
+                ch == '\'' && index >= noSingleQuoteUntil && (index == 0 || !text[index - 1].isLetterOrDigit()) -> {
+                    val end = findClosedQuoteBefore(text, index, matchStart, '\'')
+                    if (end >= 0) {
+                        index = end + 1
+                    } else {
+                        noSingleQuoteUntil = matchStart
+                        index += 1
+                    }
+                }
+
+                ch == '{' || ch == '(' || ch == '[' -> {
+                    enclosingStack.addLast(ch)
+                    index += 1
+                }
+
+                ch == '}' || ch == ')' || ch == ']' -> {
+                    if (enclosingStack.isNotEmpty() && enclosingStack.last() == matchingOpenDelimiter(ch)) {
+                        enclosingStack.removeLast()
+                    }
+                    index += 1
+                }
+
+                else -> {
                     index += 1
                 }
             }
-            if (!closed) return false
+        }
+        stackCursor = matchStart
+
+        val lineEnd = findLineEnd(text, valueStart)
+        if (valueStart >= lineEnd) {
+            cursor = valueStart
+            continue
+        }
+
+        val isQuotedKey = text[matchStart] == '"' || text[matchStart] == '\''
+        val separator = findAuthSeparator(text, matchStart, valueStart)
+        val isUnquotedColon = !isQuotedKey && separator == ':'
+        val scanned =
+            when (val first = text[valueStart]) {
+                '"', '\'' -> {
+                    scanQuotedAuthValue(text, valueStart, lineEnd, first)
+                }
+
+                '[' -> {
+                    scanBracketedAuthValue(text, valueStart, lineEnd)
+                }
+
+                else -> {
+                    val valueEnd =
+                        if (isUnquotedColon) {
+                            scanUnquotedColonAuthValue(text, valueStart, lineEnd, enclosingStack)
+                        } else {
+                            scanDelimitedAuthValue(text, valueStart, lineEnd)
+                        }
+                    if (valueEnd <= valueStart) {
+                        null
+                    } else {
+                        ScannedAuthValue(valueEnd, "<redacted-credentials>")
+                    }
+                }
+            }
+
+        if (scanned == null) {
+            cursor = valueStart
+            continue
+        }
+
+        val builder = result ?: StringBuilder(text.length).also { result = it }
+        builder.append(text, copiedUntil, valueStart)
+        builder.append(scanned.replacement)
+        copiedUntil = scanned.endExclusive
+        cursor = scanned.endExclusive
+        stackCursor = scanned.endExclusive
+    }
+
+    val builder = result ?: return text
+    builder.append(text, copiedUntil, text.length)
+    return builder.toString()
+}
+
+private fun findAuthSeparator(
+    text: String,
+    matchStart: Int,
+    valueStart: Int,
+): Char {
+    var index = valueStart - 1
+    while (index >= matchStart && (text[index] == ' ' || text[index] == '\t')) {
+        index -= 1
+    }
+    return if (index >= matchStart) text[index] else ':'
+}
+
+private fun findClosedQuoteBefore(
+    text: String,
+    openQuote: Int,
+    limitExclusive: Int,
+    quote: Char,
+): Int {
+    var index = openQuote + 1
+    while (index < limitExclusive) {
+        val ch = text[index]
+        if (ch == '\r' || ch == '\n') return -1
+        if (ch == '\\') {
+            index += 2
+        } else if (ch == quote) {
+            return index
         } else {
             index += 1
         }
     }
-    return true
+    return -1
 }
+
+private fun skipQuotedAuthSegment(
+    text: String,
+    openQuote: Int,
+    lineEnd: Int,
+    quote: Char,
+): Int {
+    var index = openQuote + 1
+    while (index < lineEnd) {
+        val ch = text[index]
+        if (ch == '\\') {
+            index = minOf(index + 2, lineEnd)
+        } else if (ch == quote) {
+            return index + 1
+        } else {
+            index += 1
+        }
+    }
+    return lineEnd
+}
+
+private fun scanQuotedAuthValue(
+    text: String,
+    valueStart: Int,
+    lineEnd: Int,
+    quote: Char,
+): ScannedAuthValue {
+    val afterQuote = skipQuotedAuthSegment(text, valueStart, lineEnd, quote)
+    val closed =
+        afterQuote <= lineEnd &&
+            afterQuote > valueStart + 1 &&
+            text[afterQuote - 1] == quote &&
+            !isEscapedQuote(text, afterQuote - 1, valueStart + 1)
+    val replacement =
+        if (closed) {
+            "$quote<redacted-credentials>$quote"
+        } else {
+            "$quote<redacted-credentials>"
+        }
+    return ScannedAuthValue(afterQuote, replacement)
+}
+
+private fun scanBracketedAuthValue(
+    text: String,
+    valueStart: Int,
+    lineEnd: Int,
+): ScannedAuthValue {
+    var index = valueStart + 1
+    while (index < lineEnd) {
+        when (val ch = text[index]) {
+            '"', '\'' -> {
+                val afterQuote = skipQuotedAuthSegment(text, index, lineEnd, ch)
+                val closed =
+                    afterQuote <= lineEnd &&
+                        afterQuote > index + 1 &&
+                        text[afterQuote - 1] == ch &&
+                        !isEscapedQuote(text, afterQuote - 1, index + 1)
+                if (!closed) {
+                    return ScannedAuthValue(lineEnd, "[<redacted-credentials>")
+                }
+                index = afterQuote
+            }
+
+            ']' -> {
+                return ScannedAuthValue(index + 1, "[<redacted-credentials>]")
+            }
+
+            else -> {
+                index += 1
+            }
+        }
+    }
+    return ScannedAuthValue(lineEnd, "[<redacted-credentials>")
+}
+
+private fun scanDelimitedAuthValue(
+    text: String,
+    valueStart: Int,
+    lineEnd: Int,
+): Int {
+    var index = valueStart
+    while (index < lineEnd) {
+        when (text[index]) {
+            ',', ';', ']', ')', '}' -> return index
+            else -> index += 1
+        }
+    }
+    return lineEnd
+}
+
+private fun scanUnquotedColonAuthValue(
+    text: String,
+    valueStart: Int,
+    lineEnd: Int,
+    enclosingStack: ArrayDeque<Char>,
+): Int {
+    val innerStack = ArrayDeque<Char>()
+    var index = valueStart
+    while (index < lineEnd) {
+        val ch = text[index]
+        when {
+            ch == '"' -> {
+                index = skipQuotedAuthSegment(text, index, lineEnd, '"')
+            }
+
+            ch == '\'' && (index == valueStart || !text[index - 1].isLetterOrDigit()) -> {
+                index = skipQuotedAuthSegment(text, index, lineEnd, '\'')
+            }
+
+            ch == '{' || ch == '(' || ch == '[' -> {
+                innerStack.addLast(ch)
+                index += 1
+            }
+
+            ch == '}' || ch == ')' || ch == ']' -> {
+                val expectedOpen = matchingOpenDelimiter(ch)
+                if (innerStack.isNotEmpty() && innerStack.last() == expectedOpen) {
+                    innerStack.removeLast()
+                    index += 1
+                } else if (innerStack.isEmpty() && enclosingStack.isNotEmpty() && enclosingStack.last() == expectedOpen) {
+                    return index
+                } else {
+                    index += 1
+                }
+            }
+
+            else -> {
+                index += 1
+            }
+        }
+    }
+    return lineEnd
+}
+
+private fun matchingOpenDelimiter(closing: Char): Char =
+    when (closing) {
+        '}' -> '{'
+        ')' -> '('
+        ']' -> '['
+        else -> '\u0000'
+    }
 
 private fun normalizeSensitivePath(path: String): String? {
     if (path.isBlank()) return null
@@ -479,24 +744,13 @@ private fun isBareDrivePrefix(value: String): Boolean = value.length == 2 && val
 // paths above use their matching delimiter (and allow embedded O'Reilly-style names).
 private const val REDACTED_CREDENTIALS_TOKEN = "<redacted-credentials>@"
 private const val UNQUOTED_PATH_TAIL = """[^\r\n\t"<>;,|)\]}“”]*"""
-private const val AUTH_HEADER_DOUBLE_QUOTED_VALUE = """"(?:\\.|[^"\\\r\n])*"?"""
-private const val AUTH_HEADER_SINGLE_QUOTED_VALUE = """'(?:\\.|[^'\\\r\n])*'?"""
-private const val AUTH_HEADER_BRACKETED_VALUE = """\[(?:[^\]"'\r\n]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')*(?:\]|["'][^\r\n]*)?"""
-private const val AUTH_HEADER_QUOTED_OR_BRACKETED_VALUE =
-    "$AUTH_HEADER_DOUBLE_QUOTED_VALUE|$AUTH_HEADER_SINGLE_QUOTED_VALUE|$AUTH_HEADER_BRACKETED_VALUE"
-private const val AUTH_HEADER_DELIMITED_VALUE = """[^\r\n\t ,;\])}][^\r\n,;\])}]*"""
-private const val AUTH_HEADER_UNQUOTED_VALUE = """[^\r\n\t \])}][^\r\n\])}]*"""
 private val WINDOWS_ABSOLUTE_PATH = Regex("""(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]$UNQUOTED_PATH_TAIL""")
 private val UNC_ABSOLUTE_PATH = Regex("""(?<!\\)\\\\$UNQUOTED_PATH_TAIL""")
-private val AUTH_HEADER =
+private val AUTH_HEADER_PREFIX =
     Regex(
         """(?i)(?<![A-Za-z0-9_-])(?:""" +
             """(?:"(?:Proxy-)?Authorization"|'(?:Proxy-)?Authorization')[ \t]*[:=][ \t]*""" +
-            """(?:$AUTH_HEADER_QUOTED_OR_BRACKETED_VALUE|$AUTH_HEADER_DELIMITED_VALUE)""" +
-            """|(?:Proxy-)?Authorization[ \t]*=[ \t]*""" +
-            """(?:$AUTH_HEADER_QUOTED_OR_BRACKETED_VALUE|$AUTH_HEADER_DELIMITED_VALUE)""" +
-            """|(?:Proxy-)?Authorization[ \t]*:[ \t]*""" +
-            """(?:$AUTH_HEADER_QUOTED_OR_BRACKETED_VALUE|$AUTH_HEADER_UNQUOTED_VALUE)""" +
+            """|(?:Proxy-)?Authorization[ \t]*[:=][ \t]*""" +
             """)""",
     )
 private val UNIX_ABSOLUTE_PATH = Regex("""(?<![A-Za-z0-9/\\])/$UNQUOTED_PATH_TAIL""")

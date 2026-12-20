@@ -470,4 +470,107 @@ class SensitiveTextRedactorTest {
         kotlin.test.assertEquals(preservedText, degenerateRootRedactor.redact(preservedText))
         kotlin.test.assertEquals(preservedText, degenerateRootRedactor.redact(degenerateRootRedactor.redact(preservedText)))
     }
+
+    @Test
+    fun redactsUnquotedColonAuthHeadersWithDigestQuotesAndDelimiterCharactersWithoutTruncating() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val cases =
+            listOf(
+                """Authorization: Digest username="Mufasa", realm="test]realm", response="secret-hash"""" to
+                    "Authorization: <redacted-credentials>",
+                """Authorization: Digest username="Mufasa", realm="test)realm", response="secret-hash"""" to
+                    "Authorization: <redacted-credentials>",
+                """Authorization: Digest username="Mufasa", realm="test}realm", response="secret-hash"""" to
+                    "Authorization: <redacted-credentials>",
+                """Proxy-Authorization: Digest username="alice", realm="corp]proxy)gw}", response="deadbeef"""" to
+                    "Proxy-Authorization: <redacted-credentials>",
+                "Authorization: Bearer tok]en" to "Authorization: <redacted-credentials>",
+                "Authorization: Bearer tok)en" to "Authorization: <redacted-credentials>",
+                "Authorization: Bearer tok}en" to "Authorization: <redacted-credentials>",
+                "Authorization: ]secret-token" to "Authorization: <redacted-credentials>",
+                "Authorization: )secret-token" to "Authorization: <redacted-credentials>",
+                "Authorization: }secret-token" to "Authorization: <redacted-credentials>",
+                "Proxy-Authorization: ]secret)token}end" to "Proxy-Authorization: <redacted-credentials>",
+                "Error (see details): Authorization: Bearer tok)en" to "Error (see details): Authorization: <redacted-credentials>",
+                "{Authorization: Bearer secret-token}" to "{Authorization: <redacted-credentials>}",
+                "(Authorization: Bearer secret-token)" to "(Authorization: <redacted-credentials>)",
+                "[Authorization: Bearer secret-token]" to "[Authorization: <redacted-credentials>]",
+                """{Authorization: Digest username="a}b", response="secret-hash"}""" to "{Authorization: <redacted-credentials>}",
+                """(Authorization: Digest username="a)b", response="secret-hash")""" to "(Authorization: <redacted-credentials>)",
+                """[Authorization: Digest username="a]b", response="secret-hash"]""" to "[Authorization: <redacted-credentials>]",
+                "{Authorization: Bearer tok]en}" to "{Authorization: <redacted-credentials>}",
+                "(Authorization: Bearer tok]en})" to "(Authorization: <redacted-credentials>)",
+                "{Authorization: }" to "{Authorization: }",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            assertFalse(actual.contains("secret"), "leaked secret for $input: $actual")
+            assertFalse(actual.contains("deadbeef"), "leaked digest for $input: $actual")
+            assertFalse(actual.contains("tok]en"), "truncated token for $input: $actual")
+            assertFalse(actual.contains("tok)en"), "truncated token for $input: $actual")
+            assertFalse(actual.contains("tok}en"), "truncated token for $input: $actual")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
+
+    @Test
+    fun redactsNestedUrlCredentialsAcrossHyphenDotPlusAndUnderscoreBoundariesWhileExcludingFileScheme() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val cases =
+            listOf(
+                "https://outer.test/go?next=foo_https://alice:secret@inner.test/v1" to
+                    "https://outer.test/go?next=foo_https://<redacted-credentials>@inner.test/v1",
+                "https://outer.test/go?next=foo_https://alice:p;ss@inner.test/v1" to
+                    "https://outer.test/go?next=foo_https://<redacted-credentials>@inner.test/v1",
+                "https://outer.test/go?next=1-https://alice:secret@inner.test/v1" to
+                    "https://outer.test/go?next=1-https://<redacted-credentials>@inner.test/v1",
+                "https://outer.test/go?next=1.https://alice:secret@inner.test/v1" to
+                    "https://outer.test/go?next=1.https://<redacted-credentials>@inner.test/v1",
+                "https://outer.test/go?next=-https://alice:secret@inner.test/v1" to
+                    "https://outer.test/go?next=-https://<redacted-credentials>@inner.test/v1",
+                "https://outer.test/go?next=.https://alice:secret@inner.test/v1" to
+                    "https://outer.test/go?next=.https://<redacted-credentials>@inner.test/v1",
+                "https://outer.test/go?next=_a-https://alice:secret@inner.test/v1" to
+                    "https://outer.test/go?next=_a-https://<redacted-credentials>@inner.test/v1",
+                "https://outer.test/go?next=_a.https://alice:secret@inner.test/v1" to
+                    "https://outer.test/go?next=_a.https://<redacted-credentials>@inner.test/v1",
+                "-https://alice:secret@proxy.example.com/path" to
+                    "-https://<redacted-credentials>@proxy.example.com/path",
+                "1-https://alice:secret@proxy.example.com/path" to
+                    "1-https://<redacted-credentials>@proxy.example.com/path",
+                "1.https://alice:secret@proxy.example.com/path" to
+                    "1.https://<redacted-credentials>@proxy.example.com/path",
+                "_a-https://alice:secret@proxy.example.com/path" to
+                    "_a-https://<redacted-credentials>@proxy.example.com/path",
+                "_a.https://alice:secret@proxy.example.com/path" to
+                    "_a.https://<redacted-credentials>@proxy.example.com/path",
+                "-file:///srv/customer-private/file" to "-<redacted-path>",
+                ".file:///srv/customer-private/file" to ".<redacted-path>",
+                "1-file:///srv/customer-private/file" to "1-<redacted-path>",
+                "1.file:///srv/customer-private/file" to "1.<redacted-path>",
+                "_a-file:///srv/customer-private/file" to "_a-<redacted-path>",
+                "foo_file:///srv/customer-private/file" to "foo_<redacted-path>",
+                "https://outer.test/go?next=foo_file://alice@inner.test/file" to
+                    "https://outer.test/go?next=foo_file://alice@inner.test/file",
+                "https://outer.test/go?next=1-file://alice@inner.test/file" to
+                    "https://outer.test/go?next=1-file://alice@inner.test/file",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+
+        // Verify linear-time scanning across long hyphen/dot delimiter runs.
+        val longHyphen = "1-".repeat(20_000) + "://host"
+        val longDot = "1.".repeat(20_000) + "://host"
+        listOf(longHyphen, longDot).forEach { input ->
+            val started = System.nanoTime()
+            val redacted = redactor.redact(input)
+            val elapsedMillis = (System.nanoTime() - started) / 1_000_000
+            assertTrue(elapsedMillis < 10_000L, "Redaction took ${elapsedMillis}ms for length ${input.length}")
+            assertTrue(redacted.endsWith(":<redacted-path>"))
+        }
+    }
 }

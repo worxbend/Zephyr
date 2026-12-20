@@ -376,7 +376,8 @@ class JvmTerminalLauncherTest {
 
             // Single activation with digit-leading candidate name must succeed without exporting invalid identifier.
             val singleScript = terminalCommand(executable, realBash).last()
-            assertTrue(singleScript.contains("LC_ALL=C tr 'a-z-' 'A-Z_'"))
+            assertFalse(singleScript.contains(" tr "), singleScript)
+            assertTrue(singleScript.contains("LC_ALL=C; upper="), singleScript)
             assertTrue(singleScript.contains("[ ! -L \"\$SDKMAN_CANDIDATES_DIR/\$candidate\" ]"))
             assertTrue(singleScript.contains("[ ! -L \"\$candidate_dir/bin\" ] && [ -d \"\$candidate_dir/bin\" ]"))
 
@@ -398,7 +399,8 @@ class JvmTerminalLauncherTest {
 
             // Workspace activation with both digit-leading and hyphenated candidates.
             val workspaceScript = workspaceTerminalCommand(executable, realBash).last()
-            assertTrue(workspaceScript.contains("LC_ALL=C tr 'a-z-' 'A-Z_'"))
+            assertFalse(workspaceScript.contains(" tr "), workspaceScript)
+            assertTrue(workspaceScript.contains("LC_ALL=C; upper="), workspaceScript)
             assertTrue(workspaceScript.contains("[ ! -L \"\$SDKMAN_CANDIDATES_DIR/\$candidate\" ]"))
             assertTrue(workspaceScript.contains("[ ! -L \"\$candidate_dir/bin\" ] && [ -d \"\$candidate_dir/bin\" ]"))
 
@@ -461,6 +463,7 @@ class JvmTerminalLauncherTest {
                     "printf 'SDKMAN_DIR=%s\\n' \"\$SDKMAN_DIR\"\n" +
                         "printf 'PATH=%s\\n' \"\$PATH\"\n" +
                         "printf 'JAVA_HOME=%s\\n' \"\$JAVA_HOME\"\n" +
+                        "printf 'GRADLE_HOME=%s\\n' \"\$GRADLE_HOME\"\n" +
                         "printf 'ZEPHYR_VARS=%s\\n' \"\${!ZEPHYR_SDKMAN_@}\"\n",
                 ).toFile()
 
@@ -483,7 +486,7 @@ class JvmTerminalLauncherTest {
             assertTrue(singleOut.contains("JAVA_HOME=${javaBinDir.parent}\n"), singleOut)
             assertTrue(singleOut.contains("ZEPHYR_VARS=\n"), singleOut)
 
-            // Single activation with empty PATH never appends a trailing colon (CWD '.').
+            // Single activation with empty PATH never appends a trailing colon (CWD '.') and still exports JAVA_HOME.
             val singleEmptyPath =
                 ProcessBuilder(realBash.absolutePath, "-c", singleScript)
                     .apply {
@@ -498,8 +501,9 @@ class JvmTerminalLauncherTest {
             assertEquals(0, singleEmptyPath.waitFor())
             assertTrue(singleEmptyPathOut.contains("PATH=$javaBinDir\n"), singleEmptyPathOut)
             assertFalse(singleEmptyPathOut.contains("PATH=$javaBinDir:\n"), singleEmptyPathOut)
+            assertTrue(singleEmptyPathOut.contains("JAVA_HOME=${javaBinDir.parent}\n"), singleEmptyPathOut)
 
-            // Workspace activation restores SDKMAN_DIR, avoids trailing colon on empty PATH, and unsets all handoff vars.
+            // Workspace activation restores SDKMAN_DIR, avoids trailing colon on empty PATH, exports *_HOME, and unsets handoff vars.
             val workspaceEmptyPath =
                 ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
                     .apply {
@@ -518,6 +522,8 @@ class JvmTerminalLauncherTest {
             assertTrue(workspaceOut.contains("SDKMAN_DIR=$sdkmanHome\n"), workspaceOut)
             assertTrue(workspaceOut.contains("PATH=$gradleBinDir:$javaBinDir\n"), workspaceOut)
             assertFalse(workspaceOut.contains("PATH=$gradleBinDir:$javaBinDir:\n"), workspaceOut)
+            assertTrue(workspaceOut.contains("JAVA_HOME=${javaBinDir.parent}\n"), workspaceOut)
+            assertTrue(workspaceOut.contains("GRADLE_HOME=${gradleBinDir.parent}\n"), workspaceOut)
             assertTrue(workspaceOut.contains("ZEPHYR_VARS=\n"), workspaceOut)
 
             // Both scripts reject empty and symlinked ZEPHYR_SDKMAN_DIR.
@@ -693,5 +699,110 @@ class JvmTerminalLauncherTest {
         assertEquals(ProcessBuilder.Redirect.from(File("/dev/null")), process.redirectInput())
         assertEquals(ProcessBuilder.Redirect.DISCARD, process.redirectOutput())
         assertEquals(ProcessBuilder.Redirect.DISCARD, process.redirectError())
+    }
+
+    @Test
+    fun activationScriptsNeverExecuteDecoyTrFromPathAndRejectTraversalOrInvalidEnvVars() {
+        val realBash = File("/usr/bin/bash")
+        assertTrue(realBash.canExecute(), "Expected /usr/bin/bash to be executable")
+        val root = Files.createTempDirectory("zephyr-terminal-decoy-tr-")
+        try {
+            val workspace = Files.createDirectory(root.resolve("workspace"))
+            val sdkmanHome = Files.createDirectory(root.resolve("sdkman"))
+            val javaBinDir = Files.createDirectories(sdkmanHome.resolve("candidates/java/21.0.5-tem/bin"))
+            val gradleBinDir = Files.createDirectories(sdkmanHome.resolve("candidates/gradle/9.0/bin"))
+            val trMarker = workspace.resolve("tr-executed.marker")
+            writeScratchExecutable(
+                workspace,
+                "tr",
+                "printf 'executed' > \"$trMarker\"\nexit 42\n",
+            )
+            val envDumpShell =
+                writeScratchExecutable(
+                    root,
+                    "dump-shell",
+                    "printf 'JAVA_HOME=%s\\n' \"\$JAVA_HOME\"\nprintf 'GRADLE_HOME=%s\\n' \"\$GRADLE_HOME\"\n",
+                ).toFile()
+
+            val singleScript = terminalCommand(executable, realBash).last()
+            val workspaceScript = workspaceTerminalCommand(executable, realBash).last()
+            val poisonedPath = ".:${System.getenv("PATH").orEmpty()}"
+
+            val singleProcess =
+                ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                    .directory(workspace.toFile())
+                    .apply {
+                        environment()["PATH"] = poisonedPath
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "java"
+                        environment()["ZEPHYR_SDKMAN_VERSION"] = "21.0.5-tem"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            val singleOut = singleProcess.inputStream.bufferedReader().readText()
+            assertEquals(0, singleProcess.waitFor())
+            assertTrue(singleOut.contains("JAVA_HOME=${javaBinDir.parent}\n"), singleOut)
+            assertFalse(Files.exists(trMarker), "Decoy ./tr must never be executed by single activation script")
+
+            val workspaceProcess =
+                ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
+                    .directory(workspace.toFile())
+                    .apply {
+                        environment()["PATH"] = poisonedPath
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "2"
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = "java"
+                        environment()["ZEPHYR_SDKMAN_VERSION_0"] = "21.0.5-tem"
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE_1"] = "gradle"
+                        environment()["ZEPHYR_SDKMAN_VERSION_1"] = "9.0"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            val workspaceOut = workspaceProcess.inputStream.bufferedReader().readText()
+            assertEquals(0, workspaceProcess.waitFor())
+            assertTrue(workspaceOut.contains("JAVA_HOME=${javaBinDir.parent}\n"), workspaceOut)
+            assertTrue(workspaceOut.contains("GRADLE_HOME=${gradleBinDir.parent}\n"), workspaceOut)
+            assertFalse(Files.exists(trMarker), "Decoy ./tr must never be executed by workspace activation script")
+
+            // Invalid/traversal candidate or version values must exit non-zero in both scripts.
+            val invalidPairs =
+                listOf(
+                    "../java" to "21.0.5-tem",
+                    "java/sub" to "21.0.5-tem",
+                    "JAVA" to "21.0.5-tem",
+                    "java_bad" to "21.0.5-tem",
+                    "" to "21.0.5-tem",
+                    "java" to "",
+                    "java" to ".",
+                    "java" to "..",
+                    "java" to "../21.0.5-tem",
+                    "java" to "21..5",
+                    "java" to "21.0.5/bin",
+                    "java" to "current",
+                    "java" to "21;id",
+                )
+            invalidPairs.forEach { (badCandidate, badVersion) ->
+                val badSingle =
+                    ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                        .apply {
+                            environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                            environment()["ZEPHYR_SDKMAN_CANDIDATE"] = badCandidate
+                            environment()["ZEPHYR_SDKMAN_VERSION"] = badVersion
+                            environment()["SHELL"] = envDumpShell.absolutePath
+                        }.start()
+                assertEquals(1, badSingle.waitFor(), "Expected single script to reject ($badCandidate, $badVersion)")
+
+                val badWorkspace =
+                    ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
+                        .apply {
+                            environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                            environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "1"
+                            environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = badCandidate
+                            environment()["ZEPHYR_SDKMAN_VERSION_0"] = badVersion
+                            environment()["SHELL"] = envDumpShell.absolutePath
+                        }.start()
+                assertEquals(1, badWorkspace.waitFor(), "Expected workspace script to reject ($badCandidate, $badVersion)")
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
     }
 }

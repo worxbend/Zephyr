@@ -136,6 +136,54 @@ class StorageInventoryTest {
         assertNull(overflowed.exactBytes)
     }
 
+    @Test
+    fun rejectsInvalidCandidateAndVersionIdentifiersInVersionStorage() {
+        for (badCandidate in listOf("", " ", "../java", "java/21", "Java", "java;rm")) {
+            assertFailsWith<IllegalArgumentException>("candidate=$badCandidate") {
+                entry(badCandidate, "21-tem", StorageMeasurement.Exact(1_024))
+            }
+        }
+        for (badVersion in listOf("", " ", "current", "../21", "21;rm", "21\n0")) {
+            assertFailsWith<IllegalArgumentException>("version=$badVersion") {
+                entry("java", badVersion, StorageMeasurement.Exact(1_024))
+            }
+        }
+    }
+
+    @Test
+    fun breaksDisplayNameTiesDeterministicallyByCandidateKey() {
+        val alpha =
+            VersionStorage(
+                candidate = "alpha-tool",
+                candidateDisplayName = "Tool",
+                version = "2.0",
+                measurement = StorageMeasurement.Exact(4_096),
+                isDefault = false,
+                isProtected = false,
+                remoteAvailability = RemoteAvailability.Available,
+            )
+        val beta =
+            VersionStorage(
+                candidate = "beta-tool",
+                candidateDisplayName = "tool",
+                version = "1.0",
+                measurement = StorageMeasurement.Exact(4_096),
+                isDefault = false,
+                isProtected = false,
+                remoteAvailability = RemoteAvailability.Available,
+            )
+
+        val forwardInventory = StorageInventory(listOf(alpha, beta), scannedAtEpochMillis = 100)
+        val reversedInventory = StorageInventory(listOf(beta, alpha), scannedAtEpochMillis = 100)
+        assertEquals(listOf("alpha-tool", "beta-tool"), forwardInventory.candidates.map(CandidateStorage::candidate))
+        assertEquals(forwardInventory.candidates, reversedInventory.candidates)
+
+        val forwardSorted = listOf(alpha, beta).sortedWith(storageSizeComparator)
+        val reversedSorted = listOf(beta, alpha).sortedWith(storageSizeComparator)
+        assertEquals(listOf("alpha-tool", "beta-tool"), forwardSorted.map(VersionStorage::candidate))
+        assertEquals(forwardSorted, reversedSorted)
+    }
+
     private fun entry(
         candidate: String,
         version: String,

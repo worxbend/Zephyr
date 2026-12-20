@@ -19,12 +19,40 @@ class AppShutdownCoordinator(
         timeoutMillis: Long = 5_000,
         beforeQuiesce: suspend () -> Unit = {},
     ): SettingsCloseResult =
-        mutex.withLock {
+        requestCloseWithBudget(
+            timeoutMillis = timeoutMillis,
+            beforeQuiesce = beforeQuiesce,
+            quiesce = {
+                quiesceOperations()
+                true
+            },
+            settingsTimeoutMillis = { timeoutMillis },
+            flushSettingsOnQuiesceFailure = false,
+            onQuiesceFailure = { error("Quiesce failed.") },
+        )
+
+    internal suspend fun requestCloseWithBudget(
+        timeoutMillis: Long,
+        beforeQuiesce: suspend () -> Unit = {},
+        quiesce: suspend () -> Boolean,
+        settingsTimeoutMillis: () -> Long,
+        flushSettingsOnQuiesceFailure: Boolean = false,
+        onQuiesceFailure: () -> Nothing,
+    ): SettingsCloseResult {
+        require(timeoutMillis > 0L) { "Shutdown timeout must be positive." }
+        return mutex.withLock {
             acknowledgement.value?.let { return@withLock it }
             beforeQuiesce()
-            quiesceOperations()
-            settings.flushAndClose(timeoutMillis).also { result ->
-                if (result is SettingsCloseResult.Saved) acknowledgement.value = result
+            val quiesced = quiesce()
+            if (!quiesced && !flushSettingsOnQuiesceFailure) {
+                onQuiesceFailure()
+            }
+            val flushTimeout = settingsTimeoutMillis().coerceAtLeast(1L)
+            settings.flushAndClose(flushTimeout).also { result ->
+                if (quiesced && result is SettingsCloseResult.Saved) {
+                    acknowledgement.value = result
+                }
             }
         }
+    }
 }

@@ -5,14 +5,15 @@ import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
 import com.worxbend.zephyr.storage.AtomicDocumentStore
 import com.worxbend.zephyr.storage.resolveXdgDirectory
+import com.worxbend.zephyr.storage.runInterruptibleStorageIo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.channels.ClosedByInterruptException
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
@@ -27,6 +28,7 @@ internal class JvmActivityStore(
     destination: Path = defaultActivityStorePath(),
     private val sensitivePaths: () -> List<String> = ::defaultSensitiveExportPaths,
     private val retentionLimit: Int = DEFAULT_ACTIVITY_RETENTION,
+    private val readDocument: (() -> String?)? = null,
 ) : ActivityStore {
     private val document = AtomicDocumentStore(destination)
     private val mutex = Mutex()
@@ -39,7 +41,7 @@ internal class JvmActivityStore(
     override suspend fun load(): List<ActivityEvent> =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                runInterruptible {
+                runInterruptibleStorageIo {
                     checkReadable()
                         .sortedByDescending(ActivityEvent::timestampEpochMillis)
                         .take(retentionLimit)
@@ -51,7 +53,7 @@ internal class JvmActivityStore(
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 // Interrupting the blocking work is safe: replacement is temp-file-then-atomic-move.
-                runInterruptible {
+                runInterruptibleStorageIo {
                     // Revalidate even if load was not called or the file changed after successful hydration.
                     // A content failure poisons this instance so an empty caller fallback cannot overwrite evidence.
                     checkReadable()
@@ -68,13 +70,14 @@ internal class JvmActivityStore(
         blocked?.let { throw it }
         val content =
             try {
-                document.read()
+                readDocument?.invoke() ?: document.read()
             } catch (cancellation: CancellationException) {
                 throw cancellation
+            } catch (interrupted: ClosedByInterruptException) {
+                throw interrupted
             } catch (malformed: CharacterCodingException) {
                 throw poison(malformed)
             } catch (environmental: IOException) {
-                // Includes ClosedByInterruptException: the original is untouched, so the next call re-reads it.
                 throw environmental
             } catch (failure: Exception) {
                 throw poison(failure)

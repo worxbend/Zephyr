@@ -17,11 +17,21 @@ class ReleaseContractsTest(unittest.TestCase):
 
     def source(self):
         (self.root / "gradle.properties").write_text("zephyrVersion=1.2.3\n")
+        kotlin_version = self.root / release.KOTLIN_VERSION_FILE
+        kotlin_version.parent.mkdir(parents=True, exist_ok=True)
+        kotlin_version.write_text('package com.worxbend.zephyr.domain\n\nconst val ZEPHYR_VERSION = "1.2.3"\n')
         (self.root / "snap").mkdir()
         (self.root / "snap/snapcraft.yaml").write_text("adopt-info: zephyr\n")
         path = self.root / f"packaging/linux/{release.APP_ID}.metainfo.xml"
         path.parent.mkdir(parents=True)
-        path.write_text('<component><releases><release version="1.2.3"/></releases></component>')
+        path.write_text(
+            '<component>'
+            '<url type="homepage">https://github.com/worxbend/Zephyr</url>'
+            '<url type="bugtracker">https://github.com/worxbend/Zephyr/issues</url>'
+            '<screenshots><screenshot><image>https://raw.githubusercontent.com/worxbend/Zephyr/main/Screenshot-1.png</image></screenshot></screenshots>'
+            '<releases><release version="1.2.3"/></releases>'
+            '</component>'
+        )
         return path
 
     def matrix(self):
@@ -38,9 +48,37 @@ class ReleaseContractsTest(unittest.TestCase):
 
     def test_latest_appstream_version_must_agree(self):
         path = self.source()
-        path.write_text('<component><releases><release version="1.2.2"/></releases></component>')
+        path.write_text(
+            '<component>'
+            '<url type="homepage">https://github.com/worxbend/Zephyr</url>'
+            '<releases><release version="1.2.2"/></releases>'
+            '</component>'
+        )
         with self.assertRaises(ValueError):
             release.source_version(self.root)
+
+    def test_kotlin_version_and_metainfo_urls_must_match_canonical_source(self):
+        path = self.source()
+        kotlin_version = self.root / release.KOTLIN_VERSION_FILE
+        kotlin_version.write_text('package com.worxbend.zephyr.domain\n\nconst val ZEPHYR_VERSION = "1.2.2"\n')
+        with self.assertRaisesRegex(ValueError, "ZephyrVersion.kt"):
+            release.source_version(self.root)
+        kotlin_version.write_text('package com.worxbend.zephyr.domain\n\nconst val ZEPHYR_VERSION = "1.2.3"\n')
+
+        for bad_xml in (
+            '<component><releases><release version="1.2.3"/></releases></component>',
+            '<component><url type="homepage">https://github.com/w0rxbend/Zephyr</url><releases><release version="1.2.3"/></releases></component>',
+            '<component><url type="homepage">https://github.com/worxbend/Zephyr</url><screenshots><screenshot><image>https://raw.githubusercontent.com/w0rxbend/Zephyr/main/Screenshot-1.png</image></screenshot></screenshots><releases><release version="1.2.3"/></releases></component>',
+        ):
+            with self.subTest(bad_xml=bad_xml):
+                path.write_text(bad_xml)
+                with self.assertRaises(ValueError):
+                    release.source_version(self.root)
+
+    def test_repository_source_metadata_validates_cleanly(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        version = release.source_version(repo_root)
+        self.assertRegex(version, r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 
     def test_rejects_malformed_versions(self):
         for value in ("", "1.2", "01.2.3", "1.2.3-rc1", "1.2.3\n", "1.2.3;echo hacked", "../1.2.3"):
@@ -124,11 +162,18 @@ class ReleaseContractsTest(unittest.TestCase):
                 b'JAVA_VERSION="21.0.11"\n'
                 b'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
             ),
-            "app/lib/app/com.worxbend.zephyr.cfg": b"java-options=-Djpackage.app-version=1.2.3\n",
+            "app/lib/app/com.worxbend.zephyr.cfg": (
+                b"java-options=-Djpackage.app-version=1.2.3\n"
+                b"java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+            ),
         }
         release.application_image(files.__getitem__, "app", "1.2.3", "amd64")
         with self.assertRaisesRegex(ValueError, "version mismatch"):
             release.application_image(files.__getitem__, "app", "1.2.4", "amd64")
+        missing_tunneling = dict(files)
+        missing_tunneling["app/lib/app/com.worxbend.zephyr.cfg"] = b"java-options=-Djpackage.app-version=1.2.3\n"
+        with self.assertRaisesRegex(ValueError, "disabledSchemes="):
+            release.application_image(missing_tunneling.__getitem__, "app", "1.2.3", "amd64")
         bad_jvm = dict(files)
         bad_jvm["app/lib/runtime/lib/server/libjvm.so"] = arm64_elf
         with self.assertRaisesRegex(ValueError, "ELF architecture"):
@@ -144,7 +189,10 @@ class ReleaseContractsTest(unittest.TestCase):
             "app/bin/com.worxbend.zephyr": amd64_elf,
             "app/lib/runtime/lib/server/libjvm.so": amd64_elf,
             "app/lib/app/libskiko-linux-x64.so": amd64_elf,
-            "app/lib/app/com.worxbend.zephyr.cfg": b"java-options=-Djpackage.app-version=1.2.3\n",
+            "app/lib/app/com.worxbend.zephyr.cfg": (
+                b"java-options=-Djpackage.app-version=1.2.3\n"
+                b"java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+            ),
         }
         for missing_module in sorted(release.REQUIRED_RUNTIME_MODULES):
             present = sorted(release.REQUIRED_RUNTIME_MODULES - {missing_module})
@@ -178,7 +226,10 @@ class ReleaseContractsTest(unittest.TestCase):
             "usr/lib/zephyr/lib/runtime/release": (
                 b'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
             ),
-            "usr/lib/zephyr/lib/app/com.worxbend.zephyr.cfg": b"java-options=-Djpackage.app-version=1.2.3\n",
+            "usr/lib/zephyr/lib/app/com.worxbend.zephyr.cfg": (
+                b"java-options=-Djpackage.app-version=1.2.3\n"
+                b"java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+            ),
             f"usr/share/applications/{release.APP_ID}.desktop": b"[Desktop Entry]\nName=Zephyr\n",
             f"usr/share/metainfo/{release.APP_ID}.metainfo.xml": (
                 f'<component><id>{release.APP_ID}</id><releases><release version="1.2.3"/></releases></component>'.encode()
@@ -208,14 +259,21 @@ class ReleaseContractsTest(unittest.TestCase):
         amd64_elf = self.elf_header(62)
         ref = f"app/{release.APP_ID}/aarch64/master"
         files = {
-            "/metadata": f"[Application]\nname={release.APP_ID}\nruntime=org.freedesktop.Platform/aarch64/25.08\n".encode(),
+            "/metadata": (
+                f"[Application]\nname={release.APP_ID}\ncommand=zephyr\nruntime=org.freedesktop.Platform/aarch64/25.08\n"
+                "[Session Bus Policy]\norg.freedesktop.Notifications=talk\norg.freedesktop.secrets=talk\n"
+            ).encode(),
+            "/files/bin/zephyr": b"#!/bin/sh\nexec /app/lib/zephyr/bin/com.worxbend.zephyr \"$@\"\n",
             "/files/lib/zephyr/bin/com.worxbend.zephyr": arm64_elf,
             "/files/lib/zephyr/lib/runtime/lib/server/libjvm.so": arm64_elf,
             "/files/lib/zephyr/lib/app/libskiko-linux-arm64.so": arm64_elf,
             "/files/lib/zephyr/lib/runtime/release": (
                 b'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
             ),
-            "/files/lib/zephyr/lib/app/com.worxbend.zephyr.cfg": b"java-options=-Djpackage.app-version=1.2.3\n",
+            "/files/lib/zephyr/lib/app/com.worxbend.zephyr.cfg": (
+                b"java-options=-Djpackage.app-version=1.2.3\n"
+                b"java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+            ),
             f"/files/share/applications/{release.APP_ID}.desktop": b"[Desktop Entry]\nName=Zephyr\n",
             f"/files/share/metainfo/{release.APP_ID}.metainfo.xml": (
                 f'<component><id>{release.APP_ID}</id><releases><release version="1.2.3"/></releases></component>'.encode()
@@ -236,6 +294,27 @@ class ReleaseContractsTest(unittest.TestCase):
 
         with patch.object(release, "output", side_effect=fake_output):
             release.validate_flatpak(self.root / "fixture.flatpak", "1.2.3", "arm64")
+
+        good_metadata = files["/metadata"]
+        files["/metadata"] = f"[Application]\nname={release.APP_ID}\ncommand=other\nruntime=org.freedesktop.Platform/aarch64/25.08\n".encode()
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "command mismatch"):
+                release.validate_flatpak(self.root / "fixture.flatpak", "1.2.3", "arm64")
+
+        files["/metadata"] = (
+            f"[Application]\nname={release.APP_ID}\ncommand=zephyr\nruntime=org.freedesktop.Platform/aarch64/25.08\n"
+            "[Session Bus Policy]\norg.freedesktop.Flatpak=talk\n"
+        ).encode()
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "org.freedesktop.Flatpak"):
+                release.validate_flatpak(self.root / "fixture.flatpak", "1.2.3", "arm64")
+        files["/metadata"] = good_metadata
+
+        files["/files/bin/zephyr"] = b"not a launcher script\n"
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "launcher script"):
+                release.validate_flatpak(self.root / "fixture.flatpak", "1.2.3", "arm64")
+        files["/files/bin/zephyr"] = b"#!/bin/sh\nexec /app/lib/zephyr/bin/com.worxbend.zephyr \"$@\"\n"
 
         files[f"/files/share/applications/{release.APP_ID}.desktop"] = b""
         with patch.object(release, "output", side_effect=fake_output):

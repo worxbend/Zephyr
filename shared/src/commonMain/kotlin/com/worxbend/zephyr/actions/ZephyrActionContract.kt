@@ -77,15 +77,31 @@ data class ZephyrActionDescriptor(
         }
         when {
             id.startsWith("zephyr.review.") -> {
+                require(id.removePrefix("zephyr.review.").isNotBlank()) {
+                    "Review action descriptor must include an action name: $id"
+                }
                 require(requiresReview) { "Review action descriptor must require review: $id" }
             }
 
             id.startsWith("zephyr.read.") -> {
+                require(id.removePrefix("zephyr.read.").isNotBlank()) {
+                    "Read action descriptor must include an action name: $id"
+                }
                 require(!requiresReview) { "Read action descriptor must not require review: $id" }
             }
+
+            else -> {
+                throw IllegalArgumentException(
+                    "Action descriptor '$id' must enforce the v1 read/review prefix contract.",
+                )
+            }
         }
-        require(allowedParameters.all { it.isNotBlank() && !it.containsControlCharacters() }) {
-            "Allowed action parameter names must be non-blank and free of control characters."
+        require(
+            allowedParameters.all {
+                it.isNotBlank() && it.length <= MAX_ACTION_ID_LENGTH && !it.containsControlCharacters()
+            },
+        ) {
+            "Allowed action parameter names must be non-blank, bounded, and free of control characters."
         }
     }
 }
@@ -151,12 +167,6 @@ private val ZEPHYR_ACTION_DESCRIPTORS: Map<ZephyrAction, ZephyrActionDescriptor>
             }
         require(descriptor.id == action.id) {
             "Action descriptor ID '${descriptor.id}' does not match '${action.id}'."
-        }
-        require(
-            (descriptor.id.startsWith("zephyr.review.") && descriptor.requiresReview) ||
-                (descriptor.id.startsWith("zephyr.read.") && !descriptor.requiresReview),
-        ) {
-            "Action descriptor '${descriptor.id}' must enforce the v1 read/review prefix contract."
         }
         descriptor
     }

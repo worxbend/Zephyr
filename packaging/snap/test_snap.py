@@ -70,7 +70,14 @@ class SnapInputsTest(unittest.TestCase):
         import snap_support
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for text in ("", "zephyrVersion=../escape\n", "zephyrVersion=1.1.0\nzephyrVersion=1.2.0\n"):
+            for text in (
+                "",
+                "zephyrVersion=../escape\n",
+                "zephyrVersion=01.1.0\n",
+                "zephyrVersion=1.01.0\n",
+                "zephyrVersion=1.1.00\n",
+                "zephyrVersion=1.1.0\nzephyrVersion=1.2.0\n",
+            ):
                 with self.subTest(text=text):
                     (root / "gradle.properties").write_text(text)
                     with self.assertRaises(ValueError):
@@ -152,10 +159,19 @@ class SnapInputsTest(unittest.TestCase):
         (image / "lib/app").mkdir(parents=True, exist_ok=True)
         (image / "lib/app/desktopApp-1.jar").write_bytes(b"jar")
         self._write_elf(image / f"lib/app/libskiko-linux-{skiko_arch}.so", machine)
+        (image / "lib/app/com.worxbend.zephyr.cfg").write_text(
+            f"[JavaOptions]\n"
+            f"java-options=-Djpackage.app-version={version}\n"
+            f"java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+        )
         for relative, content in (
+            ("meta/gui/zephyr.desktop", "[Desktop Entry]\nName=Zephyr\n"),
             ("usr/share/applications/com.worxbend.zephyr.desktop", "[Desktop Entry]\nName=Zephyr\n"),
             ("usr/share/icons/hicolor/scalable/apps/com.worxbend.zephyr.svg", "<svg/>"),
-            ("usr/share/metainfo/com.worxbend.zephyr.metainfo.xml", "<component/>"),
+            (
+                "usr/share/metainfo/com.worxbend.zephyr.metainfo.xml",
+                f'<component><id>com.worxbend.zephyr</id><releases><release version="{version}"/></releases></component>',
+            ),
             ("meta/gui/icon.png", "png"),
             ("snap/snapcraft.yaml", "name: zephyr\n"),
             ("etc/fonts/fonts.conf", '<fontconfig><dir prefix="relative">../../usr/share/fonts</dir></fontconfig>'),
@@ -170,6 +186,78 @@ class SnapInputsTest(unittest.TestCase):
             lib_path = root / "usr/lib/x86_64-linux-gnu" / library
             lib_path.parent.mkdir(parents=True, exist_ok=True)
             lib_path.write_bytes(b"so")
+
+    def _populate_prebuilt_project(self, root: Path, version: str = "1.2.4", arch: str = "amd64") -> Path:
+        import snap_support
+        machine = 62 if arch == "amd64" else 183
+        skiko_arch = "x64" if arch == "amd64" else "arm64"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "gradle.properties").write_text(f"zephyrVersion={version}\n")
+        (root / "snap").mkdir(parents=True, exist_ok=True)
+        (root / "snap/snapcraft.yaml").write_text("name: zephyr\n")
+        (root / "packaging/linux").mkdir(parents=True, exist_ok=True)
+        (root / "packaging/linux/com.worxbend.zephyr.desktop").write_text("[Desktop Entry]\nName=Zephyr\n")
+        image = root / snap_support.APP_PATH
+        self._write_elf(image / "bin/com.worxbend.zephyr", machine, executable=True)
+        self._write_elf(image / "lib/runtime/lib/server/libjvm.so", machine)
+        (image / "lib/runtime/release").write_text(
+            'JAVA_VERSION="21.0.11"\n'
+            'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
+        )
+        self._write_elf(image / f"lib/app/libskiko-linux-{skiko_arch}.so", machine)
+        (image / "lib/app/com.worxbend.zephyr.cfg").write_text(
+            f"[JavaOptions]\n"
+            f"java-options=-Djpackage.app-version={version}\n"
+            f"java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+        )
+        (image / "lib/app/.jpackage.xml").write_text(
+            f'<jpackage-state platform="linux"><app-version>{version}</app-version></jpackage-state>'
+        )
+        return image
+
+    def test_prepare_enforces_launcher_exec_exact_skiko_and_app_cfg(self):
+        import snap_support
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            image = self._populate_prebuilt_project(root, "1.2.4", "amd64")
+            self.assertEqual(snap_support.prepare(root, Path(directory) / "stage-ok", "amd64"), "1.2.4")
+
+            # Non-executable launcher must fail.
+            launcher = image / "bin/com.worxbend.zephyr"
+            launcher.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "not executable"):
+                snap_support.prepare(root, Path(directory) / "stage-noexec", "amd64")
+            launcher.chmod(0o755)
+
+            # Wrong Skiko filename even with matching ELF arch must fail.
+            skiko_x64 = image / "lib/app/libskiko-linux-x64.so"
+            skiko_arm64 = image / "lib/app/libskiko-linux-arm64.so"
+            skiko_x64.rename(skiko_arm64)
+            with self.assertRaisesRegex(ValueError, "libskiko-linux-x64.so"):
+                snap_support.prepare(root, Path(directory) / "stage-skiko-name", "amd64")
+            skiko_arm64.rename(skiko_x64)
+
+            # Wrong Skiko ELF arch must fail.
+            self._write_elf(skiko_x64, 183)
+            with self.assertRaisesRegex(ValueError, "architecture mismatch"):
+                snap_support.prepare(root, Path(directory) / "stage-skiko-elf", "amd64")
+            self._write_elf(skiko_x64, 62)
+
+            # Missing disabledSchemes= JVM option must fail.
+            cfg = image / "lib/app/com.worxbend.zephyr.cfg"
+            cfg.write_text("[JavaOptions]\njava-options=-Djpackage.app-version=1.2.4\n")
+            with self.assertRaisesRegex(ValueError, "disabledSchemes="):
+                snap_support.prepare(root, Path(directory) / "stage-cfg-opt", "amd64")
+
+            # Wrong version in cfg must fail.
+            cfg.write_text(
+                "[JavaOptions]\n"
+                "java-options=-Djpackage.app-version=1.2.5\n"
+                "java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+            )
+            with self.assertRaisesRegex(ValueError, "version mismatch"):
+                snap_support.prepare(root, Path(directory) / "stage-cfg-ver", "amd64")
 
     def test_validate_rejects_missing_http_module_missing_desktop_and_wrong_skiko_arch(self):
         import os
@@ -207,10 +295,76 @@ class SnapInputsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "com.worxbend.zephyr.desktop"):
                 run_with_mutation(drop_desktop)
 
+            def drop_meta_gui_desktop(unpacked: Path) -> None:
+                (unpacked / "meta/gui/zephyr.desktop").unlink()
+            with self.assertRaisesRegex(ValueError, "meta/gui/zephyr.desktop"):
+                run_with_mutation(drop_meta_gui_desktop)
+
+            def corrupt_meta_gui_desktop(unpacked: Path) -> None:
+                (unpacked / "meta/gui/zephyr.desktop").write_text("not a desktop entry\n")
+            with self.assertRaisesRegex(ValueError, "desktop entry is invalid"):
+                run_with_mutation(corrupt_meta_gui_desktop)
+
             def wrong_skiko(unpacked: Path) -> None:
                 self._write_elf(unpacked / "usr/lib/zephyr/lib/app/libskiko-linux-x64.so", 183)
             with self.assertRaisesRegex(ValueError, "architecture mismatch"):
                 run_with_mutation(wrong_skiko)
+
+            def wrong_skiko_name(unpacked: Path) -> None:
+                (unpacked / "usr/lib/zephyr/lib/app/libskiko-linux-x64.so").rename(
+                    unpacked / "usr/lib/zephyr/lib/app/libskiko-linux-arm64.so"
+                )
+            with self.assertRaisesRegex(ValueError, "libskiko-linux-x64.so"):
+                run_with_mutation(wrong_skiko_name)
+
+            def drop_cfg_tunneling(unpacked: Path) -> None:
+                (unpacked / "usr/lib/zephyr/lib/app/com.worxbend.zephyr.cfg").write_text(
+                    "[JavaOptions]\njava-options=-Djpackage.app-version=1.2.4\n"
+                )
+            with self.assertRaisesRegex(ValueError, "disabledSchemes="):
+                run_with_mutation(drop_cfg_tunneling)
+
+            def wrong_cfg_version(unpacked: Path) -> None:
+                (unpacked / "usr/lib/zephyr/lib/app/com.worxbend.zephyr.cfg").write_text(
+                    "[JavaOptions]\n"
+                    "java-options=-Djpackage.app-version=1.2.3\n"
+                    "java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+                )
+            with self.assertRaisesRegex(ValueError, "version mismatch"):
+                run_with_mutation(wrong_cfg_version)
+
+            def wrong_appstream_id(unpacked: Path) -> None:
+                (unpacked / "usr/share/metainfo/com.worxbend.zephyr.metainfo.xml").write_text(
+                    '<component><id>com.example.other</id><releases><release version="1.2.4"/></releases></component>'
+                )
+            with self.assertRaisesRegex(ValueError, "AppStream application ID mismatch"):
+                run_with_mutation(wrong_appstream_id)
+
+            def wrong_appstream_version(unpacked: Path) -> None:
+                (unpacked / "usr/share/metainfo/com.worxbend.zephyr.metainfo.xml").write_text(
+                    '<component><id>com.worxbend.zephyr</id><releases><release version="1.2.3"/></releases></component>'
+                )
+            with self.assertRaisesRegex(ValueError, "AppStream release version mismatch"):
+                run_with_mutation(wrong_appstream_version)
+
+    def test_main_catches_yaml_error_and_runtime_error_cleanly(self):
+        import contextlib
+        import io
+        import sys
+        from unittest.mock import patch
+        import yaml
+        import snap_support
+
+        for exc in (yaml.YAMLError("malformed yaml"), RuntimeError("unexpected failure")):
+            with self.subTest(exc=type(exc).__name__):
+                stderr = io.StringIO()
+                with patch.object(sys, "argv", ["snap_support.py", "validate", "fake.snap", "1.2.4", "amd64"]), \
+                        patch.object(snap_support, "validate", side_effect=exc), \
+                        contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as exited:
+                        snap_support.main()
+                self.assertEqual(exited.exception.code, 1)
+                self.assertIn("Snap validation failed:", stderr.getvalue())
 
 
 if __name__ == "__main__":

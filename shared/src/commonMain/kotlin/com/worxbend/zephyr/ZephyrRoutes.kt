@@ -147,7 +147,12 @@ internal fun Content(
                 ZephyrRoute.ProjectWorkspaces -> {
                     ProjectWorkspacesScreen(
                         state,
-                        { viewModel.requestTransaction(SdkmanTransaction.BatchInstall(it)) },
+                        { targets ->
+                            val validTargets = sanitizedBatchInstallTargets(targets)
+                            if (validTargets.isNotEmpty()) {
+                                viewModel.requestTransaction(SdkmanTransaction.BatchInstall(validTargets))
+                            }
+                        },
                         settings,
                         onSettingsChange,
                     )

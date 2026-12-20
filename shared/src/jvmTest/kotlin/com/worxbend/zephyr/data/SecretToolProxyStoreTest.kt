@@ -11,6 +11,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.Assume.assumeTrue
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -391,6 +392,78 @@ class SecretToolProxyStoreTest {
                     ),
                     capturedInputRedirects,
                 )
+            }
+        }
+
+    @Test
+    fun missingOrUnreadableProcRootFailsSafeAndStillSignalsProcessGroup() =
+        runBlocking {
+            withExecutable("printf 'ok\\n'") { executable ->
+                val scratch = operationTestDirectory("zephyr-secret-proc-")
+                try {
+                    val missingProc = scratch.resolve("missing-proc")
+                    val missingSignals = mutableListOf<List<String>>()
+                    val missingExecutor =
+                        SecretToolExecutor(
+                            timeoutMillis = 5_000,
+                            cleanupMillis = 200,
+                            signalLauncher = { builder ->
+                                synchronized(missingSignals) {
+                                    missingSignals += builder.command().toList()
+                                }
+                                CompletedProcess()
+                            },
+                            procRoot = missingProc,
+                        )
+                    val missingResult =
+                        assertIs<SecretToolResult.Completed>(missingExecutor.execute(executable.toFile(), listOf("lookup")))
+                    assertEquals(0, missingResult.exitCode)
+                    assertEquals("ok\n", missingResult.stdout)
+                    assertTrue(
+                        missingSignals.any { it.contains("-TERM") } && missingSignals.any { it.contains("-KILL") },
+                        "Expected fail-safe TERM/KILL signaling when procRoot is missing, got $missingSignals",
+                    )
+
+                    val unreadableProc = Files.createDirectory(scratch.resolve("unreadable-proc"))
+                    val originalPermissions = Files.getPosixFilePermissions(unreadableProc)
+                    Files.setPosixFilePermissions(unreadableProc, emptySet())
+                    try {
+                        val readable =
+                            try {
+                                Files.list(unreadableProc).use { it.count() }
+                                true
+                            } catch (_: IOException) {
+                                false
+                            }
+                        assumeTrue("Directory read permissions are not enforced for this user.", !readable)
+
+                        val unreadableSignals = mutableListOf<List<String>>()
+                        val unreadableExecutor =
+                            SecretToolExecutor(
+                                timeoutMillis = 5_000,
+                                cleanupMillis = 200,
+                                signalLauncher = { builder ->
+                                    synchronized(unreadableSignals) {
+                                        unreadableSignals += builder.command().toList()
+                                    }
+                                    CompletedProcess()
+                                },
+                                procRoot = unreadableProc,
+                            )
+                        val unreadableResult =
+                            assertIs<SecretToolResult.Completed>(unreadableExecutor.execute(executable.toFile(), listOf("lookup")))
+                        assertEquals(0, unreadableResult.exitCode)
+                        assertEquals("ok\n", unreadableResult.stdout)
+                        assertTrue(
+                            unreadableSignals.any { it.contains("-TERM") } && unreadableSignals.any { it.contains("-KILL") },
+                            "Expected fail-safe TERM/KILL signaling when procRoot is unreadable, got $unreadableSignals",
+                        )
+                    } finally {
+                        Files.setPosixFilePermissions(unreadableProc, originalPermissions)
+                    }
+                } finally {
+                    scratch.toFile().deleteRecursively()
+                }
             }
         }
 

@@ -13,6 +13,7 @@ internal enum class ProjectTargetStatus(
     Current("Current default"),
     DefaultChange("Default change required"),
     Install("Install required"),
+    Invalid("Invalid target"),
 }
 
 internal data class ProjectTargetDiff(
@@ -23,17 +24,28 @@ internal data class ProjectTargetDiff(
 internal enum class ProjectWorkspaceStatus(
     val label: String,
 ) {
+    Empty("No targets"),
     Ready("Ready"),
     DefaultsDiffer("Defaults differ"),
     Missing("Missing versions"),
+    Invalid("Invalid targets"),
 }
 
 internal fun projectWorkspaceStatus(diff: List<ProjectTargetDiff>): ProjectWorkspaceStatus =
     when {
+        diff.isEmpty() -> ProjectWorkspaceStatus.Empty
+        diff.any { it.status == ProjectTargetStatus.Invalid } -> ProjectWorkspaceStatus.Invalid
         diff.any { it.status == ProjectTargetStatus.Install } -> ProjectWorkspaceStatus.Missing
         diff.any { it.status == ProjectTargetStatus.DefaultChange } -> ProjectWorkspaceStatus.DefaultsDiffer
         else -> ProjectWorkspaceStatus.Ready
     }
+
+internal fun sanitizedBatchInstallTargets(targets: List<InstallTarget>): List<InstallTarget> =
+    targets
+        .asSequence()
+        .filter { isValidSdkmanCandidateName(it.candidate) && isValidSdkmanVersion(it.version) }
+        .distinct()
+        .toList()
 
 internal fun compareProjectToolchain(
     targets: List<InstallTarget>,
@@ -51,7 +63,7 @@ internal fun compareProjectToolchainByState(
             target = target,
             status =
                 when {
-                    !validIdentifiers -> ProjectTargetStatus.Install
+                    !validIdentifiers -> ProjectTargetStatus.Invalid
                     state?.isActiveDefault(target.version) == true -> ProjectTargetStatus.Current
                     state != null && target.version in state.installedVersions -> ProjectTargetStatus.DefaultChange
                     else -> ProjectTargetStatus.Install

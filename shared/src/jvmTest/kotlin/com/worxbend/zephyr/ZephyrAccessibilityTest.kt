@@ -1,10 +1,12 @@
 package com.worxbend.zephyr
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -12,17 +14,32 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import com.worxbend.zephyr.data.ClipboardService
 import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
+import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.RemoteAvailability
+import com.worxbend.zephyr.domain.SdkmanStatus
+import com.worxbend.zephyr.features.catalog.BrowseScreen
+import com.worxbend.zephyr.features.maintenance.BatchUninstallScreen
+import com.worxbend.zephyr.settings.AppSettings
+import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
-@OptIn(ExperimentalTestApi::class)
+@OptIn(ExperimentalTestApi::class, ExperimentalCoroutinesApi::class)
 class ZephyrAccessibilityTest {
     @Test
     fun pageAndSectionTitlesExposeHeadingSemantics() =
@@ -70,5 +87,147 @@ class ZephyrAccessibilityTest {
             onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertExists()
             onNodeWithText("Dismiss").requestFocus().performKeyInput { pressKey(Key.Enter) }
             runOnIdle { assertEquals(42L, dismissed) }
+        }
+
+    @Test
+    fun vendorFavoriteActionExposesVendorScopedDescriptionWithoutGlyphAndMeetsControlHeight() =
+        runDesktopComposeUiTest(width = 1200, height = 800) {
+            val repositoryCalls = RepositoryCallLog()
+            val repository =
+                repositoryCalls.repository { method, _ ->
+                    if (method == "detect") SdkmanStatus(true, "memory-home") else repositoryCalls.reject(method)
+                }
+            val viewModel = ZephyrViewModel(repository, StandardTestDispatcher())
+            val ports = MemoryRouteServices()
+            val javaCandidate =
+                Candidate(
+                    name = "java",
+                    displayName = "Java",
+                    kind = CandidateKind.Jdk,
+                    installedVersions = listOf(CandidateVersion("21.0.5-tem", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "21.0.5-tem",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            var settings by mutableStateOf(AppSettings())
+            var minControlHeightPx = 0f
+            try {
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            minControlHeightPx = with(LocalDensity.current) { LocalZephyrMetrics.current.controlHeight.toPx() }
+                            BrowseScreen(
+                                state = memoryReady(listOf(javaCandidate)).copy(selectedCandidate = javaCandidate),
+                                viewModel = viewModel,
+                                settings = settings,
+                                onSettingsChange = { transform -> settings = transform(settings) },
+                                onClean = { _, _ -> },
+                                onUninstall = { _, _ -> },
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                onNodeWithText("Favorite vendors").performClick()
+                waitForIdle()
+
+                onNodeWithText("☆").assertDoesNotExist()
+                onNodeWithText("★").assertDoesNotExist()
+                val addFavorite = onNodeWithContentDescription("Add Eclipse Temurin to favorite vendors")
+                addFavorite.assertExists()
+                val bounds = addFavorite.fetchSemanticsNode().boundsInRoot
+                assertTrue(
+                    bounds.height >= minControlHeightPx - 0.5f,
+                    "Expected vendor favorite control height (${bounds.height}px) >= controlHeight (${minControlHeightPx}px)",
+                )
+
+                addFavorite.performClick()
+                waitForIdle()
+                onNodeWithText("★").assertDoesNotExist()
+                onNodeWithContentDescription("Remove Eclipse Temurin from favorite vendors").assertExists()
+                assertEquals(setOf("tem"), settings.favoriteJdkVendors)
+            } finally {
+                viewModel.close()
+            }
+            assertEquals(emptyList(), repositoryCalls.unexpectedCalls)
+        }
+
+    @Test
+    fun copyTextButtonUpdatesResultSemanticsAndBatchUninstallCandidateHeadersExposeHeadings() =
+        runDesktopComposeUiTest(width = 1100, height = 800) {
+            val repositoryCalls = RepositoryCallLog()
+            val repository =
+                repositoryCalls.repository { method, _ ->
+                    if (method == "detect") SdkmanStatus(true, "memory-home") else repositoryCalls.reject(method)
+                }
+            val viewModel = ZephyrViewModel(repository, StandardTestDispatcher())
+            val ports = MemoryRouteServices()
+            var copySucceeds by mutableStateOf(true)
+            val clipboard =
+                object : ClipboardService {
+                    override fun copy(text: String): Boolean = copySucceeds
+                }
+            val gradle =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions =
+                        listOf(
+                            CandidateVersion("8.14", true, false, RemoteAvailability.Available),
+                            CandidateVersion("9.0", true, true, RemoteAvailability.Available),
+                        ),
+                    defaultVersion = "9.0",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val java =
+                Candidate(
+                    name = "java",
+                    displayName = "Java",
+                    kind = CandidateKind.Jdk,
+                    installedVersions = listOf(CandidateVersion("21.0.5-tem", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "21.0.5-tem",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            try {
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services.copy(clipboardService = clipboard)) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            Column {
+                                CopyTextButton(text = "/sdkman", contentDescription = "Copy SDKMAN home")
+                                BatchUninstallScreen(
+                                    state = memoryReady(listOf(gradle, java)),
+                                    viewModel = viewModel,
+                                )
+                            }
+                        }
+                    }
+                }
+                waitForIdle()
+
+                val copyNode = onNodeWithContentDescription("Copy SDKMAN home")
+                copyNode.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
+                copyNode.performClick()
+                waitForIdle()
+                copyNode.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Copied"))
+
+                runOnIdle { copySucceeds = false }
+                copyNode.performClick()
+                waitForIdle()
+                copyNode.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Copy failed"))
+
+                val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+                onNodeWithText("Gradle").assert(heading)
+                onNodeWithText("Java").assert(heading)
+            } finally {
+                viewModel.close()
+            }
+            assertEquals(emptyList(), repositoryCalls.unexpectedCalls)
         }
 }

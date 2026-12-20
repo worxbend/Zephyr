@@ -198,13 +198,18 @@ private const val ACTIVATION_SCRIPT =
 export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
 candidate="${'$'}ZEPHYR_SDKMAN_CANDIDATE"
 version="${'$'}ZEPHYR_SDKMAN_VERSION"
-[ -n "${'$'}candidate" ] && [ -n "${'$'}version" ] || exit 1
+case "${'$'}candidate" in
+  ""|*[!a-z0-9-]*) exit 1 ;;
+esac
+case "${'$'}version" in
+  ""|.|..|*/*|*..*|*[!A-Za-z0-9._+-]*|current) exit 1 ;;
+esac
 candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}version"
 [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR" ] && [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate" ] && [ ! -L "${'$'}candidate_dir" ] && [ -d "${'$'}candidate_dir" ] || exit 1
 [ ! -L "${'$'}candidate_dir/bin" ] || exit 1
-upper_candidate="${'$'}(printf '%s' "${'$'}candidate" | LC_ALL=C tr 'a-z-' 'A-Z_')"
+upper_candidate="${'$'}(LC_ALL=C; upper="${'$'}{candidate//-/_}"; printf '%s' "${'$'}{upper^^}")"
 case "${'$'}upper_candidate" in
-  ""|[0-9]*) ;;
+  ""|[0-9]*|*[!A-Z0-9_]*) ;;
   *) export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir" ;;
 esac
 if [ ! -L "${'$'}candidate_dir/bin" ] && [ -d "${'$'}candidate_dir/bin" ]; then
@@ -232,13 +237,18 @@ while [ "${'$'}i" -lt "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" ]; do
   candidate="${'$'}{!candidate_var}"
   version="${'$'}{!version_var}"
   unset "${'$'}candidate_var" "${'$'}version_var"
-  [ -n "${'$'}candidate" ] && [ -n "${'$'}version" ] || exit 1
+  case "${'$'}candidate" in
+    ""|*[!a-z0-9-]*) exit 1 ;;
+  esac
+  case "${'$'}version" in
+    ""|.|..|*/*|*..*|*[!A-Za-z0-9._+-]*|current) exit 1 ;;
+  esac
   candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}version"
   [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate" ] && [ ! -L "${'$'}candidate_dir" ] && [ -d "${'$'}candidate_dir" ] || exit 1
   [ ! -L "${'$'}candidate_dir/bin" ] || exit 1
-  upper_candidate="${'$'}(printf '%s' "${'$'}candidate" | LC_ALL=C tr 'a-z-' 'A-Z_')"
+  upper_candidate="${'$'}(LC_ALL=C; upper="${'$'}{candidate//-/_}"; printf '%s' "${'$'}{upper^^}")"
   case "${'$'}upper_candidate" in
-    ""|[0-9]*) ;;
+    ""|[0-9]*|*[!A-Z0-9_]*) ;;
     *) export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir" ;;
   esac
   if [ ! -L "${'$'}candidate_dir/bin" ] && [ -d "${'$'}candidate_dir/bin" ]; then

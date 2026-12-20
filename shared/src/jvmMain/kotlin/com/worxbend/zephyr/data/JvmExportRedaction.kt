@@ -100,17 +100,37 @@ internal fun defaultSensitiveExportPaths(
     userHome: String? = readSensitivePathOrNull { System.getProperty("user.home") },
     environmentSdkmanHome: String? = readSensitivePathOrNull { System.getenv("SDKMAN_DIR") },
     configuredSdkmanHome: String? = readSensitivePathOrNull { JvmSdkmanHomeConfigurationService().resolveHome().toString() },
+    additionalSdkmanHomes: List<String?> = emptyList(),
 ): List<String> =
     defaultSensitivePaths(
         userHome = userHome,
         environmentSdkmanHome = environmentSdkmanHome,
-        extraPaths = listOf(configuredSdkmanHome),
+        extraPaths = listOf(configuredSdkmanHome) + additionalSdkmanHomes,
     )
 
-internal fun defaultSensitiveExportPaths(sdkmanHomePathResolver: SdkmanHomePathResolver): List<String> =
-    defaultSensitiveExportPaths(
+internal fun defaultSensitiveExportPaths(
+    sdkmanHomePathResolver: SdkmanHomePathResolver,
+    sessionSdkmanHome: String? = null,
+): List<String> {
+    val serviceHomes =
+        (sdkmanHomePathResolver as? JvmSdkmanHomeConfigurationService)
+            ?.sensitiveConfiguredHomes()
+            .orEmpty()
+    return defaultSensitiveExportPaths(
         configuredSdkmanHome = readSensitivePathOrNull { sdkmanHomePathResolver.resolveHome().toString() },
+        additionalSdkmanHomes = listOf(sessionSdkmanHome) + serviceHomes,
     )
+}
+
+internal fun sensitiveExportPathsProvider(sdkmanHomePathResolver: SdkmanHomePathResolver): () -> List<String> {
+    val sessionHome = readSensitivePathOrNull { sdkmanHomePathResolver.resolveHome().toString() }
+    return {
+        defaultSensitiveExportPaths(
+            sdkmanHomePathResolver = sdkmanHomePathResolver,
+            sessionSdkmanHome = sessionHome,
+        )
+    }
+}
 
 private inline fun readSensitivePathOrNull(provider: () -> String?): String? =
     try {

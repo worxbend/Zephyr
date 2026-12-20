@@ -3,6 +3,7 @@ package com.worxbend.zephyr.settings
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.MAX_TOOLCHAIN_PROFILE_NAME_LENGTH
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.domain.installedStateByName
@@ -110,18 +111,55 @@ data class ToolchainProfile(
 enum class ToolchainProfileValidationIssue {
     BlankName,
     ControlCharactersInName,
+    OuterWhitespace,
+    NameTooLong,
     EmptyTargets,
     InvalidCandidateName,
     InvalidVersion,
     DuplicateCandidate,
 }
 
-internal data class ToolchainTargetsValidationResult(
+internal data class ToolchainProfileValidationResult(
     val issue: ToolchainProfileValidationIssue,
     val detail: String,
 )
 
-internal fun List<InstallTarget>.validateToolchainTargets(profileName: String? = null): ToolchainTargetsValidationResult? {
+internal fun validateToolchainProfileName(name: String): ToolchainProfileValidationResult? =
+    when {
+        name.isBlank() -> {
+            ToolchainProfileValidationResult(
+                ToolchainProfileValidationIssue.BlankName,
+                "Profile name must not be blank.",
+            )
+        }
+
+        name.containsControlCharacters() -> {
+            ToolchainProfileValidationResult(
+                ToolchainProfileValidationIssue.ControlCharactersInName,
+                "Profile name cannot contain control characters.",
+            )
+        }
+
+        name != name.trim() -> {
+            ToolchainProfileValidationResult(
+                ToolchainProfileValidationIssue.OuterWhitespace,
+                "Profile name cannot have leading or trailing whitespace.",
+            )
+        }
+
+        name.length > MAX_TOOLCHAIN_PROFILE_NAME_LENGTH -> {
+            ToolchainProfileValidationResult(
+                ToolchainProfileValidationIssue.NameTooLong,
+                "Profile name cannot exceed $MAX_TOOLCHAIN_PROFILE_NAME_LENGTH characters.",
+            )
+        }
+
+        else -> {
+            null
+        }
+    }
+
+internal fun List<InstallTarget>.validateToolchainTargets(profileName: String? = null): ToolchainProfileValidationResult? {
     if (isEmpty()) {
         val detail =
             if (profileName != null) {
@@ -129,18 +167,18 @@ internal fun List<InstallTarget>.validateToolchainTargets(profileName: String? =
             } else {
                 "A toolchain profile must have at least one target."
             }
-        return ToolchainTargetsValidationResult(ToolchainProfileValidationIssue.EmptyTargets, detail)
+        return ToolchainProfileValidationResult(ToolchainProfileValidationIssue.EmptyTargets, detail)
     }
     val seenCandidates = linkedSetOf<String>()
     for (target in this) {
         if (!isValidSdkmanCandidateName(target.candidate)) {
-            return ToolchainTargetsValidationResult(
+            return ToolchainProfileValidationResult(
                 ToolchainProfileValidationIssue.InvalidCandidateName,
                 "Invalid profile candidate name.",
             )
         }
         if (!isValidSdkmanVersion(target.version)) {
-            return ToolchainTargetsValidationResult(
+            return ToolchainProfileValidationResult(
                 ToolchainProfileValidationIssue.InvalidVersion,
                 "Invalid profile version identifier.",
             )
@@ -152,7 +190,7 @@ internal fun List<InstallTarget>.validateToolchainTargets(profileName: String? =
                 } else {
                     "Duplicate candidate '${target.candidate}' in toolchain targets."
                 }
-            return ToolchainTargetsValidationResult(ToolchainProfileValidationIssue.DuplicateCandidate, detail)
+            return ToolchainProfileValidationResult(ToolchainProfileValidationIssue.DuplicateCandidate, detail)
         }
     }
     return null
@@ -161,18 +199,10 @@ internal fun List<InstallTarget>.validateToolchainTargets(profileName: String? =
 internal fun List<InstallTarget>.hasValidUniqueToolchainTargets(): Boolean = validateToolchainTargets() == null
 
 fun ToolchainProfile.validationIssue(): ToolchainProfileValidationIssue? =
-    when {
-        name.isBlank() -> ToolchainProfileValidationIssue.BlankName
-        name.containsControlCharacters() -> ToolchainProfileValidationIssue.ControlCharactersInName
-        else -> targets.validateToolchainTargets(name)?.issue
-    }
+    validateToolchainProfileName(name)?.issue ?: targets.validateToolchainTargets(name)?.issue
 
 fun ToolchainProfile.validationError(): String? =
-    when {
-        name.isBlank() -> "Profile name must not be blank."
-        name.containsControlCharacters() -> "Profile name cannot contain control characters."
-        else -> targets.validateToolchainTargets(name)?.detail
-    }
+    validateToolchainProfileName(name)?.detail ?: targets.validateToolchainTargets(name)?.detail
 
 val ToolchainProfile.isValid: Boolean
     get() = validationIssue() == null
@@ -180,6 +210,8 @@ val ToolchainProfile.isValid: Boolean
 fun sanitizeToolchainProfileName(raw: String): String =
     raw
         .filterNot(Char::isControlCharacter)
+        .trim()
+        .take(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
         .trim()
 
 fun captureActiveDefaultTargets(candidates: List<Candidate>): List<InstallTarget> =

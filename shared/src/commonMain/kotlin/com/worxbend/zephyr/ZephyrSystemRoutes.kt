@@ -21,7 +21,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,23 +52,40 @@ import com.worxbend.zephyr.domain.IntegrityStatus
 import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.UpdateActivationTarget
+import com.worxbend.zephyr.domain.ZEPHYR_VERSION
 import com.worxbend.zephyr.domain.calculateDesiredStateDrift
 import com.worxbend.zephyr.domain.displayNameFor
 import com.worxbend.zephyr.domain.javaProviderName
+import com.worxbend.zephyr.features.childPresenterScope
+import com.worxbend.zephyr.features.launchPresenterWork
 import com.worxbend.zephyr.features.maintenance.batchStatusTone
-import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
+
+internal fun detailRouteFor(
+    candidate: String,
+    kind: CandidateKind?,
+): ZephyrRoute =
+    if (candidate == "java" || kind == CandidateKind.Jdk) {
+        ZephyrRoute.JdkDetail(candidate)
+    } else {
+        ZephyrRoute.SdkDetail(candidate)
+    }
 
 @Composable
 internal fun OverviewScreen(
@@ -218,15 +237,7 @@ internal fun OverviewScreen(
                                 val kind = installed?.kind ?: remote?.kind
                                 ZephyrToolbarButton(
                                     label = label,
-                                    onClick = {
-                                        viewModel.navigate(
-                                            if (candidate == "java" || kind == CandidateKind.Jdk) {
-                                                ZephyrRoute.JdkDetail(candidate)
-                                            } else {
-                                                ZephyrRoute.SdkDetail(candidate)
-                                            },
-                                        )
-                                    },
+                                    onClick = { viewModel.navigate(detailRouteFor(candidate, kind)) },
                                 )
                             }
                         }
@@ -262,13 +273,16 @@ internal fun OverviewScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             sortedFavoriteCandidates.forEach { candidate ->
+                                val installed = candidatesByName[candidate]
+                                val remote = catalogByName[candidate]
                                 val label =
-                                    catalogByName[candidate]?.displayName
-                                        ?: candidatesByName[candidate]?.displayName
+                                    remote?.displayName
+                                        ?: installed?.displayName
                                         ?: displayNameFor(candidate)
+                                val kind = installed?.kind ?: remote?.kind
                                 OverviewFavoriteButton(
                                     label = label,
-                                    onClick = { viewModel.navigate(ZephyrRoute.SdkDetail(candidate)) },
+                                    onClick = { viewModel.navigate(detailRouteFor(candidate, kind)) },
                                 )
                             }
                             sortedFavoriteJdkVendors.forEach { vendor ->
@@ -427,52 +441,98 @@ private fun OverviewSection(
     }
 }
 
-@Stable
-private class ReleaseNotesLaunchController(
-    private val browserLauncher: BrowserLauncher,
-    private val scope: CoroutineScope,
+internal data class ReleaseNotesLaunchState(
+    val openingIds: Set<String> = emptySet(),
+    val statusMessage: String? = null,
+    val statusIsError: Boolean = false,
 ) {
-    var statusMessage by mutableStateOf<String?>(null)
-        private set
-
-    var openingIds by mutableStateOf(emptySet<String>())
-        private set
-
     fun isOpening(id: String): Boolean = id in openingIds
+}
+
+@Stable
+internal class ReleaseNotesLaunchController(
+    private val browserLauncher: BrowserLauncher,
+    parentScope: CoroutineScope,
+    private val launchDispatcher: CoroutineDispatcher? = Dispatchers.Default,
+) {
+    private val scope = childPresenterScope(parentScope)
+    private val mutableState = MutableStateFlow(ReleaseNotesLaunchState())
+    val state: StateFlow<ReleaseNotesLaunchState> = mutableState.asStateFlow()
+
+    val statusMessage: String?
+        get() = state.value.statusMessage
+
+    val openingIds: Set<String>
+        get() = state.value.openingIds
+
+    fun isOpening(id: String): Boolean = state.value.isOpening(id)
 
     fun open(
         update: CandidateUpdate,
         url: String,
     ) {
         val id = "${update.candidate}:${update.targetVersion}"
-        if (id in openingIds || !scope.isActive) return
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            openingIds = openingIds + id
-            try {
-                val opened =
-                    try {
-                        withContext(Dispatchers.Default) {
-                            browserLauncher.openHttpsAsync(url)
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        ZephyrLogger.warn(
-                            "Unable to open release notes for ${update.candidate} ${update.targetVersion}.",
-                            failure,
-                        )
-                        false
+        scope.launchPresenterWork(
+            state = mutableState,
+            failureLog = "Unable to open release notes for ${update.candidate} ${update.targetVersion}.",
+            fallbackMessage = RELEASE_NOTES_LAUNCH_FAILURE_MESSAGE,
+            admit = { current ->
+                if (id in current.openingIds) {
+                    null
+                } else {
+                    current.copy(
+                        openingIds = current.openingIds + id,
+                        statusMessage = if (current.statusIsError) null else current.statusMessage,
+                        statusIsError = if (current.statusIsError) false else current.statusIsError,
+                    )
+                }
+            },
+            onFailure = { current, _ ->
+                if (!scope.isActive) {
+                    current
+                } else {
+                    current.copy(
+                        statusMessage = RELEASE_NOTES_LAUNCH_FAILURE_MESSAGE,
+                        statusIsError = true,
+                    )
+                }
+            },
+            release = { current ->
+                current.copy(openingIds = current.openingIds - id)
+            },
+        ) {
+            val opened =
+                if (launchDispatcher != null) {
+                    withContext(launchDispatcher) {
+                        browserLauncher.openHttpsAsync(url)
                     }
-                statusMessage =
-                    if (opened) {
-                        "Opened upstream release notes for ${update.displayName}."
-                    } else {
-                        "A browser could not be opened for the validated release-notes URL."
-                    }
-            } finally {
-                openingIds = openingIds - id
+                } else {
+                    browserLauncher.openHttpsAsync(url)
+                }
+            currentCoroutineContext().ensureActive()
+            mutableState.update { current ->
+                if (!scope.isActive) {
+                    current
+                } else if (opened) {
+                    current.copy(
+                        statusMessage = "Opened upstream release notes for ${update.displayName}.",
+                        statusIsError = false,
+                    )
+                } else {
+                    current.copy(
+                        statusMessage = RELEASE_NOTES_LAUNCH_FAILURE_MESSAGE,
+                        statusIsError = true,
+                    )
+                }
             }
         }
+    }
+
+    fun close() = scope.cancel()
+
+    private companion object {
+        const val RELEASE_NOTES_LAUNCH_FAILURE_MESSAGE =
+            "A browser could not be opened for the validated release-notes URL."
     }
 }
 
@@ -498,6 +558,8 @@ internal fun UpdateCenterScreen(
         remember(browserLauncher, coroutineScope) {
             ReleaseNotesLaunchController(browserLauncher, coroutineScope)
         }
+    DisposableEffect(releaseNotesController) { onDispose(releaseNotesController::close) }
+    val releaseNotesState by releaseNotesController.state.collectAsState()
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val progressMaxHeight = maxHeight * 0.28f
@@ -520,7 +582,7 @@ internal fun UpdateCenterScreen(
                     enabled = !state.isRefreshing && !state.isCatalogLoading,
                 )
             }
-            releaseNotesController.statusMessage?.let {
+            releaseNotesState.statusMessage?.let {
                 Text(
                     it,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -710,20 +772,12 @@ internal fun UpdateCenterScreen(
                                     ) {
                                         ZephyrToolbarButton(
                                             label = "Inspect",
-                                            onClick = {
-                                                viewModel.navigate(
-                                                    if (update.kind == CandidateKind.Jdk) {
-                                                        ZephyrRoute.JdkDetail(update.candidate)
-                                                    } else {
-                                                        ZephyrRoute.SdkDetail(update.candidate)
-                                                    },
-                                                )
-                                            },
+                                            onClick = { viewModel.navigate(detailRouteFor(update.candidate, update.kind)) },
                                         )
                                         releaseNotesUrl(update.candidate, update.targetVersion)?.let { url ->
                                             ZephyrToolbarButton(
                                                 label = "Release notes",
-                                                enabled = !releaseNotesController.isOpening(id),
+                                                enabled = !releaseNotesState.isOpening(id),
                                                 onClick = { releaseNotesController.open(update, url) },
                                             )
                                         }
@@ -827,7 +881,7 @@ internal fun DiagnosticsScreen(
         item(key = "diagnostics-metadata", contentType = "diagnostics-panel") {
             ZephyrPanel(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(metrics.panelPadding), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    PanelHeading("Remote metadata", "Catalog and updater state")
+                    PanelHeading("Remote metadata", "SDKMAN API v2 catalog and verification state")
                     DiagnosticRow("Catalog packages", state.catalog.size.toString(), state.catalog.isNotEmpty())
                     DiagnosticRow(
                         "Metadata",
@@ -835,7 +889,7 @@ internal fun DiagnosticsScreen(
                         state.sdkmanStatus.metadataStatus !is CandidateMetadataStatus.Failed,
                     )
                     DiagnosticRow(
-                        "SDKMAN update",
+                        "SDKMAN verification & sync",
                         selfUpdateShortLabel(state.sdkmanStatus.selfUpdateStatus),
                         state.sdkmanStatus.selfUpdateStatus !is SdkmanSelfUpdateStatus.Failed,
                     )
@@ -934,7 +988,7 @@ internal fun AboutScreen(state: ZephyrUiState.Ready) {
                 CandidateIcon(CandidateKind.Jdk)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text("Zephyr", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
-                    Text("Version 1.2.4", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Version $ZEPHYR_VERSION", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("Kotlin Multiplatform + Compose Desktop for Linux", style = MaterialTheme.typography.bodyMedium)
                 }
             }

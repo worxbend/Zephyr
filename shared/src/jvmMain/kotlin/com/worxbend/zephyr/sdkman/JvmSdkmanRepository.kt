@@ -114,12 +114,12 @@ class JvmSdkmanRepository internal constructor(
 
                         else -> {
                             val unsafeOptional =
-                                listOf("etc", "var", "tmp", "bin", "src").firstOrNull { child ->
-                                    val meta = fileSystem.metadataOrNull(home / child)
+                                SDKMAN_OPTIONAL_CORE_DIRS.firstOrNull { child ->
+                                    val meta = fileSystem.metadataOrNull(home.resolveRelativeSegments(child))
                                     meta != null && (meta.symlinkTarget != null || !meta.isDirectory)
                                 }
                             if (unsafeOptional != null) {
-                                "Unsafe SDKMAN $unsafeOptional directory at ${home / unsafeOptional}."
+                                "Unsafe SDKMAN $unsafeOptional directory at ${home.resolveRelativeSegments(unsafeOptional)}."
                             } else {
                                 val initMeta = fileSystem.metadataOrNull(home / "bin" / "sdkman-init.sh")
                                 if (initMeta != null && (initMeta.symlinkTarget != null || !initMeta.isRegularFile)) {
@@ -358,11 +358,13 @@ class JvmSdkmanRepository internal constructor(
 
     override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
         withContext(ioDispatcher) {
+            val context = currentCoroutineContext()
             storageAndIntegrity.estimateDiskImpact(
                 sdkmanHome = resolvedEnvironment().home,
                 transaction = transaction,
                 installedVersionsFor = ::installedVersionsFor,
                 versionPathState = ::versionPathState,
+                checkActive = context::ensureActive,
             )
         }
 
@@ -710,7 +712,27 @@ class JvmSdkmanRepository internal constructor(
                 val homeNio = requireHomeNio(env.home)
                 withContext(ioDispatcher) {
                     sweepAbandonedArtifactsBestEffort(homeNio)
-                    filesystemManager.uninstallVersion(homeNio, candidate, version, removeCurrentIfPointingToVersion = false)
+                }
+                when (
+                    val attempt =
+                        stageUninstallIfUnprotected(
+                            homeNio = homeNio,
+                            candidate = candidate,
+                            version = version,
+                            actionGerund = "uninstalling",
+                        )
+                ) {
+                    is StagedUninstallAttempt.Blocked -> {
+                        return@withLock attempt.outcome
+                    }
+
+                    is StagedUninstallAttempt.Staged -> {
+                        attempt.stagedDir?.let { stagedDir ->
+                            withContext(ioDispatcher) {
+                                filesystemManager.deleteDirectoryNoFollow(stagedDir)
+                            }
+                        }
+                    }
                 }
                 when (withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }) {
                     PathPostcondition.Satisfied -> CommandOutcome(true, "Uninstalled $version.")
@@ -752,9 +774,10 @@ class JvmSdkmanRepository internal constructor(
 
                 PathPostcondition.Satisfied -> {}
             }
-            when (val currentDefault = withContext(ioDispatcher) { defaultVersionLookup(env.home, candidate) }) {
+            val priorDefault = withContext(ioDispatcher) { defaultVersionLookup(env.home, candidate) }
+            when (priorDefault) {
                 is DefaultVersionLookup.Resolved -> {
-                    if (currentDefault.version == version) {
+                    if (priorDefault.version == version) {
                         return@withLock alreadySatisfied("$version is already the default.")
                     }
                 }
@@ -782,7 +805,17 @@ class JvmSdkmanRepository internal constructor(
                 throw cancelled
             } catch (exception: IOException) {
                 ZephyrLogger.warn("Unable to set default $candidate $version.", exception)
-                CommandOutcome(false, redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to set default to $version." })
+                val (postcondition, afterDefault) =
+                    withContext(ioDispatcher) {
+                        defaultPostcondition(env.home, candidate, version) to defaultVersionLookup(env.home, candidate)
+                    }
+                if (postcondition == PathPostcondition.Unsatisfied && afterDefault == priorDefault) {
+                    CommandOutcome(false, redactErrorOutput(exception.message.orEmpty()).ifBlank { "Unable to set default to $version." })
+                } else {
+                    indeterminate(
+                        "Default update encountered an I/O error and the resulting default state for $candidate could not be confirmed.",
+                    )
+                }
             }
         }
     }
@@ -868,27 +901,6 @@ class JvmSdkmanRepository internal constructor(
                     sweepAbandonedArtifactsBestEffort(homeNio)
                 }
                 eligible.forEach { version ->
-                    val currentProtected =
-                        try {
-                            protectedVersions()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (exception: Exception) {
-                            ZephyrLogger.warn(
-                                "Unable to re-verify protected SDKMAN versions before cleaning $candidate $version.",
-                                exception,
-                            )
-                            outcomes +=
-                                failedPreDispatchOutcome(
-                                    "Unable to verify protected versions before cleaning $version",
-                                    exception,
-                                )
-                            return@forEach
-                        }
-                    if (ProtectedVersion(candidate, version) in currentProtected) {
-                        outcomes += CommandOutcome(false, "Unpin $version before cleaning it.")
-                        return@forEach
-                    }
                     val target = versionPath(env.home, candidate, version)
                     when (withContext(ioDispatcher) { versionPathState(env.home, target) }) {
                         PathPostcondition.Unsatisfied -> {
@@ -905,13 +917,31 @@ class JvmSdkmanRepository internal constructor(
                     }
                     outcomes +=
                         try {
-                            withContext(ioDispatcher) {
-                                filesystemManager.uninstallVersion(homeNio, candidate, version, removeCurrentIfPointingToVersion = false)
-                            }
-                            when (withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }) {
-                                PathPostcondition.Satisfied -> CommandOutcome(true, "Cleaned $version.")
-                                PathPostcondition.Unsatisfied -> CommandOutcome(false, "$version is still installed after cleanup.")
-                                PathPostcondition.Indeterminate -> indeterminate("Could not verify whether $version was removed.")
+                            when (
+                                val attempt =
+                                    stageUninstallIfUnprotected(
+                                        homeNio = homeNio,
+                                        candidate = candidate,
+                                        version = version,
+                                        actionGerund = "cleaning",
+                                    )
+                            ) {
+                                is StagedUninstallAttempt.Blocked -> {
+                                    attempt.outcome
+                                }
+
+                                is StagedUninstallAttempt.Staged -> {
+                                    attempt.stagedDir?.let { stagedDir ->
+                                        withContext(ioDispatcher) {
+                                            filesystemManager.deleteDirectoryNoFollow(stagedDir)
+                                        }
+                                    }
+                                    when (withContext(ioDispatcher) { versionPathState(env.home, target).inverted() }) {
+                                        PathPostcondition.Satisfied -> CommandOutcome(true, "Cleaned $version.")
+                                        PathPostcondition.Unsatisfied -> CommandOutcome(false, "$version is still installed after cleanup.")
+                                        PathPostcondition.Indeterminate -> indeterminate("Could not verify whether $version was removed.")
+                                    }
+                                }
                             }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -1062,6 +1092,47 @@ class JvmSdkmanRepository internal constructor(
     private fun requireHomeNio(home: Path): NioPath =
         parseNioPathOrNull(home.toString())
             ?: throw IOException("Invalid SDKMAN home path.")
+
+    private suspend fun stageUninstallIfUnprotected(
+        homeNio: NioPath,
+        candidate: String,
+        version: String,
+        actionGerund: String,
+    ): StagedUninstallAttempt =
+        protectedVersionsMutex.withLock {
+            val currentProtected =
+                try {
+                    withContext(ioDispatcher) { protectedVersionStore.load() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (exception: Exception) {
+                    ZephyrLogger.warn(
+                        "Unable to re-verify protected SDKMAN versions before $actionGerund $candidate $version.",
+                        exception,
+                    )
+                    return@withLock StagedUninstallAttempt.Blocked(
+                        failedPreDispatchOutcome(
+                            "Unable to verify protected versions before $actionGerund $version",
+                            exception,
+                        ),
+                    )
+                }
+            if (ProtectedVersion(candidate, version) in currentProtected) {
+                return@withLock StagedUninstallAttempt.Blocked(
+                    CommandOutcome(false, "Unpin $version before $actionGerund it."),
+                )
+            }
+            val stagedDir =
+                withContext(ioDispatcher) {
+                    filesystemManager.stageUninstallVersion(
+                        sdkmanHome = homeNio,
+                        candidate = candidate,
+                        version = version,
+                        removeCurrentIfPointingToVersion = false,
+                    )
+                }
+            StagedUninstallAttempt.Staged(stagedDir)
+        }
 
     private fun sweepAbandonedArtifactsBestEffort(homeNio: NioPath) {
         try {
@@ -1430,6 +1501,16 @@ class JvmSdkmanRepository internal constructor(
     private fun alreadySatisfied(message: String): CommandOutcome = CommandOutcome(true, message, CommandOutcomeStatus.AlreadySatisfied)
 
     private fun indeterminate(message: String): CommandOutcome = CommandOutcome(false, message, CommandOutcomeStatus.Indeterminate)
+
+    private sealed interface StagedUninstallAttempt {
+        data class Staged(
+            val stagedDir: NioPath?,
+        ) : StagedUninstallAttempt
+
+        data class Blocked(
+            val outcome: CommandOutcome,
+        ) : StagedUninstallAttempt
+    }
 
     private data class ResolvedSdkmanEnvironment(
         val configuredHome: Path,

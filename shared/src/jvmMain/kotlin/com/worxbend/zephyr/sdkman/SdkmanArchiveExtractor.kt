@@ -15,6 +15,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermission
+import java.util.zip.CRC32
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipFile
 
@@ -284,6 +285,9 @@ internal class SdkmanArchiveExtractor(
                                         input = entryStream,
                                         maxLength = limits.maxSymlinkTargetLength,
                                         remainingByteLimit = limits.maxUncompressedBytes - totalBytes,
+                                        expectedCrc = entry.crc,
+                                        expectedSize = entry.size,
+                                        entryName = entry.name,
                                     )
                                 }
                             totalBytes += linkTarget.byteCount
@@ -308,7 +312,14 @@ internal class SdkmanArchiveExtractor(
                             }
                             val written =
                                 zipFile.getInputStream(entry).use { entryStream ->
-                                    copyBounded(entryStream, target, limits.maxUncompressedBytes - totalBytes)
+                                    copyBounded(
+                                        input = entryStream,
+                                        target = target,
+                                        remainingLimit = limits.maxUncompressedBytes - totalBytes,
+                                        expectedCrc = entry.crc,
+                                        expectedSize = entry.size,
+                                        entryName = entry.name,
+                                    )
                                 }
                             totalBytes += written
                             applyPosixPermissions(target, unixMode, isDirectory = false, relativePath = entry.name)
@@ -339,6 +350,7 @@ internal class SdkmanArchiveExtractor(
     ): ExtractionSummary {
         var entries = 0
         var totalHeaders = 0
+        var consecutiveMetaHeaders = 0
         var totalBytes = 0L
         val maxTotalHeaders = minOf(limits.maxEntries.toLong() * MAX_TAR_HEADERS_PER_ENTRY, Int.MAX_VALUE.toLong()).toInt()
         val globalPax = linkedMapOf<String, ByteArray>()
@@ -362,7 +374,12 @@ internal class SdkmanArchiveExtractor(
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val readStatus = readTarBlockOrEof(gzip, header)
-                        if (readStatus == TarBlockStatus.Eof || isZeroBlock(header)) {
+                        if (readStatus == TarBlockStatus.Eof) {
+                            break
+                        }
+                        if (isZeroBlock(header)) {
+                            chargeDecompressedBytes(TAR_BLOCK_SIZE.toLong())
+                            drainRemainingGzip(gzip, ::chargeDecompressedBytes)
                             break
                         }
                         totalHeaders += 1
@@ -381,6 +398,13 @@ internal class SdkmanArchiveExtractor(
                         // Metadata headers always use rawSize from their own header, never PAX size.
                         when (typeFlag) {
                             'L', 'K', 'x', 'g' -> {
+                                consecutiveMetaHeaders += 1
+                                if (consecutiveMetaHeaders > MAX_CONSECUTIVE_TAR_META_HEADERS) {
+                                    throw SdkmanArchiveException(
+                                        "Archive exceeded maximum consecutive TAR metadata header limit " +
+                                            "($MAX_CONSECUTIVE_TAR_META_HEADERS).",
+                                    )
+                                }
                                 val metaPadding = tarPaddingFor(rawSize)
                                 chargeDecompressedBytes(rawSize)
                                 chargeDecompressedBytes(metaPadding)
@@ -398,7 +422,7 @@ internal class SdkmanArchiveExtractor(
                                     'x' -> {
                                         val parsed = parsePaxHeaders(payload)
                                         val targetMap = nextPax ?: linkedMapOf<String, ByteArray?>().also { nextPax = it }
-                                        targetMap.putAll(parsed)
+                                        applyNextPaxHeaders(targetMap, parsed)
                                     }
 
                                     'g' -> {
@@ -408,6 +432,7 @@ internal class SdkmanArchiveExtractor(
                                 continue
                             }
                         }
+                        consecutiveMetaHeaders = 0
 
                         val paxMerged =
                             if (globalPax.isEmpty() && nextPax == null) {
@@ -476,9 +501,15 @@ internal class SdkmanArchiveExtractor(
                         if (rawName.isEmpty()) {
                             throw SdkmanArchiveException("TAR entry has an empty name.")
                         }
+                        val isDirectory =
+                            typeFlag == '5' ||
+                                (
+                                    (typeFlag == '0' || typeFlag == '\u0000') && rawName.replace('\\', '/').endsWith("/") &&
+                                        effectiveSize == 0L
+                                )
                         val target = resolveSafeEntryPath(canonicalDest, rawName)
                         if (target == canonicalDest) {
-                            if (typeFlag == '5') {
+                            if (isDirectory) {
                                 skipExactBytes(gzip, effectiveSize)
                                 skipExactBytes(gzip, entryPadding)
                                 continue
@@ -491,8 +522,8 @@ internal class SdkmanArchiveExtractor(
                             throw SdkmanArchiveException("Archive exceeded maximum entry limit (${limits.maxEntries}).")
                         }
 
-                        when (typeFlag) {
-                            '5' -> {
+                        when {
+                            isDirectory -> {
                                 ensureSafeParentDirectories(canonicalDest, target)
                                 if (Files.isSymbolicLink(target) ||
                                     (
@@ -507,12 +538,12 @@ internal class SdkmanArchiveExtractor(
                                 skipExactBytes(gzip, effectiveSize)
                             }
 
-                            '2' -> {
+                            typeFlag == '2' -> {
                                 createSafeInternalSymlink(canonicalDest, target, rawLink)
                                 skipExactBytes(gzip, effectiveSize)
                             }
 
-                            '1' -> {
+                            typeFlag == '1' -> {
                                 if (rawLink.isEmpty()) {
                                     throw SdkmanArchiveException("TAR hardlink target is empty: $rawName")
                                 }
@@ -531,6 +562,9 @@ internal class SdkmanArchiveExtractor(
                                     throw SdkmanArchiveException("TAR hardlink target escaped extraction root: $rawName -> $rawLink")
                                 }
                                 ensureSafeParentDirectories(canonicalDest, target.parent)
+                                if (target == realLinkTarget) {
+                                    throw SdkmanArchiveException("TAR hardlink entry cannot link to itself: $rawName")
+                                }
                                 if (Files.isSymbolicLink(target) || Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
                                     throw SdkmanArchiveException("TAR hardlink entry collides with symlink or directory: $rawName")
                                 }
@@ -539,7 +573,7 @@ internal class SdkmanArchiveExtractor(
                                 skipExactBytes(gzip, effectiveSize)
                             }
 
-                            '0', '\u0000', '7' -> {
+                            typeFlag == '0' || typeFlag == '\u0000' || typeFlag == '7' -> {
                                 ensureSafeParentDirectories(canonicalDest, target.parent)
                                 if (Files.isSymbolicLink(target) || Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
                                     throw SdkmanArchiveException("TAR file entry collides with symlink or directory: $rawName")
@@ -662,12 +696,16 @@ internal class SdkmanArchiveExtractor(
         input: InputStream,
         target: Path,
         remainingLimit: Long,
+        expectedCrc: Long = -1L,
+        expectedSize: Long = -1L,
+        entryName: String = target.fileName?.toString().orEmpty(),
     ): Long {
         if (remainingLimit < 0L) {
             throw SdkmanArchiveException(
                 "Archive exceeded maximum uncompressed size limit (${limits.maxUncompressedBytes} bytes).",
             )
         }
+        val crc = CRC32()
         var written = 0L
         Files
             .newOutputStream(
@@ -687,9 +725,16 @@ internal class SdkmanArchiveExtractor(
                             "Archive exceeded maximum uncompressed size limit (${limits.maxUncompressedBytes} bytes).",
                         )
                     }
+                    crc.update(buffer, 0, read)
                     out.write(buffer, 0, read)
                 }
             }
+        try {
+            verifyZipEntryIntegrity(entryName, written, crc.value, expectedSize, expectedCrc)
+        } catch (exception: SdkmanArchiveException) {
+            runCatching { Files.deleteIfExists(target) }
+            throw exception
+        }
         return written
     }
 
@@ -725,8 +770,12 @@ internal class SdkmanArchiveExtractor(
         input: InputStream,
         maxLength: Int,
         remainingByteLimit: Long,
+        expectedCrc: Long = -1L,
+        expectedSize: Long = -1L,
+        entryName: String = "",
     ): SymlinkTargetRead {
         val output = ByteArrayOutputStream()
+        val crc = CRC32()
         val buffer = ByteArray(512)
         var total = 0L
         while (true) {
@@ -742,9 +791,43 @@ internal class SdkmanArchiveExtractor(
                     "Archive exceeded maximum uncompressed size limit (${limits.maxUncompressedBytes} bytes).",
                 )
             }
+            crc.update(buffer, 0, read)
             output.write(buffer, 0, read)
         }
+        verifyZipEntryIntegrity(entryName, total, crc.value, expectedSize, expectedCrc)
         return SymlinkTargetRead(value = output.toString(StandardCharsets.UTF_8), byteCount = total)
+    }
+
+    private fun verifyZipEntryIntegrity(
+        entryName: String,
+        bytesRead: Long,
+        actualCrc: Long,
+        expectedSize: Long,
+        expectedCrc: Long,
+    ) {
+        if (expectedSize >= 0L && bytesRead != expectedSize) {
+            throw SdkmanArchiveException(
+                "ZIP entry size mismatch for '$entryName': expected $expectedSize bytes, read $bytesRead.",
+            )
+        }
+        if (expectedCrc >= 0L && actualCrc != expectedCrc) {
+            throw SdkmanArchiveException(
+                "ZIP entry CRC32 mismatch for '$entryName': expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)}.",
+            )
+        }
+    }
+
+    private suspend fun drainRemainingGzip(
+        input: InputStream,
+        chargeDecompressedBytes: (Long) -> Unit,
+    ) {
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val read = input.read(buffer)
+            if (read < 0) break
+            chargeDecompressedBytes(read.toLong())
+        }
     }
 
     private fun applyPosixPermissions(
@@ -894,6 +977,7 @@ internal class SdkmanArchiveExtractor(
                 val cdLimit = cdBytes.size
 
                 val entries = ArrayList<ZipCentralDirEntry>(cdLocator.totalEntries.toInt())
+                val lfhHeaderBuf = ByteBuffer.allocate(ZIP_LFH_FIXED_SIZE).order(ByteOrder.LITTLE_ENDIAN)
                 var pos = 0
                 while (pos < cdLimit) {
                     if (pos + ZIP_CEN_FIXED_SIZE > cdLimit) {
@@ -904,15 +988,38 @@ internal class SdkmanArchiveExtractor(
                     }
                     val versionMadeBy = cdBuf.getShort(pos + 4).toInt() and 0xFFFF
                     val hostOs = versionMadeBy ushr 8
+                    val compressedSize32 = cdBuf.getInt(pos + 20).toLong() and 0xFFFFFFFFL
+                    val uncompressedSize32 = cdBuf.getInt(pos + 24).toLong() and 0xFFFFFFFFL
                     val nameLen = cdBuf.getShort(pos + 28).toInt() and 0xFFFF
                     val extraLen = cdBuf.getShort(pos + 30).toInt() and 0xFFFF
                     val commentLen = cdBuf.getShort(pos + 32).toInt() and 0xFFFF
                     val externalAttr = cdBuf.getInt(pos + 38)
+                    val localHeaderOffset32 = cdBuf.getInt(pos + 42).toLong() and 0xFFFFFFFFL
                     val entryEnd = pos + ZIP_CEN_FIXED_SIZE + nameLen + extraLen + commentLen
                     if (entryEnd > cdLimit) {
                         throw SdkmanArchiveException("Truncated ZIP Central Directory entry payload.")
                     }
-                    val name = String(cdBytes, pos + ZIP_CEN_FIXED_SIZE, nameLen, StandardCharsets.UTF_8)
+                    val nameOffset = pos + ZIP_CEN_FIXED_SIZE
+                    val name = String(cdBytes, nameOffset, nameLen, StandardCharsets.UTF_8)
+                    val localHeaderOffset =
+                        resolveZipLocalHeaderOffset(
+                            cdBuf = cdBuf,
+                            extraStart = nameOffset + nameLen,
+                            extraLen = extraLen,
+                            uncompressedSize32 = uncompressedSize32,
+                            compressedSize32 = compressedSize32,
+                            localHeaderOffset32 = localHeaderOffset32,
+                        )
+                    verifyZipLocalHeaderFilename(
+                        channel = channel,
+                        fileSize = fileSize,
+                        lfhHeaderBuf = lfhHeaderBuf,
+                        localHeaderOffset = localHeaderOffset,
+                        cdBytes = cdBytes,
+                        cdNameOffset = nameOffset,
+                        cdNameLen = nameLen,
+                        entryName = name,
+                    )
                     val unixMode =
                         if (hostOs == ZIP_HOST_UNIX || hostOs == ZIP_HOST_OSX) {
                             val mode = (externalAttr ushr 16) and 0xFFFF
@@ -1007,6 +1114,77 @@ internal class SdkmanArchiveExtractor(
             cdSize = cdSize32,
             cdOffset = cdOffset32,
         )
+    }
+
+    private fun resolveZipLocalHeaderOffset(
+        cdBuf: ByteBuffer,
+        extraStart: Int,
+        extraLen: Int,
+        uncompressedSize32: Long,
+        compressedSize32: Long,
+        localHeaderOffset32: Long,
+    ): Long {
+        if (localHeaderOffset32 != 0xFFFFFFFFL) {
+            return localHeaderOffset32
+        }
+        val extraEnd = extraStart + extraLen
+        var cursor = extraStart
+        while (cursor + 4 <= extraEnd) {
+            val headerId = cdBuf.getShort(cursor).toInt() and 0xFFFF
+            val dataSize = cdBuf.getShort(cursor + 2).toInt() and 0xFFFF
+            val dataStart = cursor + 4
+            if (dataStart + dataSize > extraEnd) {
+                throw SdkmanArchiveException("Truncated ZIP extra field while resolving ZIP64 local header offset.")
+            }
+            if (headerId == ZIP64_EXTRA_FIELD_ID) {
+                var offsetPos = dataStart
+                if (uncompressedSize32 == 0xFFFFFFFFL) offsetPos += 8
+                if (compressedSize32 == 0xFFFFFFFFL) offsetPos += 8
+                if (offsetPos + 8 > dataStart + dataSize) {
+                    throw SdkmanArchiveException("Truncated ZIP64 extra field for local header offset.")
+                }
+                return cdBuf.getLong(offsetPos)
+            }
+            cursor = dataStart + dataSize
+        }
+        throw SdkmanArchiveException("Missing ZIP64 extra field for local header offset.")
+    }
+
+    private fun verifyZipLocalHeaderFilename(
+        channel: FileChannel,
+        fileSize: Long,
+        lfhHeaderBuf: ByteBuffer,
+        localHeaderOffset: Long,
+        cdBytes: ByteArray,
+        cdNameOffset: Int,
+        cdNameLen: Int,
+        entryName: String,
+    ) {
+        if (localHeaderOffset < 0L || localHeaderOffset > fileSize - ZIP_LFH_FIXED_SIZE) {
+            throw SdkmanArchiveException("Corrupt ZIP Local File Header offset for '$entryName'.")
+        }
+        lfhHeaderBuf.clear()
+        readFully(channel, lfhHeaderBuf, localHeaderOffset)
+        if (lfhHeaderBuf.getInt(0) != ZIP_LFH_SIGNATURE) {
+            throw SdkmanArchiveException("Invalid ZIP Local File Header signature for '$entryName'.")
+        }
+        val lfhNameLen = lfhHeaderBuf.getShort(26).toInt() and 0xFFFF
+        if (lfhNameLen != cdNameLen) {
+            throw SdkmanArchiveException("ZIP Local File Header filename does not match Central Directory for '$entryName'.")
+        }
+        val lfhNameOffset = localHeaderOffset + ZIP_LFH_FIXED_SIZE
+        if (lfhNameOffset > fileSize - lfhNameLen) {
+            throw SdkmanArchiveException("Truncated ZIP Local File Header filename for '$entryName'.")
+        }
+        if (lfhNameLen == 0) return
+        val lfhNameBuf = ByteBuffer.allocate(lfhNameLen)
+        readFully(channel, lfhNameBuf, lfhNameOffset)
+        val lfhNameBytes = lfhNameBuf.array()
+        for (i in 0 until lfhNameLen) {
+            if (lfhNameBytes[i] != cdBytes[cdNameOffset + i]) {
+                throw SdkmanArchiveException("ZIP Local File Header filename does not match Central Directory for '$entryName'.")
+            }
+        }
     }
 
     private suspend fun readTarBlockOrEof(
@@ -1156,12 +1334,19 @@ internal class SdkmanArchiveExtractor(
     /**
      * Parses POSIX PAX records directly from raw [bytes] without UTF-8 String round-tripping so
      * binary values (such as `LIBARCHIVE.xattr.*` or `SCHILY.xattr.*`) never corrupt record byte
-     * offsets. Empty values (`key=\n`) are represented as `null` deletion entries.
+     * offsets. Validates framing and total key/byte budgets across all records, then retains only
+     * supported keys (`path`, `linkpath`, `size`) and their `null` deletion markers (`key=\n`).
      */
     private fun parsePaxHeaders(bytes: ByteArray): Map<String, ByteArray?> {
         val result = linkedMapOf<String, ByteArray?>()
         var pos = 0
+        var recordCount = 0
+        var totalRecordBytes = 0L
         while (pos < bytes.size) {
+            recordCount += 1
+            if (recordCount > MAX_PAX_KEYS) {
+                throw SdkmanArchiveException("TAR PAX headers exceeded maximum key limit ($MAX_PAX_KEYS).")
+            }
             val space = bytes.indexOfByte(' '.code.toByte(), pos, bytes.size)
             if (space <= pos) {
                 throw SdkmanArchiveException("Malformed PAX header record: missing length delimiter.")
@@ -1188,15 +1373,30 @@ internal class SdkmanArchiveExtractor(
             }
             val key = String(bytes, bodyStart, eq - bodyStart, StandardCharsets.UTF_8)
             val valueStart = eq + 1
-            result[key] =
-                if (valueStart == bodyEnd) {
-                    null
-                } else {
-                    bytes.copyOfRange(valueStart, bodyEnd)
-                }
+            val valueLen = (bodyEnd - valueStart).toLong()
+            totalRecordBytes += (eq - bodyStart).toLong() + valueLen
+            if (totalRecordBytes > MAX_PAX_BYTES) {
+                throw SdkmanArchiveException("TAR PAX headers exceeded maximum size limit ($MAX_PAX_BYTES bytes).")
+            }
+            if (key in SUPPORTED_PAX_KEYS) {
+                result[key] =
+                    if (valueStart == bodyEnd) {
+                        null
+                    } else {
+                        bytes.copyOfRange(valueStart, bodyEnd)
+                    }
+            }
             pos = recordEnd
         }
         return result
+    }
+
+    private fun applyNextPaxHeaders(
+        nextPax: MutableMap<String, ByteArray?>,
+        updates: Map<String, ByteArray?>,
+    ) {
+        nextPax.putAll(updates)
+        enforcePaxBudget(nextPax, scope = "per-entry")
     }
 
     private fun applyGlobalPaxHeaders(
@@ -1210,14 +1410,21 @@ internal class SdkmanArchiveExtractor(
                 globalPax[key] = value
             }
         }
-        if (globalPax.size > MAX_GLOBAL_PAX_KEYS) {
-            throw SdkmanArchiveException("TAR global PAX headers exceeded maximum key limit ($MAX_GLOBAL_PAX_KEYS).")
+        enforcePaxBudget(globalPax, scope = "global")
+    }
+
+    private fun enforcePaxBudget(
+        pax: Map<String, ByteArray?>,
+        scope: String,
+    ) {
+        if (pax.size > MAX_PAX_KEYS) {
+            throw SdkmanArchiveException("TAR $scope PAX headers exceeded maximum key limit ($MAX_PAX_KEYS).")
         }
-        var totalGlobalBytes = 0L
-        for ((key, value) in globalPax) {
-            totalGlobalBytes += key.toByteArray(StandardCharsets.UTF_8).size.toLong() + value.size.toLong()
-            if (totalGlobalBytes > MAX_GLOBAL_PAX_BYTES) {
-                throw SdkmanArchiveException("TAR global PAX headers exceeded maximum size limit ($MAX_GLOBAL_PAX_BYTES bytes).")
+        var totalPaxBytes = 0L
+        for ((key, value) in pax) {
+            totalPaxBytes += key.toByteArray(StandardCharsets.UTF_8).size.toLong() + (value?.size?.toLong() ?: 0L)
+            if (totalPaxBytes > MAX_PAX_BYTES) {
+                throw SdkmanArchiveException("TAR $scope PAX headers exceeded maximum size limit ($MAX_PAX_BYTES bytes).")
             }
         }
     }
@@ -1279,8 +1486,10 @@ internal class SdkmanArchiveExtractor(
         const val TAR_BLOCK_SIZE = 512
         const val MAX_TAR_META_BYTES = 1024L * 1024L
         const val MAX_TAR_HEADERS_PER_ENTRY = 4L
-        const val MAX_GLOBAL_PAX_KEYS = 256
-        const val MAX_GLOBAL_PAX_BYTES = 64L * 1024L
+        const val MAX_CONSECUTIVE_TAR_META_HEADERS = 16
+        const val MAX_PAX_KEYS = 256
+        const val MAX_PAX_BYTES = 64L * 1024L
+        val SUPPORTED_PAX_KEYS = setOf("path", "linkpath", "size")
         const val ZIP_EOCD_MIN_SIZE = 22
         const val ZIP_EOCD_MAX_SEARCH = 65535 + ZIP_EOCD_MIN_SIZE
         const val ZIP64_LOCATOR_SIGNATURE = 0x07064B50
@@ -1289,6 +1498,9 @@ internal class SdkmanArchiveExtractor(
         const val ZIP64_EOCD_MIN_SIZE = 56
         const val ZIP64_EOCD_MIN_RECORD_SIZE = 44L
         const val ZIP64_EOCD_HEADER_PREFIX_SIZE = 12L
+        const val ZIP64_EXTRA_FIELD_ID = 0x0001
+        const val ZIP_LFH_SIGNATURE = 0x04034B50
+        const val ZIP_LFH_FIXED_SIZE = 30
         const val ZIP_CEN_SIGNATURE = 0x02014B50
         const val ZIP_CEN_FIXED_SIZE = 46
         const val ZIP_HOST_UNIX = 3

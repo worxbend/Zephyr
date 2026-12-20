@@ -15,9 +15,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.Authenticator
+import java.net.ConnectException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
@@ -1084,11 +1088,17 @@ class JdkHttpSdkmanApiClientTest {
                         }
                     }
                 }) { baseUrl ->
+                    val firstMetadataChunkRead = CountDownLatch(1)
+                    val metadataReaderThread = AtomicReference<Thread?>(null)
                     val client =
                         JdkHttpSdkmanApiClient(
                             candidatesApiBase = "$baseUrl/2",
                             brokerApiBase = "$baseUrl/2/broker",
                             ioDispatcher = singleThreadIo,
+                            onStreamReadProgress = {
+                                metadataReaderThread.compareAndSet(null, Thread.currentThread())
+                                firstMetadataChunkRead.countDown()
+                            },
                         )
 
                     // 1. Stalled metadata readBoundedStream cancels cleanly on a 1-thread dispatcher.
@@ -1097,7 +1107,16 @@ class JdkHttpSdkmanApiClientTest {
                             client.fetchCandidateIds(SdkmanConfig.Default, 15.seconds)
                         }
                     assertTrue(metadataChunkSent.await(5, TimeUnit.SECONDS), "Metadata server did not send initial chunk")
-                    delay(50)
+                    assertTrue(
+                        firstMetadataChunkRead.await(5, TimeUnit.SECONDS),
+                        "readBoundedStream did not read initial chunk",
+                    )
+                    val readerThread = requireNotNull(metadataReaderThread.get())
+                    withTimeout(3.seconds) {
+                        while (readerThread.state != Thread.State.WAITING && readerThread.state != Thread.State.TIMED_WAITING) {
+                            yield()
+                        }
+                    }
                     metaJob.cancel(CancellationException("cancel metadata read"))
                     withTimeout(3.seconds) {
                         assertFailsWith<CancellationException> { metaJob.await() }
@@ -1362,6 +1381,778 @@ class JdkHttpSdkmanApiClientTest {
                 tmpDir.toFile().deleteRecursively()
             }
         }
+
+    @Test
+    fun skipsReadingStalledTruncatedAndOversizedErrorBodiesFor407And404Responses() =
+        runBlocking {
+            val releaseStalled = CountDownLatch(1)
+            val serverSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+            val executor = Executors.newCachedThreadPool()
+            val running = CompletableDeferred<Unit>()
+            executor.execute {
+                running.complete(Unit)
+                while (!serverSocket.isClosed) {
+                    val socket =
+                        try {
+                            serverSocket.accept()
+                        } catch (_: Exception) {
+                            break
+                        }
+                    executor.execute {
+                        socket.use { conn ->
+                            val requestLine = readHttpRequestLineAndHeaders(conn.getInputStream())
+                            val path = requestLine.split(' ').getOrNull(1).orEmpty()
+                            val out = conn.getOutputStream()
+                            when (path) {
+                                "/stalled407/2/healthcheck" -> {
+                                    val headers =
+                                        "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                                            "Content-Length: 50000\r\n\r\n"
+                                    out.write(headers.toByteArray(StandardCharsets.UTF_8))
+                                    out.flush()
+                                    runCatching { releaseStalled.await(10, TimeUnit.SECONDS) }
+                                }
+
+                                "/truncated407/2/healthcheck" -> {
+                                    val headers =
+                                        "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                                            "Content-Length: 50000\r\n" +
+                                            "Connection: close\r\n\r\n" +
+                                            "partial"
+                                    out.write(headers.toByteArray(StandardCharsets.UTF_8))
+                                    out.flush()
+                                }
+
+                                "/stalled404/2/candidates/default/java" -> {
+                                    val headers =
+                                        "HTTP/1.1 404 Not Found\r\n" +
+                                            "Content-Length: ${SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES + 4096L}\r\n\r\n"
+                                    out.write(headers.toByteArray(StandardCharsets.UTF_8))
+                                    out.flush()
+                                    runCatching { releaseStalled.await(10, TimeUnit.SECONDS) }
+                                }
+
+                                "/truncated404/2/candidates/all" -> {
+                                    val headers =
+                                        "HTTP/1.1 404 Not Found\r\n" +
+                                            "Content-Length: 50000\r\n" +
+                                            "Connection: close\r\n\r\n" +
+                                            "half"
+                                    out.write(headers.toByteArray(StandardCharsets.UTF_8))
+                                    out.flush()
+                                }
+
+                                else -> {
+                                    val headers = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                                    out.write(headers.toByteArray(StandardCharsets.UTF_8))
+                                    out.flush()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            try {
+                running.await()
+                val base = "http://127.0.0.1:${serverSocket.localPort}"
+
+                val stalled407Client =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$base/stalled407/2",
+                        brokerApiBase = "$base/stalled407/2/broker",
+                    )
+                val stalled407 =
+                    withTimeout(3.seconds) {
+                        stalled407Client.probeHealth(SdkmanConfig.Default, 5.seconds)
+                    }
+                assertEquals(ConnectivityOutcome.ProxyAuthentication, stalled407.outcome)
+
+                val truncated407Client =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$base/truncated407/2",
+                        brokerApiBase = "$base/truncated407/2/broker",
+                    )
+                val truncated407 = truncated407Client.probeHealth(SdkmanConfig.Default, 5.seconds)
+                assertEquals(ConnectivityOutcome.ProxyAuthentication, truncated407.outcome)
+
+                val stalled404Client =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$base/stalled404/2",
+                        brokerApiBase = "$base/stalled404/2/broker",
+                    )
+                val defaultVersion =
+                    withTimeout(3.seconds) {
+                        stalled404Client.fetchDefaultVersion("java", SdkmanConfig.Default, 5.seconds)
+                    }
+                assertNull(defaultVersion)
+
+                val truncated404Client =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$base/truncated404/2",
+                        brokerApiBase = "$base/truncated404/2/broker",
+                    )
+                val apiError =
+                    assertFailsWith<SdkmanApiException> {
+                        truncated404Client.fetchCandidateIds(SdkmanConfig.Default, 5.seconds)
+                    }
+                assertEquals(404, apiError.statusCode)
+            } finally {
+                releaseStalled.countDown()
+                serverSocket.close()
+                executor.shutdownNow()
+            }
+        }
+
+    @Test
+    fun downloadArtifactRejectsSymlinkDestinationAndParentWithoutDeletingUnownedPaths() =
+        runBlocking {
+            val tmpDir = sdkmanTestDirectory("sdkman-http-symlink-dest-")
+            val serverHits = AtomicInteger(0)
+            try {
+                withMockServer({ exchange ->
+                    serverHits.incrementAndGet()
+                    when (exchange.requestURI.rawPath) {
+                        "/ok.zip" -> respondText(exchange, 200, "archive-bytes")
+                        "/retry-503.zip" -> respondText(exchange, 503, "temporary failure")
+                        else -> respondText(exchange, 404, "")
+                    }
+                }) { baseUrl ->
+                    val client =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$baseUrl/2",
+                            brokerApiBase = "$baseUrl/2/broker",
+                        )
+                    val okSpec =
+                        BrokerDownloadSpec(
+                            candidate = "kotlin",
+                            version = "2.5.0",
+                            platform = SdkmanPlatform.LinuxX64,
+                            downloadUrl = "$baseUrl/ok.zip",
+                            archiveType = SdkmanArchiveType.Zip,
+                        )
+
+                    // 1. Symlink destination fails closed without deleting symlink or modifying target.
+                    val targetFile = tmpDir.resolve("sensitive-target.txt")
+                    Files.writeString(targetFile, "do-not-delete")
+                    val symlinkDest = tmpDir.resolve("symlink-dest.zip")
+                    Files.createSymbolicLink(symlinkDest, targetFile)
+
+                    assertFailsWith<SdkmanApiException> {
+                        client.downloadArtifact(okSpec, symlinkDest, SdkmanConfig(retryCount = 2), 5.seconds)
+                    }
+                    assertTrue(Files.isSymbolicLink(symlinkDest), "Symlink destination must not be deleted")
+                    assertEquals("do-not-delete", Files.readString(targetFile))
+                    assertEquals(0, serverHits.get(), "Symlink destination must fail before hitting network")
+
+                    // 2. Symlinked parent directory fails closed without writing or deleting.
+                    val outsideDir = tmpDir.resolve("outside-dir")
+                    Files.createDirectories(outsideDir)
+                    val symlinkParent = tmpDir.resolve("symlink-parent")
+                    Files.createSymbolicLink(symlinkParent, outsideDir)
+                    val insideSymlinkParent = symlinkParent.resolve("archive.zip")
+
+                    assertFailsWith<SdkmanApiException> {
+                        client.downloadArtifact(okSpec, insideSymlinkParent, SdkmanConfig.Default, 5.seconds)
+                    }
+                    assertTrue(Files.isSymbolicLink(symlinkParent))
+                    assertFalse(Files.exists(outsideDir.resolve("archive.zip")))
+                    assertEquals(0, serverHits.get())
+
+                    // 3. Unowned pre-existing regular file is not deleted by onRetryCleanup when retries fail before opening.
+                    val existingFile = tmpDir.resolve("preexisting.zip")
+                    Files.writeString(existingFile, "preserve-unowned")
+                    val retry503Spec = okSpec.copy(downloadUrl = "$baseUrl/retry-503.zip")
+                    val error =
+                        assertFailsWith<SdkmanApiException> {
+                            client.downloadArtifact(
+                                retry503Spec,
+                                existingFile,
+                                SdkmanConfig(retryCount = 1, retryMaxTimeSeconds = 5),
+                                5.seconds,
+                            )
+                        }
+                    assertEquals(503, error.statusCode)
+                    assertTrue(Files.isRegularFile(existingFile), "Unowned file must not be deleted on retry cleanup")
+                    assertEquals("preserve-unowned", Files.readString(existingFile))
+                }
+            } finally {
+                tmpDir.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun classifiesDirectRoute4070ErrorsTlsPrecedenceAndOrigin401WithoutFalseProxyAuth() =
+        runBlocking {
+            val client = JdkHttpSdkmanApiClient()
+
+            // Direct-route TLS and ConnectException messages containing "4070" are never misclassified as ProxyAuthentication.
+            assertEquals(
+                ConnectivityOutcome.Tls,
+                client.classifyConnectivityException(
+                    SSLException("TLS handshake failed to 127.0.0.1:4070"),
+                    usingProxy = false,
+                ),
+            )
+            assertEquals(
+                ConnectivityOutcome.Tls,
+                client.classifyConnectivityException(
+                    SSLException("TLS error referencing HTTP/1.1 407 and no credentials provided"),
+                    usingProxy = true,
+                ),
+            )
+            assertEquals(
+                ConnectivityOutcome.Service,
+                client.classifyConnectivityException(
+                    ConnectException("Failed to connect to 127.0.0.1:4070"),
+                    usingProxy = false,
+                ),
+            )
+
+            // Generic JDK AuthenticationFilter messages only classify as ProxyAuthentication when usingProxy == true.
+            assertEquals(
+                ConnectivityOutcome.Indeterminate,
+                client.classifyConnectivityException(
+                    IOException("No credentials provided"),
+                    usingProxy = false,
+                ),
+            )
+            assertEquals(
+                ConnectivityOutcome.Indeterminate,
+                client.classifyConnectivityException(
+                    IOException("too many authentication attempts"),
+                    usingProxy = false,
+                ),
+            )
+            assertEquals(
+                ConnectivityOutcome.ProxyAuthentication,
+                client.classifyConnectivityException(
+                    IOException("No credentials provided"),
+                    usingProxy = true,
+                ),
+            )
+            assertEquals(
+                ConnectivityOutcome.ProxyAuthentication,
+                client.classifyConnectivityException(
+                    IOException("too many authentication attempts"),
+                    usingProxy = true,
+                ),
+            )
+
+            // Direct origin HTTP 401 (both unproxied and NO_PROXY-bypassed credentialed proxy) classifies as Direct + Service.
+            withMockServer({ exchange ->
+                exchange.responseHeaders.add("WWW-Authenticate", "Basic realm=\"origin\"")
+                respondText(exchange, 401, "Unauthorized")
+            }) { baseUrl ->
+                val directClient =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$baseUrl/2",
+                        brokerApiBase = "$baseUrl/2/broker",
+                    )
+                val directHealth = directClient.probeHealth(SdkmanConfig.Default, 5.seconds)
+                assertEquals(ConnectivityRouteKind.Direct, directHealth.route)
+                assertEquals(ConnectivityOutcome.Service, directHealth.outcome)
+
+                val bypassedProxyClient =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$baseUrl/2",
+                        brokerApiBase = "$baseUrl/2/broker",
+                        proxyEnvironmentProvider =
+                            ProxyEnvironmentProvider {
+                                mapOf(
+                                    "HTTP_PROXY" to "http://alice:s3cr3t@127.0.0.1:3128",
+                                    "NO_PROXY" to "127.0.0.1",
+                                )
+                            },
+                    )
+                val bypassedHealth = bypassedProxyClient.probeHealth(SdkmanConfig.Default, 5.seconds)
+                assertEquals(ConnectivityRouteKind.Direct, bypassedHealth.route)
+                assertNotEquals(
+                    ConnectivityOutcome.ProxyAuthentication,
+                    bypassedHealth.outcome,
+                    "Direct origin 401 with NO_PROXY-bypassed credentialed proxy must not classify as ProxyAuthentication",
+                )
+            }
+        }
+
+    @Test
+    fun wipedProxyReturnsNullFromAuthenticatorAndCreatePasswordAuthentication() =
+        runBlocking {
+            val proxy =
+                JdkHttpSdkmanApiClient.ResolvedProxy(
+                    host = "127.0.0.1",
+                    port = 8080,
+                    username = "alice",
+                    password = "secret-password".toCharArray(),
+                    noProxyHosts = emptySet(),
+                )
+            val auth = JdkHttpSdkmanApiClient.ScopedProxyAuthenticator(proxy)
+            val beforeWipe =
+                auth.requestPasswordAuthenticationInstance(
+                    "127.0.0.1",
+                    null,
+                    8080,
+                    "http",
+                    "realm",
+                    "Basic",
+                    null,
+                    Authenticator.RequestorType.PROXY,
+                )
+            assertNotNull(beforeWipe)
+            assertEquals("alice", beforeWipe.userName)
+            assertEquals("secret-password", beforeWipe.password.concatToString())
+
+            proxy.wipePassword()
+            assertNull(proxy.createPasswordAuthentication())
+            assertNull(
+                auth.requestPasswordAuthenticationInstance(
+                    "127.0.0.1",
+                    null,
+                    8080,
+                    "http",
+                    "realm",
+                    "Basic",
+                    null,
+                    Authenticator.RequestorType.PROXY,
+                ),
+                "Wiped proxy must return null from getPasswordAuthentication()",
+            )
+
+            // Also verify post-withHttpClient wipe on username-only (null password) proxy.
+            val userOnlyProxy =
+                JdkHttpSdkmanApiClient.ResolvedProxy(
+                    host = "127.0.0.1",
+                    port = 8080,
+                    username = "alice",
+                    password = null,
+                    noProxyHosts = emptySet(),
+                )
+            val userOnlyAuth = JdkHttpSdkmanApiClient.ScopedProxyAuthenticator(userOnlyProxy)
+            val client = JdkHttpSdkmanApiClient()
+            client.withHttpClient(SdkmanConfig.Default, userOnlyProxy) { }
+            assertNull(userOnlyProxy.createPasswordAuthentication())
+            assertNull(
+                userOnlyAuth.requestPasswordAuthenticationInstance(
+                    "127.0.0.1",
+                    null,
+                    8080,
+                    "http",
+                    "realm",
+                    "Basic",
+                    null,
+                    Authenticator.RequestorType.PROXY,
+                ),
+            )
+        }
+
+    @Test
+    fun rejectsInvalidRedirectPortsAndInvalidCandidateOrVersionInputsBeforeNetworkCalls() =
+        runBlocking {
+            val tmpDir = sdkmanTestDirectory("sdkman-http-ports-inputs-")
+            val serverHits = AtomicInteger(0)
+            try {
+                withMockServer({ exchange ->
+                    serverHits.incrementAndGet()
+                    when (exchange.requestURI.rawPath) {
+                        "/redirect-port-0" -> {
+                            exchange.responseHeaders.add("Location", "https://downloads.example.com:0/file.zip")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        "/redirect-port-99999" -> {
+                            exchange.responseHeaders.add("Location", "https://downloads.example.com:99999/file.zip")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        "/redirect-port-empty" -> {
+                            exchange.responseHeaders.add("Location", "https://downloads.example.com:/file.zip")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        "/redirect-ipv6-port-empty" -> {
+                            exchange.responseHeaders.add("Location", "https://[::1]:/file.zip")
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        else -> {
+                            respondText(exchange, 200, "ok")
+                        }
+                    }
+                }) { baseUrl ->
+                    val client =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$baseUrl/2",
+                            brokerApiBase = "$baseUrl/2/broker",
+                        )
+
+                    // 1. Invalid candidate & version inputs fail immediately with zero network hits.
+                    listOf("", "   ", "../java", "Java", "java/extra").forEach { badCandidate ->
+                        assertFailsWith<IllegalArgumentException> {
+                            client.fetchDefaultVersion(badCandidate, SdkmanConfig.Default, 5.seconds)
+                        }
+                        assertFailsWith<IllegalArgumentException> {
+                            client.validateVersion(badCandidate, "21.0.5-tem", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                        }
+                        assertFailsWith<IllegalArgumentException> {
+                            client.fetchAllVersions(badCandidate, SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                        }
+                        assertFailsWith<IllegalArgumentException> {
+                            client.fetchVersionsListRaw(
+                                candidate = badCandidate,
+                                platform = SdkmanPlatform.LinuxX64,
+                                current = null,
+                                installed = emptyList(),
+                                config = SdkmanConfig.Default,
+                                timeout = 5.seconds,
+                            )
+                        }
+                        assertFailsWith<IllegalArgumentException> {
+                            client.resolveBrokerDownload(
+                                badCandidate,
+                                "21.0.5-tem",
+                                SdkmanPlatform.LinuxX64,
+                                SdkmanConfig.Default,
+                                5.seconds,
+                            )
+                        }
+                    }
+
+                    listOf("", "   ", "../21", "current", "21.0..1").forEach { badVersion ->
+                        assertFailsWith<IllegalArgumentException> {
+                            client.validateVersion("java", badVersion, SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                        }
+                        assertFailsWith<IllegalArgumentException> {
+                            client.resolveBrokerDownload("java", badVersion, SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                        }
+                        assertFailsWith<IllegalArgumentException> {
+                            client.fetchVersionsListRaw(
+                                candidate = "java",
+                                platform = SdkmanPlatform.LinuxX64,
+                                current = badVersion,
+                                installed = emptyList(),
+                                config = SdkmanConfig.Default,
+                                timeout = 5.seconds,
+                            )
+                        }
+                        assertFailsWith<IllegalArgumentException> {
+                            client.fetchVersionsListRaw(
+                                candidate = "java",
+                                platform = SdkmanPlatform.LinuxX64,
+                                current = null,
+                                installed = listOf("21.0.5-tem", badVersion),
+                                config = SdkmanConfig.Default,
+                                timeout = 5.seconds,
+                            )
+                        }
+                    }
+                    assertEquals(0, serverHits.get(), "Invalid candidate/version inputs must fail before network requests")
+
+                    // 2. Redirects to invalid ports (:0, :99999, trailing empty ':') fail closed with UnsafeRedirect.
+                    val baseSpec =
+                        BrokerDownloadSpec(
+                            candidate = "kotlin",
+                            version = "2.5.0",
+                            platform = SdkmanPlatform.LinuxX64,
+                            downloadUrl = "$baseUrl/redirect-port-0",
+                            archiveType = SdkmanArchiveType.Zip,
+                        )
+                    listOf(
+                        "$baseUrl/redirect-port-0",
+                        "$baseUrl/redirect-port-99999",
+                        "$baseUrl/redirect-port-empty",
+                        "$baseUrl/redirect-ipv6-port-empty",
+                    ).forEachIndexed { idx, url ->
+                        val error =
+                            assertFailsWith<SdkmanApiException>("Expected invalid port rejection for $url") {
+                                client.downloadArtifact(
+                                    baseSpec.copy(downloadUrl = url),
+                                    tmpDir.resolve("port-$idx.bin"),
+                                    SdkmanConfig.Default,
+                                    5.seconds,
+                                )
+                            }
+                        assertTrue(
+                            causeChainContains(error) {
+                                it is JdkHttpSdkmanApiClient.ServiceRejectionCause &&
+                                    it.reason == JdkHttpSdkmanApiClient.ServiceRejectionCause.Reason.UnsafeRedirect
+                            },
+                            "Expected UnsafeRedirect cause for $url, got: ${causeChainSummary(error)}",
+                        )
+                    }
+                }
+            } finally {
+                tmpDir.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun rejectsCaptivePortalHtmlByContentTypeAndExpandedTagsAcrossMetadataEndpoints() =
+        runBlocking {
+            data class PortalPayload(
+                val contentType: String,
+                val body: String,
+            )
+
+            val cases =
+                listOf(
+                    PortalPayload("text/html; charset=UTF-8", "21.0.5-tem"),
+                    PortalPayload("application/xhtml+xml; charset=utf-8", "21.0.5-tem"),
+                    PortalPayload("text/plain", "<script>window.location='https://login.example/'</script>"),
+                    PortalPayload("text/plain", "<meta http-equiv=\"refresh\" content=\"0;url=https://login.example/\">"),
+                    PortalPayload("text/plain", "<title>Wi-Fi Login</title>"),
+                    PortalPayload("text/plain", "<!DOCTYPE html>"),
+                )
+
+            var activePayload = cases.first()
+            withMockServer({ exchange ->
+                val bytes = activePayload.body.toByteArray(StandardCharsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", activePayload.contentType)
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }) { baseUrl ->
+                val client =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "$baseUrl/2",
+                        brokerApiBase = "$baseUrl/2/broker",
+                    )
+                cases.forEach { payload ->
+                    activePayload = payload
+
+                    val health = client.probeHealth(SdkmanConfig.Default, 5.seconds)
+                    assertEquals(ConnectivityOutcome.Service, health.outcome, "probeHealth failed for $payload")
+
+                    val catalogErr =
+                        assertFailsWith<SdkmanApiException>("catalog should reject $payload") {
+                            client.fetchCandidatesCatalogRaw(SdkmanConfig.Default, 5.seconds)
+                        }
+                    assertTrue(
+                        causeChainContains(catalogErr) {
+                            it is JdkHttpSdkmanApiClient.ServiceRejectionCause &&
+                                it.reason == JdkHttpSdkmanApiClient.ServiceRejectionCause.Reason.CaptivePortal
+                        },
+                    )
+
+                    assertNull(
+                        client.fetchDefaultVersion("java", SdkmanConfig.Default, 5.seconds),
+                        "fetchDefaultVersion should return null for $payload",
+                    )
+
+                    val versionsErr =
+                        assertFailsWith<SdkmanApiException>("versions/all should reject $payload") {
+                            client.fetchAllVersions("java", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                        }
+                    assertTrue(
+                        causeChainContains(versionsErr) {
+                            it is JdkHttpSdkmanApiClient.ServiceRejectionCause &&
+                                it.reason == JdkHttpSdkmanApiClient.ServiceRejectionCause.Reason.CaptivePortal
+                        },
+                    )
+
+                    val listErr =
+                        assertFailsWith<SdkmanApiException>("versions/list should reject $payload") {
+                            client.fetchVersionsListRaw(
+                                candidate = "java",
+                                platform = SdkmanPlatform.LinuxX64,
+                                current = null,
+                                installed = emptyList(),
+                                config = SdkmanConfig.Default,
+                                timeout = 5.seconds,
+                            )
+                        }
+                    assertTrue(
+                        causeChainContains(listErr) {
+                            it is JdkHttpSdkmanApiClient.ServiceRejectionCause &&
+                                it.reason == JdkHttpSdkmanApiClient.ServiceRejectionCause.Reason.CaptivePortal
+                        },
+                    )
+                }
+            }
+        }
+
+    @Test
+    fun classifiesHttpsConnect407ProxyRejectionAsProxyAuthenticationOnProxyRouteWithoutRetry() =
+        runBlocking {
+            val connectHits = AtomicInteger(0)
+            val observedConnectLine = AtomicReference<String?>(null)
+            val proxySocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+            val executor = Executors.newCachedThreadPool()
+            val running = CompletableDeferred<Unit>()
+            executor.execute {
+                running.complete(Unit)
+                while (!proxySocket.isClosed) {
+                    val socket =
+                        try {
+                            proxySocket.accept()
+                        } catch (_: Exception) {
+                            break
+                        }
+                    executor.execute {
+                        socket.use { conn ->
+                            val requestLine = readHttpRequestLineAndHeaders(conn.getInputStream())
+                            observedConnectLine.compareAndSet(null, requestLine)
+                            connectHits.incrementAndGet()
+                            val response =
+                                "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+                                    "Proxy-Authenticate: Basic realm=\"zephyr-connect-test\"\r\n" +
+                                    "Content-Length: 0\r\n" +
+                                    "Connection: close\r\n\r\n"
+                            conn.getOutputStream().write(response.toByteArray(StandardCharsets.UTF_8))
+                            conn.getOutputStream().flush()
+                        }
+                    }
+                }
+            }
+            try {
+                running.await()
+                val proxyPort = proxySocket.localPort
+                val retryConfig = SdkmanConfig(retryCount = 3, retryMaxTimeSeconds = 10)
+                val unauthenticatedProxyClient =
+                    JdkHttpSdkmanApiClient(
+                        candidatesApiBase = "https://127.0.0.1:4443/2",
+                        brokerApiBase = "https://127.0.0.1:4443/2/broker",
+                        proxyEnvironmentProvider =
+                            ProxyEnvironmentProvider {
+                                mapOf("HTTPS_PROXY" to "http://127.0.0.1:$proxyPort")
+                            },
+                    )
+
+                val health = unauthenticatedProxyClient.probeHealth(retryConfig, 5.seconds)
+                assertEquals(ConnectivityRouteKind.Proxy, health.route)
+                assertEquals(ConnectivityOutcome.ProxyAuthentication, health.outcome)
+                assertEquals(1, connectHits.get(), "HTTPS CONNECT 407 must not be retried even with retryCount = 3")
+                assertTrue(
+                    observedConnectLine.get().orEmpty().startsWith("CONNECT 127.0.0.1:4443"),
+                    "Expected HTTP CONNECT tunnel request, observed: ${observedConnectLine.get()}",
+                )
+
+                assertFailsWith<SdkmanApiException> {
+                    unauthenticatedProxyClient.fetchCandidateIds(retryConfig, 5.seconds)
+                }
+                assertEquals(2, connectHits.get(), "fetchCandidateIds must not retry HTTPS CONNECT 407")
+            } finally {
+                proxySocket.close()
+                executor.shutdownNow()
+            }
+        }
+
+    @Test
+    fun handlesBroker503RetryNonRedirectStatusAndMissingLocationHeaders() =
+        runBlocking {
+            val brokerRetryAttempts = AtomicInteger(0)
+            val tmpDir = sdkmanTestDirectory("sdkman-http-broker-edges-")
+            try {
+                withMockServer({ exchange ->
+                    when (exchange.requestURI.rawPath) {
+                        "/2/broker/download/kotlin/2.5.0/linuxx64" -> {
+                            val attempt = brokerRetryAttempts.incrementAndGet()
+                            if (attempt == 1) {
+                                respondText(exchange, 503, "transient broker error")
+                            } else {
+                                exchange.responseHeaders.add("Location", "/cdn/kotlin-2.5.0.zip")
+                                exchange.responseHeaders.add("X-Sdkman-ArchiveType", "zip")
+                                exchange.sendResponseHeaders(302, -1)
+                                exchange.close()
+                            }
+                        }
+
+                        "/2/broker/download/java/21.0.5-tem/linuxx64" -> {
+                            respondText(exchange, 200, "unexpected non-redirect body")
+                        }
+
+                        "/2/broker/download/gradle/9.0/linuxx64" -> {
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        "/artifact-missing-location" -> {
+                            exchange.sendResponseHeaders(302, -1)
+                            exchange.close()
+                        }
+
+                        else -> {
+                            respondText(exchange, 404, "")
+                        }
+                    }
+                }) { baseUrl ->
+                    val client =
+                        JdkHttpSdkmanApiClient(
+                            candidatesApiBase = "$baseUrl/2",
+                            brokerApiBase = "$baseUrl/2/broker",
+                        )
+
+                    // 1. resolveBrokerDownload retries transient 503 and succeeds on attempt 2.
+                    val resolved =
+                        client.resolveBrokerDownload(
+                            candidate = "kotlin",
+                            version = "2.5.0",
+                            platform = SdkmanPlatform.LinuxX64,
+                            config = SdkmanConfig(retryCount = 1, retryMaxTimeSeconds = 5),
+                            timeout = 5.seconds,
+                        )
+                    assertEquals(2, brokerRetryAttempts.get())
+                    assertEquals(SdkmanArchiveType.Zip, resolved.archiveType)
+                    assertTrue(resolved.downloadUrl.endsWith("/cdn/kotlin-2.5.0.zip"))
+
+                    // 2. resolveBrokerDownload rejects non-redirect status (HTTP 200).
+                    val nonRedirectErr =
+                        assertFailsWith<SdkmanApiException> {
+                            client.resolveBrokerDownload("java", "21.0.5-tem", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                        }
+                    assertEquals(200, nonRedirectErr.statusCode)
+
+                    // 3. resolveBrokerDownload rejects 302 missing Location header.
+                    val brokerMissingLocation =
+                        assertFailsWith<SdkmanApiException> {
+                            client.resolveBrokerDownload("gradle", "9.0", SdkmanPlatform.LinuxX64, SdkmanConfig.Default, 5.seconds)
+                        }
+                    assertEquals(302, brokerMissingLocation.statusCode)
+
+                    // 4. downloadArtifact rejects 302 missing Location header.
+                    val artifactMissingLocation =
+                        assertFailsWith<SdkmanApiException> {
+                            client.downloadArtifact(
+                                BrokerDownloadSpec(
+                                    candidate = "gradle",
+                                    version = "9.0",
+                                    platform = SdkmanPlatform.LinuxX64,
+                                    downloadUrl = "$baseUrl/artifact-missing-location",
+                                    archiveType = SdkmanArchiveType.Zip,
+                                ),
+                                tmpDir.resolve("missing-location.zip"),
+                                SdkmanConfig.Default,
+                                5.seconds,
+                            )
+                        }
+                    assertEquals(302, artifactMissingLocation.statusCode)
+                }
+            } finally {
+                tmpDir.toFile().deleteRecursively()
+            }
+        }
+
+    private fun readHttpRequestLineAndHeaders(input: java.io.InputStream): String {
+        val buf = ByteArrayOutputStream()
+        var prev = 0
+        while (true) {
+            val b = input.read()
+            if (b < 0) break
+            buf.write(b)
+            if (prev == '\n'.code && b == '\r'.code) {
+                input.read()
+                break
+            }
+            if (buf.size() > 8192) break
+            prev = b
+        }
+        return buf
+            .toString(StandardCharsets.UTF_8)
+            .lineSequence()
+            .firstOrNull()
+            .orEmpty()
+    }
 
     private suspend fun withMockServer(
         handler: (HttpExchange) -> Unit,

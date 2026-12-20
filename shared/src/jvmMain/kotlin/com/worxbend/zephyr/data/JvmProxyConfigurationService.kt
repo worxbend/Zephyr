@@ -59,18 +59,24 @@ internal class JvmProxyConfigurationService(
         configuration: ProxyConfiguration,
         newPassword: String?,
     ): ProxySaveResult {
-        configuration.validationError()?.let { return ProxySaveResult(false, it) }
+        if (configuration.host.containsControlCharacters()) {
+            return ProxySaveResult(false, "Proxy host cannot contain whitespace or control characters.")
+        }
+        if (configuration.username.containsControlCharacters()) {
+            return ProxySaveResult(false, "Proxy username contains invalid characters.")
+        }
+        val normalized = configuration.copy(host = configuration.host.trim(), username = configuration.username.trim())
+        normalized.validationError()?.let { return ProxySaveResult(false, it) }
         if (newPassword != null && newPassword.containsControlCharacters()) {
             return ProxySaveResult(false, "Proxy password cannot contain control characters or line breaks.")
         }
-        if (!newPassword.isNullOrEmpty() && configuration.host.isBlank()) {
+        if (!newPassword.isNullOrEmpty() && normalized.host.isBlank()) {
             return ProxySaveResult(false, "Proxy host is required to bind a password to its destination.")
         }
-        if (!newPassword.isNullOrEmpty() && configuration.username.isBlank()) {
+        if (!newPassword.isNullOrEmpty() && normalized.username.isBlank()) {
             // A password is only ever sent as `user:password@`; without a username it would be stored but never used.
             return ProxySaveResult(false, "Enter a proxy username to store a password.")
         }
-        val normalized = configuration.copy(host = configuration.host.trim(), username = configuration.username.trim())
         val previous =
             try {
                 readSnapshot()
@@ -365,19 +371,25 @@ internal class JvmProxyConfigurationService(
             )
         }
         try {
-            return DataInputStream(ByteArrayInputStream(Base64.getDecoder().decode(encoded))).use { input ->
+            check(encoded.length <= Preferences.MAX_VALUE_LENGTH)
+            val bytes = Base64.getDecoder().decode(encoded)
+            check(Base64.getEncoder().encodeToString(bytes) == encoded)
+            return DataInputStream(ByteArrayInputStream(bytes)).use { input ->
                 check(input.readInt() == 1)
                 val configuration = ProxyConfiguration(input.readBoolean(), input.readUTF(), input.readInt(), input.readUTF())
                 val revision = input.readUTF()
                 val cleanupCount = input.readInt()
-                check(cleanupCount in 0..64)
+                check(cleanupCount in 0..MAX_PENDING_CLEANUP)
                 val cleanup =
                     List(cleanupCount) {
                         ProxyCredentialBinding(ProxyIdentity(input.readUTF(), input.readInt(), input.readUTF()), input.readUTF())
                     }
                 check(input.available() == 0)
                 check(configuration.validationError() == null)
-                if (revision.isNotEmpty()) UUID.fromString(revision)
+                if (revision.isNotEmpty()) {
+                    check(configuration.host.isNotBlank())
+                    UUID.fromString(revision)
+                }
                 cleanup.forEach {
                     if (it != ProxyCredentialBinding.Legacy) {
                         UUID.fromString(it.revision)

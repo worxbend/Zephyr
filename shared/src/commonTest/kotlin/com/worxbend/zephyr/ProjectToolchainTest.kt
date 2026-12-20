@@ -181,13 +181,60 @@ class ProjectToolchainTest {
             listOf(
                 ProjectTargetStatus.Current,
                 ProjectTargetStatus.DefaultChange,
-                ProjectTargetStatus.Install,
-                ProjectTargetStatus.Install,
-                ProjectTargetStatus.Install,
-                ProjectTargetStatus.Install,
+                ProjectTargetStatus.Invalid,
+                ProjectTargetStatus.Invalid,
+                ProjectTargetStatus.Invalid,
+                ProjectTargetStatus.Invalid,
             ),
             diff.map(ProjectTargetDiff::status),
         )
-        assertEquals(ProjectWorkspaceStatus.Missing, projectWorkspaceStatus(diff))
+        assertEquals(ProjectWorkspaceStatus.Invalid, projectWorkspaceStatus(diff))
+    }
+
+    @Test
+    fun projectWorkspaceStatusHandlesEmptyDiffAndInvalidPrecedence() {
+        assertEquals(ProjectWorkspaceStatus.Empty, projectWorkspaceStatus(emptyList()))
+        assertEquals(
+            ProjectWorkspaceStatus.Invalid,
+            projectWorkspaceStatus(
+                listOf(
+                    ProjectTargetDiff(InstallTarget("java", "21-tem"), ProjectTargetStatus.Install),
+                    ProjectTargetDiff(InstallTarget("gradle", "8.14"), ProjectTargetStatus.DefaultChange),
+                    ProjectTargetDiff(InstallTarget("../bad", "1.0"), ProjectTargetStatus.Invalid),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun sanitizedBatchInstallTargetsFiltersInvalidAndDeduplicatesValidTargets() {
+        val sanitized =
+            sanitizedBatchInstallTargets(
+                listOf(
+                    InstallTarget("gradle", "9.0"),
+                    InstallTarget("../java", "21-tem"),
+                    InstallTarget("gradle", "9.0"),
+                    InstallTarget("java", "current"),
+                    InstallTarget("kotlin", "2.1.0"),
+                    InstallTarget("kotlin", "2.1.0"),
+                ),
+            )
+
+        assertEquals(
+            listOf(
+                InstallTarget("gradle", "9.0"),
+                InstallTarget("kotlin", "2.1.0"),
+            ),
+            sanitized,
+        )
+        assertEquals(
+            emptyList(),
+            sanitizedBatchInstallTargets(
+                listOf(
+                    InstallTarget("../java", "21-tem"),
+                    InstallTarget("java", "9.0;bad"),
+                ),
+            ),
+        )
     }
 }

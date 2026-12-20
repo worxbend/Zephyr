@@ -3,6 +3,8 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.domain.ActivityAction
 import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
+import com.worxbend.zephyr.storage.AtomicDocumentStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -10,6 +12,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assume.assumeTrue
 import java.io.IOException
+import java.nio.channels.ClosedByInterruptException
 import java.nio.charset.MalformedInputException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -397,4 +400,54 @@ class JvmActivityStoreTest {
             defaultActivityStorePath(xdgStateHome = "/var/tmp/xdg-state", userHome = "/home/tester"),
         )
     }
+
+    @Test
+    fun closedByInterruptDuringLoadOrSaveRethrowsCancellationWithoutPoisoningStore() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-activity-closed-by-interrupt-")
+            try {
+                val path = directory.resolve("activity.ledger")
+                val interruptRead = AtomicBoolean(false)
+                val interruptWrite = AtomicBoolean(false)
+                val document = AtomicDocumentStore(path)
+                val store =
+                    JvmActivityStore(
+                        destination = path,
+                        sensitivePaths = {
+                            if (interruptWrite.getAndSet(false)) {
+                                Thread.currentThread().interrupt()
+                            }
+                            emptyList()
+                        },
+                        readDocument = {
+                            if (interruptRead.getAndSet(false)) {
+                                Thread.currentThread().interrupt()
+                            }
+                            document.read()
+                        },
+                    )
+                val first = ActivityEvent(1, 100, ActivitySeverity.Info, "Installed Java")
+                val second = ActivityEvent(2, 200, ActivitySeverity.Warning, "Task execution was interrupted")
+                store.save(listOf(first))
+
+                interruptRead.set(true)
+                val loadCancel = assertFailsWith<CancellationException> { store.load() }
+                assertEquals("Storage I/O was interrupted.", loadCancel.message)
+                assertTrue(generateSequence<Throwable>(loadCancel) { it.cause }.any { it is ClosedByInterruptException })
+                assertFalse(Thread.currentThread().isInterrupted)
+                assertEquals(listOf(first), store.load())
+
+                interruptWrite.set(true)
+                val saveCancel = assertFailsWith<CancellationException> { store.save(listOf(second, first)) }
+                assertEquals("Storage I/O was interrupted.", saveCancel.message)
+                assertTrue(generateSequence<Throwable>(saveCancel) { it.cause }.any { it is ClosedByInterruptException })
+                assertFalse(Thread.currentThread().isInterrupted)
+                assertEquals(listOf(first), store.load())
+
+                store.save(listOf(second, first))
+                assertEquals(listOf(second, first), store.load())
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
 }

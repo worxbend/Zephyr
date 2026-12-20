@@ -122,8 +122,12 @@ internal fun ProjectWorkspacesScreen(
                             status = projectWorkspaceStatus(diff),
                             missing =
                                 diff
+                                    .asSequence()
                                     .filter { it.status == ProjectTargetStatus.Install }
-                                    .map(ProjectTargetDiff::target),
+                                    .map(ProjectTargetDiff::target)
+                                    .distinct()
+                                    .toList(),
+                            hasInvalidTargets = diff.any { it.status == ProjectTargetStatus.Invalid },
                         )
                     }
                 val diff = comparison.diff
@@ -154,8 +158,12 @@ internal fun ProjectWorkspacesScreen(
                                                 "Loading local .sdkmanrc"
                                             }
 
-                                            document.targets.isEmpty() -> {
+                                            status == ProjectWorkspaceStatus.Empty -> {
                                                 "No valid targets"
+                                            }
+
+                                            status == ProjectWorkspaceStatus.Invalid -> {
+                                                "Contains invalid target identifiers and cannot be launched."
                                             }
 
                                             status == ProjectWorkspaceStatus.DefaultsDiffer -> {
@@ -180,9 +188,11 @@ internal fun ProjectWorkspacesScreen(
                                 Badge(
                                     status.label,
                                     when (status) {
+                                        ProjectWorkspaceStatus.Empty -> BadgeTone.Neutral
                                         ProjectWorkspaceStatus.Ready -> BadgeTone.Success
                                         ProjectWorkspaceStatus.DefaultsDiffer -> BadgeTone.Primary
                                         ProjectWorkspaceStatus.Missing -> BadgeTone.Warning
+                                        ProjectWorkspaceStatus.Invalid -> BadgeTone.Error
                                     },
                                 )
                             }
@@ -240,6 +250,7 @@ internal fun ProjectWorkspacesScreen(
                                     label = if (launching) "Opening…" else "Open scoped terminal",
                                     enabled =
                                         !launching &&
+                                            !comparison.hasInvalidTargets &&
                                             missing.isEmpty() &&
                                             workspace.targets.isNotEmpty() &&
                                             !state.sdkmanStatus.home.isNullOrBlank(),
@@ -266,4 +277,5 @@ private data class WorkspaceComparison(
     val diff: List<ProjectTargetDiff>,
     val status: ProjectWorkspaceStatus,
     val missing: List<InstallTarget>,
+    val hasInvalidTargets: Boolean,
 )

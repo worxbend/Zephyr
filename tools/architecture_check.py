@@ -22,13 +22,22 @@ SDKMAN_PACKAGE = PACKAGE + ".sdkman"
 SDKMAN_CORE = JVM_MAIN / "com/worxbend/zephyr/sdkman"
 SDKMAN_NATIVE_FORBIDDEN_NAMES = {"ProcessBuilder", "Process", "ProcessHandle", "Runtime"}
 SDKMAN_NATIVE_FORBIDDEN_PREFIXES = ("org.apache.commons.exec",)
-# Stable platform factories, supplemented by expect declarations found in source.
+SDKMAN_NATIVE_FORBIDDEN_ADAPTERS = {
+    "SecretToolExecutor",
+    "JvmTerminalLauncher",
+    "JvmBrowserLauncher",
+    "JvmDesktopNotificationService",
+}
+HOOKS_ENDPOINT_PATTERN = re.compile(r"(?:^|/)hooks/", re.IGNORECASE | re.MULTILINE)
+# Stable platform factories, supplemented by expect declarations and jvmMain shared-package factories found in source.
 FACTORIES = {
     "create" + name
     for name in (
         "ActivityStore", "AppSettingsRepository", "BrowserLauncher",
-        "ClipboardService", "DesktopNotificationService", "DiagnosticsExporter",
-        "EnvironmentSnapshotService", "OperationJournalExporter", "OperationStore",
+        "ClipboardService", "DesktopNotificationService",
+        "DesktopProxyConfigurationService", "DesktopSdkmanHomeConfigurationService",
+        "DiagnosticsExporter", "EnvironmentSnapshotService",
+        "OperationJournalExporter", "OperationStore",
         "PortablePreferencesService", "ProjectToolchainService",
         "ProxyConfigurationService", "SdkmanHomeConfigurationService",
         "SdkmanRepository", "TerminalLauncher",
@@ -73,17 +82,30 @@ ADAPTER_NAMES = {
     "SdkmanStorageAndIntegrity", "SdkmanChecksumVerifier",
     "SecretToolExecutor", "SecretToolProxyStore",
     "AtomicDocumentStore", "SettingsSnapshotPersistence",
-    "DocumentDialogs", "OperationLedgerCodec",
-    "ProxyCredentialStore", "SensitiveTextRedactor",
+    "DocumentDialogs", "SwingDocumentDialogs", "DocumentExtensionFileFilter",
+    "PreferencesSettingsPersistence", "OperationLedgerCodec",
+    "DesktopProxyConfigurationService", "ProxyEnvironmentProvider",
+    "DesktopSdkmanHomeConfigurationService", "SdkmanHomePathResolver",
+    "ProxyCredentialStore", "ProxySecretStore",
+    "SensitiveTextRedactor", "configureSensitiveLogPaths",
+    "redactSensitiveText", "registerLogSensitivePathsProvider",
     "AppSettingsCodec", "LegacySettingsCodec",
 }
 MODIFIERS = {"public", "internal", "private", "protected", "suspend", "inline", "expect"}
+JVM_FUN_MODIFIERS = MODIFIERS | {"actual", "tailrec", "operator", "infix", "external"}
 
 
 @dataclass(frozen=True)
 class Token:
     text: str
     offset: int
+
+
+@dataclass(frozen=True)
+class StringLiteral:
+    text: str
+    offset: int
+    raw: bool
 
 
 @dataclass(frozen=True, order=True)
@@ -176,16 +198,16 @@ def _lex(source):
                         end += 1
                     content_end = end - 3
                     if content_end > chunk_start:
-                        literals.append(Token(source[chunk_start:content_end], chunk_start))
+                        literals.append(StringLiteral(source[chunk_start:content_end], chunk_start, True))
                     return end
                 if i > chunk_start:
-                    literals.append(Token(source[chunk_start:i], chunk_start))
+                    literals.append(StringLiteral(source[chunk_start:i], chunk_start, False))
                 return i + len(delimiter)
             if not raw and source[i] == "\\":
                 i += 2
             elif source.startswith("${", i):
                 if i > chunk_start:
-                    literals.append(Token(source[chunk_start:i], chunk_start))
+                    literals.append(StringLiteral(source[chunk_start:i], chunk_start, raw))
                 # Separators prevent literal-adjacent tokens forming a fake name.
                 tokens.append(Token("{", i))
                 i = code(i + 2, template=True)
@@ -193,7 +215,7 @@ def _lex(source):
                 chunk_start = i
             elif source[i] == "$" and i + 1 < size and (source[i + 1].isalpha() or source[i + 1] == "_"):
                 if i > chunk_start:
-                    literals.append(Token(source[chunk_start:i], chunk_start))
+                    literals.append(StringLiteral(source[chunk_start:i], chunk_start, raw))
                 start = i + 1
                 i = start + 1
                 while i < size and (source[i].isalnum() or source[i] == "_"):
@@ -203,7 +225,7 @@ def _lex(source):
             else:
                 i += 1
         if i > chunk_start:
-            literals.append(Token(source[chunk_start:i], chunk_start))
+            literals.append(StringLiteral(source[chunk_start:i], chunk_start, raw))
         return i
 
     code(0)
@@ -300,6 +322,80 @@ def check_source(path, source, factories=None):
     return _check_tokens(path, source, tokenize(source), factories)
 
 
+def _decode_non_raw_literal(text):
+    """Decode Kotlin \\uXXXX escapes in a non-raw string literal with source offsets."""
+    out = []
+    offsets = []
+    i = 0
+    size = len(text)
+    hex_digits = "0123456789abcdefABCDEF"
+    while i < size:
+        if text[i] == "\\" and i + 1 < size:
+            nxt = text[i + 1]
+            if nxt == "u" and i + 6 <= size and all(ch in hex_digits for ch in text[i + 2:i + 6]):
+                out.append(chr(int(text[i + 2:i + 6], 16)))
+                offsets.append(i)
+                i += 6
+                continue
+            out.append(text[i])
+            offsets.append(i)
+            out.append(nxt)
+            offsets.append(i + 1)
+            i += 2
+            continue
+        out.append(text[i])
+        offsets.append(i)
+        i += 1
+    return "".join(out), offsets
+
+
+def _discover_jvm_shared_factories(tokens):
+    """Discover non-actual, non-private top-level `fun create[A-Z]\\w*` declarations."""
+    discovered = set()
+    brace_depth = 0
+    paren_depth = 0
+    size = len(tokens)
+    for i, token in enumerate(tokens):
+        if token.text == "{":
+            brace_depth += 1
+            continue
+        if token.text == "}":
+            brace_depth = max(0, brace_depth - 1)
+            continue
+        if token.text == "(":
+            paren_depth += 1
+            continue
+        if token.text == ")":
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if brace_depth != 0 or paren_depth != 0 or token.text != "fun":
+            continue
+        if i > 0 and tokens[i - 1].text in {".", "::"}:
+            continue
+        k = i - 1
+        modifiers = set()
+        while k >= 0 and tokens[k].text in JVM_FUN_MODIFIERS:
+            modifiers.add(tokens[k].text)
+            k -= 1
+        if "actual" in modifiers or "private" in modifiers:
+            continue
+        j = i + 1
+        if j < size and tokens[j].text == "<":
+            angle_depth = 0
+            while j < size:
+                if tokens[j].text == "<":
+                    angle_depth += 1
+                elif tokens[j].text == ">":
+                    angle_depth -= 1
+                    if angle_depth == 0:
+                        j += 1
+                        break
+                j += 1
+        if j + 1 < size and tokens[j + 1].text == "(" and re.fullmatch(r"create[A-Z]\w*", tokens[j].text):
+            discovered.add(tokens[j].text)
+    return discovered
+
+
 def _check_sdkman_core_native(path, source, tokens, literals):
     path = Path(path)
     package, package_token = _extract_package(tokens)
@@ -310,6 +406,7 @@ def _check_sdkman_core_native(path, source, tokens, literals):
     violations = set()
     imports = set()
     aliases = set()
+    adapter_aliases = set()
 
     def report(offset, detail, rule="SDKMAN_CORE_NATIVE"):
         violations.add(
@@ -352,6 +449,10 @@ def _check_sdkman_core_native(path, source, tokens, literals):
             if _is_identifier(bound_name):
                 aliases.add(bound_name)
             report(token.offset, f"external process library import {name} violates native SDKMAN core")
+        if any(seg in SDKMAN_NATIVE_FORBIDDEN_ADAPTERS for seg in segments):
+            if _is_identifier(bound_name):
+                adapter_aliases.add(bound_name)
+            report(token.offset, f"process-spawning adapter import {name} violates native SDKMAN core")
 
     for i, token in enumerate(tokens):
         if i in imports:
@@ -362,13 +463,18 @@ def _check_sdkman_core_native(path, source, tokens, literals):
             report(token.offset, f"process/runtime reference {name} violates native SDKMAN core")
         if any(inside(full, prefix) for prefix in SDKMAN_NATIVE_FORBIDDEN_PREFIXES):
             report(token.offset, f"external process library reference {full} violates native SDKMAN core")
+        if name in SDKMAN_NATIVE_FORBIDDEN_ADAPTERS or name in adapter_aliases:
+            report(token.offset, f"process-spawning adapter reference {name} violates native SDKMAN core")
 
     for literal in literals:
-        lower = literal.text.lower()
-        pos = lower.find("/hooks/")
-        while pos != -1:
-            report(literal.offset + pos, "remote /hooks/ endpoint reference violates native SDKMAN core")
-            pos = lower.find("/hooks/", pos + 7)
+        if literal.raw:
+            decoded = literal.text
+            offsets = None
+        else:
+            decoded, offsets = _decode_non_raw_literal(literal.text)
+        for match in HOOKS_ENDPOINT_PATTERN.finditer(decoded):
+            rel_offset = match.start() if offsets is None else offsets[match.start()]
+            report(literal.offset + rel_offset, "remote /hooks/ endpoint reference violates native SDKMAN core")
 
     return sorted(violations)
 
@@ -532,11 +638,7 @@ def check_repository(root):
     for _, tokens in tokenized.values():
         factories.update(token.text for i, token in enumerate(tokens)
                          if re.fullmatch(r"create[A-Z]\w*", token.text) and expect_factory(tokens, i))
-    violations = {
-        violation
-        for path, (source, tokens) in tokenized.items()
-        for violation in _check_tokens(path, source, tokens, factories)
-    }
+    violations = set()
     sdkman_count = 0
     jvm_dir = root / JVM_MAIN
     for path in sorted(jvm_dir.rglob("*.kt")):
@@ -544,9 +646,17 @@ def check_repository(root):
         source = path.read_text(encoding="utf-8")
         tokens, literals = _lex(source)
         package, _ = _extract_package(tokens)
+        if (
+            inside(package, PACKAGE)
+            and not inside(package, SDKMAN_PACKAGE)
+            and not inside(package, PACKAGE + ".storage")
+        ):
+            factories.update(_discover_jvm_shared_factories(tokens))
         if SDKMAN_CORE in rel.parents or inside(package, SDKMAN_PACKAGE):
             sdkman_count += 1
             violations.update(_check_sdkman_core_native(rel, source, tokens, literals))
+    for path, (source, tokens) in tokenized.items():
+        violations.update(_check_tokens(path, source, tokens, factories))
     return sorted(violations), len(tokenized), sdkman_count
 
 

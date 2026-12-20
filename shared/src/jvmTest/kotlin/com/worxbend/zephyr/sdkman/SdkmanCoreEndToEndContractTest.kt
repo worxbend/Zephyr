@@ -442,7 +442,12 @@ class SdkmanCoreEndToEndContractTest {
         val parsed = SdkmanApiResponseParser.parseJavaVersionsList(javaTable)
         assertTrue(parsed.isTrusted, parsed.issues.toString())
         assertEquals(listOf("26.0.2.0+11.1-amzn", "25.0.5.1+2-tem"), parsed.versions.map { it.version })
-        assertTrue(parsed.versions.first { it.version == "25.0.5.1+2-tem" }.isDefault)
+        val corretto = parsed.versions.first { it.version == "26.0.2.0+11.1-amzn" }
+        val temurin = parsed.versions.first { it.version == "25.0.5.1+2-tem" }
+        assertFalse(corretto.isDefault)
+        assertFalse(corretto.isInstalled)
+        assertTrue(temurin.isDefault)
+        assertTrue(temurin.isInstalled)
     }
 
     private fun respondText(

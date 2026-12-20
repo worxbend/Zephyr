@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.util.Base64
 import java.util.prefs.AbstractPreferences
+import java.util.prefs.Preferences
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -752,17 +753,83 @@ class JvmProxyConfigurationServiceTest {
             assertFalse(reloaded.load().pendingCredentialCleanup)
         }
 
+    @Test
+    fun rejectsBlankHostActiveBindingNonCanonicalBase64AndOversizedSnapshots() =
+        runBlocking {
+            val revision = "6f1c2b9e-0d2a-4c55-9a51-8d1b3f0e7a42"
+
+            // Disabled blank-host snapshot with a non-empty active binding revision must be rejected.
+            val blankHostPrefs = InMemoryPreferences()
+            blankHostPrefs.put(
+                "proxy-snapshot-v1",
+                encodedSnapshot(host = "", port = 8080, username = "alex", revision = revision, enabled = false),
+            )
+            val blankHostService = JvmProxyConfigurationService(blankHostPrefs, RecordingProxySecrets())
+            assertFailsWith<IllegalStateException> { blankHostService.load() }
+            assertFailsWith<IllegalStateException> { blankHostService.environmentAsync() }
+            assertFalse(blankHostService.save(ProxyConfiguration(true, "proxy.example.com", 8080, "alex"), null).success)
+
+            // Non-canonical Base64 (stripped '=' padding) must be rejected even though Java's decoder accepts it.
+            val canonical = encodedSnapshot("proxy.example.com", 8080, "alex", revision)
+            val unpadded = canonical.trimEnd('=')
+            assertTrue(unpadded.length < canonical.length, "Expected fixture Base64 snapshot to have '=' padding")
+            val nonCanonicalPrefs = InMemoryPreferences()
+            nonCanonicalPrefs.put("proxy-snapshot-v1", unpadded)
+            val nonCanonicalService = JvmProxyConfigurationService(nonCanonicalPrefs, RecordingProxySecrets())
+            assertFailsWith<IllegalStateException> { nonCanonicalService.load() }
+            assertFailsWith<IllegalStateException> { nonCanonicalService.environmentAsync() }
+
+            // Oversized snapshot exceeding Preferences.MAX_VALUE_LENGTH must be rejected before decoding.
+            val oversizedPrefs = InMemoryPreferences()
+            oversizedPrefs.values["proxy-snapshot-v1"] = "A".repeat(Preferences.MAX_VALUE_LENGTH + 4)
+            val oversizedService = JvmProxyConfigurationService(oversizedPrefs, RecordingProxySecrets())
+            assertFailsWith<IllegalStateException> { oversizedService.load() }
+            assertFailsWith<IllegalStateException> { oversizedService.environmentAsync() }
+            Unit
+        }
+
+    @Test
+    fun saveTrimsHostAndUsernameBeforeValidationWhileRejectingControlCharsAndInternalHostWhitespace() =
+        runBlocking {
+            val preferences = InMemoryPreferences()
+            val secrets = RecordingProxySecrets()
+            val service = JvmProxyConfigurationService(preferences, secrets)
+
+            val trimmedSave = service.save(ProxyConfiguration(true, "  proxy.example.com  ", 8443, "  alex  "), "synthetic")
+            assertTrue(trimmedSave.success, trimmedSave.message)
+            val loaded = service.load()
+            assertEquals("proxy.example.com", loaded.host)
+            assertEquals("alex", loaded.username)
+            assertEquals("http://alex:synthetic@proxy.example.com:8443", service.environmentAsync()["HTTPS_PROXY"])
+
+            // Internal host whitespace and leading/trailing control characters must still be rejected.
+            val rejected =
+                listOf(
+                    ProxyConfiguration(true, "proxy example.com", 8443, "alex"),
+                    ProxyConfiguration(true, "\nproxy.example.com", 8443, "alex"),
+                    ProxyConfiguration(true, "proxy.example.com\t", 8443, "alex"),
+                    ProxyConfiguration(true, "proxy.example.com", 8443, "alex\n"),
+                    ProxyConfiguration(true, "proxy.example.com", 8443, "\ralex"),
+                )
+            rejected.forEach { config ->
+                assertFalse(service.save(config, "synthetic").success, "Expected rejection for $config")
+            }
+            assertEquals("proxy.example.com", service.load().host)
+            assertEquals("alex", service.load().username)
+        }
+
     /** Writes a version-1 snapshot directly, e.g. one saved before blank-username passwords were rejected. */
     private fun encodedSnapshot(
         host: String,
         port: Int,
         username: String,
         revision: String,
+        enabled: Boolean = true,
     ): String {
         val output = ByteArrayOutputStream()
         DataOutputStream(output).use {
             it.writeInt(1)
-            it.writeBoolean(true)
+            it.writeBoolean(enabled)
             it.writeUTF(host)
             it.writeInt(port)
             it.writeUTF(username)

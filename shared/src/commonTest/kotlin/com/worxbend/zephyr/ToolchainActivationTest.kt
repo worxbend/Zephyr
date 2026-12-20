@@ -3,6 +3,7 @@ package com.worxbend.zephyr
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
@@ -186,6 +187,36 @@ class ToolchainActivationTest {
                 PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "25.0.5.1+2-tem"),
             ),
             upstreamPlan,
+        )
+    }
+
+    @Test
+    fun sharedTargetConversionSortsCandidatesAndMatchesProfileDesiredState() {
+        val unsortedTargets =
+            listOf(
+                InstallTarget("maven", "3.9.9"),
+                InstallTarget("gradle", "8.14"),
+                InstallTarget("java", "21-tem"),
+            )
+        val expected =
+            listOf(
+                DesiredCandidateState("gradle", "8.14", listOf("8.14")),
+                DesiredCandidateState("java", "21-tem", listOf("21-tem")),
+                DesiredCandidateState("maven", "3.9.9", listOf("3.9.9")),
+            )
+
+        assertEquals(expected, unsortedTargets.toDesiredCandidateStatesOrNull())
+        assertEquals(
+            expected,
+            desiredStateFromProfile(ToolchainProfile("Backend", unsortedTargets)).candidates,
+        )
+        assertNull(emptyList<InstallTarget>().toDesiredCandidateStatesOrNull())
+        assertNull(
+            listOf(InstallTarget("java", "21-tem"), InstallTarget("java", "17-tem"))
+                .toDesiredCandidateStatesOrNull(),
+        )
+        assertNull(
+            listOf(InstallTarget("../java", "21-tem")).toDesiredCandidateStatesOrNull(),
         )
     }
 

@@ -2,6 +2,7 @@ package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.domain.DiagnosticsSnapshot
 import com.worxbend.zephyr.domain.SupportBundleExportResult
+import com.worxbend.zephyr.domain.ZEPHYR_VERSION
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
@@ -43,7 +44,7 @@ private fun DiagnosticsSnapshot.toSupportText(): String =
         appendLine("Zephyr Support Bundle")
         appendLine("=====================")
         appendLine("Generated: ${formatLocalTimestamp(generatedAtEpochMillis)}")
-        appendLine("Zephyr: 1.2.4")
+        appendLine("Zephyr: $ZEPHYR_VERSION")
         appendLine("OS: ${System.getProperty("os.name")} ${System.getProperty("os.version")}")
         appendLine("Java: ${System.getProperty("java.version")}")
         appendLine()

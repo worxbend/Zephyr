@@ -4,9 +4,11 @@ import com.worxbend.zephyr.data.EnvironmentSnapshot
 import com.worxbend.zephyr.data.SnapshotCandidate
 import com.worxbend.zephyr.domain.DesiredStateSourceKind
 import com.worxbend.zephyr.domain.InstallTarget
+import com.worxbend.zephyr.domain.MAX_TOOLCHAIN_PROFILE_NAME_LENGTH
 import com.worxbend.zephyr.settings.ToolchainProfile
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 
@@ -16,7 +18,7 @@ class DesiredStateTest {
         val desired =
             desiredStateFromProfile(
                 ToolchainProfile(
-                    "Backend\nteam",
+                    "Backend team",
                     listOf(InstallTarget("java", "21-tem"), InstallTarget("gradle", "9.0")),
                 ),
             )
@@ -25,6 +27,13 @@ class DesiredStateTest {
         assertEquals("Backend team", desired.sourceLabel)
         assertEquals(listOf("gradle", "java"), desired.candidates.map { it.candidate })
         assertFalse(desired.sourceLabel.contains('/'))
+
+        val maxLengthName = "p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+        val maxDesired =
+            desiredStateFromProfile(
+                ToolchainProfile(maxLengthName, listOf(InstallTarget("java", "21-tem"))),
+            )
+        assertEquals(maxLengthName, maxDesired.sourceLabel)
     }
 
     @Test
@@ -85,7 +94,7 @@ class DesiredStateTest {
     }
 
     @Test
-    fun validationRunsBeforeDeduplicationAndEmptyFilteringAndSanitizesC1Controls() {
+    fun validationRunsBeforeDeduplicationAndEmptyFilteringAndRejectsInvalidProfileNames() {
         // Duplicate candidate with an invalid version on the later entry must still be rejected.
         assertNull(
             desiredStateFromProfileOrNull(
@@ -125,14 +134,25 @@ class DesiredStateTest {
             ),
         )
 
-        val desiredWithC1 =
-            desiredStateFromProfile(
-                ToolchainProfile(
-                    "Backend\u0085Team\u009B1",
-                    listOf(InstallTarget("java", "21-tem")),
-                ),
+        val validTargets = listOf(InstallTarget("java", "21-tem"))
+        val invalidProfileNames =
+            listOf(
+                "Backend\nteam",
+                "Backend\u0085Team\u009B1",
+                " Backend",
+                "Backend ",
+                "p".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH + 1),
             )
-        assertEquals("Backend Team 1", desiredWithC1.sourceLabel)
+        invalidProfileNames.forEach { badName ->
+            val profile = ToolchainProfile(badName, validTargets)
+            assertNull(
+                desiredStateFromProfileOrNull(profile),
+                "Expected invalid profile name '$badName' to be rejected",
+            )
+            assertFailsWith<IllegalArgumentException> {
+                desiredStateFromProfile(profile)
+            }
+        }
     }
 
     @Test

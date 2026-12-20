@@ -246,4 +246,24 @@ class AtomicDocumentStoreTest {
             directory.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun readAndResolveRejectRegularFileParentAndRegularFileAncestor() {
+        val directory = operationTestDirectory("zephyr-regular-file-parent-")
+        try {
+            val fileAsDir = directory.resolve("not-a-directory")
+            Files.writeString(fileAsDir, "blocking regular file")
+
+            assertFailsWith<IllegalStateException> { AtomicDocumentStore(fileAsDir.resolve("journal")).read() }
+            assertFailsWith<IllegalStateException> { AtomicDocumentStore(fileAsDir.resolve("journal")).replace("payload") }
+            assertFailsWith<IllegalStateException> { AtomicDocumentStore(fileAsDir.resolve("nested/state/journal")).read() }
+            assertFailsWith<IllegalStateException> { AtomicDocumentStore(fileAsDir.resolve("nested/state/journal")).replace("payload") }
+            assertFailsWith<IllegalStateException> {
+                resolveValidatedParentDirectory(fileAsDir.resolve("nested/state"), create = false)
+            }
+            assertEquals("blocking regular file", Files.readString(fileAsDir))
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
 }

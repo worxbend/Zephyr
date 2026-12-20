@@ -37,6 +37,9 @@ data class DesiredToolchainState(
     init {
         require(schemaVersion == CURRENT_DESIRED_STATE_SCHEMA) { "Unsupported desired-state schema." }
         require(sourceLabel.isNotBlank()) { "A desired-state source label is required." }
+        require(sourceLabel.length <= MAX_TOOLCHAIN_PROFILE_NAME_LENGTH) {
+            "Desired-state source label cannot exceed $MAX_TOOLCHAIN_PROFILE_NAME_LENGTH characters."
+        }
         require(!sourceLabel.containsControlCharacters()) {
             "Desired-state source labels cannot contain control characters."
         }
@@ -153,3 +156,4 @@ fun calculateDesiredStateDrift(
 }
 
 const val CURRENT_DESIRED_STATE_SCHEMA = 1
+const val MAX_TOOLCHAIN_PROFILE_NAME_LENGTH = 120

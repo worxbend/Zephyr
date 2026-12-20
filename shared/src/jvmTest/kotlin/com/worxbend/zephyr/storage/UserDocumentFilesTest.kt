@@ -346,4 +346,37 @@ class UserDocumentFilesTest {
                 root.toFile().deleteRecursively()
             }
         }
+
+    @Test
+    fun oversizedWriteFailsBeforeResolvingPathsOrInvokingConfirmOverwrite() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-selected-oversized-write-")
+            try {
+                val existing = root.resolve("existing.txt")
+                Files.writeString(existing, "original")
+                var confirmCalled = false
+                val files = UserDocumentFiles(maxBytes = 8)
+
+                assertFailsWith<IllegalStateException> {
+                    files.write(existing, "123456789") {
+                        confirmCalled = true
+                        true
+                    }
+                }
+                assertFalse(confirmCalled, "confirmOverwrite must not run for an oversized document")
+                assertEquals("original", Files.readString(existing))
+
+                // Size check also runs before resolving a missing parent directory.
+                val missingParentTarget = root.resolve("nonexistent-dir/out.txt")
+                assertFailsWith<IllegalStateException> {
+                    files.write(missingParentTarget, "123456789") {
+                        confirmCalled = true
+                        true
+                    }
+                }
+                assertFalse(confirmCalled)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
 }
