@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -264,7 +265,10 @@ internal fun LocalOnlyScreen(
                     modifier = Modifier.fillMaxWidth().padding(LocalZephyrMetrics.current.panelPadding),
                     content = {
                         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            StatusDot(if (versionCount == 0) StatusTone.Success else StatusTone.Warning)
+                            StatusDot(
+                                if (versionCount == 0) StatusTone.Success else StatusTone.Warning,
+                                Modifier.clearAndSetSemantics {},
+                            )
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     if (versionCount == 0) "Environment is clean" else "Review before removing",

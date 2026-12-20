@@ -9,7 +9,7 @@ import kotlinx.coroutines.sync.withLock
 /** Exit requires acknowledgement; errors leave a visible retry path, not an implicit discard. */
 class AppShutdownCoordinator(
     private val settings: AppSettingsStore,
-    private val quiesceOperations: suspend () -> Unit,
+    private val quiesceOperations: suspend () -> Unit = { error("No default quiesce callback configured.") },
 ) {
     private val mutex = Mutex()
     private val acknowledgement = MutableStateFlow<SettingsCloseResult.Saved?>(null)

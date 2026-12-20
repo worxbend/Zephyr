@@ -21,12 +21,17 @@ import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageMeasurement
 import com.worxbend.zephyr.domain.StorageUnknownReason
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import okio.FileMetadata
 import okio.FileSystem
 import okio.ForwardingFileSystem
@@ -37,6 +42,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -1465,37 +1471,56 @@ class JvmSdkmanRepositoryTest {
             }
         }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun serializesOperationsPreventsProtectedLostUpdatesAndInvalidatesCacheOnHomeSwitch() =
-        runBlocking {
+        runTest {
             val root = sdkmanTestDirectory("sdkman-concurrency-r10-03-")
             try {
+                val testDispatcher = StandardTestDispatcher(testScheduler)
+
                 // 1. operationMutex serialization preserves active sibling staging directory during concurrent sweep
                 val homeA = root.resolve("home-a")
                 Files.createDirectories(homeA.resolve("candidates/gradle/9.0"))
-                val installEnteredHook = CompletableDeferred<Unit>()
+                val installEnteredChecksum = CompletableDeferred<Unit>()
                 val allowInstallFinish = CompletableDeferred<Unit>()
+                val setDefaultEntered = CompletableDeferred<Unit>()
                 val installRepo =
                     JvmSdkmanRepository(
                         fileSystem = FileSystem.SYSTEM,
                         sdkmanHomeResolver = { homeA.toString().toPath() },
-                        ioDispatcher = Dispatchers.IO,
+                        ioDispatcher = testDispatcher,
                         apiClient = StubSdkmanApiClient(),
-                        hookNormalizer = { candidate, version, platform, extractDir ->
-                            installEnteredHook.complete(Unit)
-                            runBlocking { allowInstallFinish.await() }
-                            SdkmanHookNormalizer.normalize(candidate, version, platform, extractDir)
+                        checksumVerifier = { artifact, checksums, enabled ->
+                            installEnteredChecksum.complete(Unit)
+                            allowInstallFinish.await()
+                            SdkmanChecksumVerifier.verify(artifact, checksums, enabled)
                         },
                     )
-                val installDeferred = async(Dispatchers.Default) { installRepo.install("kotlin", "2.5.0") }
-                installEnteredHook.await()
+                val installDeferred = async { installRepo.install("kotlin", "2.5.0") }
+                runCurrent()
+                assertTrue(installEnteredChecksum.isCompleted, "Install must reach checksum verification while holding operationMutex")
+                val activeStageBeforeConcurrent = Files.list(homeA.resolve("tmp/stage")).use { it.toList() }
+                assertTrue(activeStageBeforeConcurrent.isNotEmpty(), "Expected active op-* staging directory during install")
+
                 // While install holds operationMutex with an active tmp/stage/op-* dir, launch setDefault (which sweeps tmp/stage/op-*)
-                val setDefaultDeferred = async(Dispatchers.Default) { installRepo.setDefault("gradle", "9.0") }
-                // Active staging dir must still exist while install is paused because setDefault is serialized on operationMutex
+                val setDefaultDeferred =
+                    async {
+                        setDefaultEntered.complete(Unit)
+                        installRepo.setDefault("gradle", "9.0")
+                    }
+                runCurrent()
+                assertTrue(setDefaultEntered.isCompleted, "Concurrent setDefault coroutine must have started and attempted operationMutex")
+                assertFalse(setDefaultDeferred.isCompleted, "Concurrent setDefault must suspend on operationMutex")
                 val activeStageDirs = Files.list(homeA.resolve("tmp/stage")).use { it.toList() }
-                assertTrue(activeStageDirs.isNotEmpty(), "Active op-* staging directory must not be swept by concurrent operation")
-                assertFalse(setDefaultDeferred.isCompleted, "Concurrent setDefault must wait on operationMutex")
+                assertEquals(
+                    activeStageBeforeConcurrent,
+                    activeStageDirs,
+                    "Active op-* staging directory must not be swept by concurrent operation",
+                )
+
                 allowInstallFinish.complete(Unit)
+                runCurrent()
                 val installRes = installDeferred.await()
                 val defaultRes = setDefaultDeferred.await()
                 assertTrue(installRes.success, installRes.message)
@@ -1503,20 +1528,27 @@ class JvmSdkmanRepositoryTest {
                 assertTrue(Files.isDirectory(homeA.resolve("candidates/kotlin/2.5.0"), LinkOption.NOFOLLOW_LINKS))
 
                 // 2. protectedVersionsMutex prevents lost updates across concurrent setVersionProtected calls
-                val firstLoadEntered = CompletableDeferred<Unit>()
-                val allowFirstSave = CompletableDeferred<Unit>()
+                val pinIoQueue = ArrayDeque<Runnable>()
+                val pin1IoDispatched = CompletableDeferred<Unit>()
+                val pinIoDispatcher =
+                    object : CoroutineDispatcher() {
+                        override fun dispatch(
+                            context: CoroutineContext,
+                            block: Runnable,
+                        ) {
+                            pinIoQueue.addLast(block)
+                            pin1IoDispatched.complete(Unit)
+                        }
+                    }
+                val pin1Entered = CompletableDeferred<Unit>()
+                val pin2Entered = CompletableDeferred<Unit>()
                 val backingPins = AtomicReference(emptySet<ProtectedVersion>())
                 var loadCount = 0
                 val synchronizedStore =
                     object : ProtectedVersionStore {
                         override fun load(): Set<ProtectedVersion> {
-                            val current = backingPins.get()
                             loadCount += 1
-                            if (loadCount == 1) {
-                                firstLoadEntered.complete(Unit)
-                                runBlocking { allowFirstSave.await() }
-                            }
-                            return current
+                            return backingPins.get()
                         }
 
                         override fun save(versions: Set<ProtectedVersion>) {
@@ -1528,19 +1560,53 @@ class JvmSdkmanRepositoryTest {
                         fileSystem = FileSystem.SYSTEM,
                         sdkmanHomeResolver = { homeA.toString().toPath() },
                         protectedVersionStore = synchronizedStore,
-                        ioDispatcher = Dispatchers.IO,
+                        ioDispatcher = pinIoDispatcher,
                         apiClient = FailingSdkmanApiClient(),
                     )
-                val pin1 = async(Dispatchers.Default) { pinRepo.setVersionProtected("gradle", "9.0", true) }
-                firstLoadEntered.await()
-                val pin2 = async(Dispatchers.Default) { pinRepo.setVersionProtected("kotlin", "2.5.0", true) }
-                assertFalse(pin2.isCompleted, "Second setVersionProtected must serialize on protectedVersionsMutex")
-                allowFirstSave.complete(Unit)
+                val pin1 =
+                    async {
+                        pin1Entered.complete(Unit)
+                        pinRepo.setVersionProtected("gradle", "9.0", true)
+                    }
+                runCurrent()
+                assertTrue(pin1Entered.isCompleted)
+                assertTrue(pin1IoDispatched.isCompleted)
+                assertFalse(pin1.isCompleted, "pin1 must be paused inside protectedVersionsMutex awaiting pinIoDispatcher")
+                assertEquals(1, pinIoQueue.size)
+                assertEquals(0, loadCount)
+
+                val pin2 =
+                    async {
+                        pin2Entered.complete(Unit)
+                        pinRepo.setVersionProtected("kotlin", "2.5.0", true)
+                    }
+                runCurrent()
+                assertTrue(pin2Entered.isCompleted)
+                assertFalse(pin2.isCompleted, "pin2 must suspend on protectedVersionsMutex while pin1 holds it")
+                assertEquals(1, pinIoQueue.size, "pin2 must not dispatch to pinIoDispatcher until pin1 releases protectedVersionsMutex")
+
+                // Only pin1 executes on pinIoDispatcher while pin2 remains excluded by protectedVersionsMutex
+                pinIoQueue.removeFirst().run()
+                assertEquals(1, loadCount, "Only pin1 may load protected versions while holding protectedVersionsMutex")
+                runCurrent()
+                assertTrue(pin1.isCompleted)
+                assertFalse(pin2.isCompleted, "pin2 should now hold protectedVersionsMutex and wait on pinIoDispatcher")
+                assertEquals(1, pinIoQueue.size)
+
+                // Now pin2 runs on pinIoDispatcher, observes pin1's saved state, and saves the merged set
+                pinIoQueue.removeFirst().run()
+                assertEquals(2, loadCount)
+                runCurrent()
                 assertTrue(pin1.await().success)
                 assertTrue(pin2.await().success)
+
+                val pinsDeferred = async { pinRepo.protectedVersions() }
+                runCurrent()
+                pinIoQueue.removeFirst().run()
+                runCurrent()
                 assertEquals(
                     setOf(ProtectedVersion("gradle", "9.0"), ProtectedVersion("kotlin", "2.5.0")),
-                    pinRepo.protectedVersions(),
+                    pinsDeferred.await(),
                 )
 
                 // 3. Injected sdkmanHomeResolver switching from homeA to homeB invalidates catalog cache
@@ -1552,6 +1618,7 @@ class JvmSdkmanRepositoryTest {
                     JvmSdkmanRepository(
                         fileSystem = FileSystem.SYSTEM,
                         sdkmanHomeResolver = { activeHome.get() },
+                        ioDispatcher = testDispatcher,
                         apiClient = switchApi,
                     )
                 val catalogA = switchRepo.catalog()
@@ -1565,6 +1632,176 @@ class JvmSdkmanRepositoryTest {
                 assertEquals(2, switchApi.calls.count { it == "fetchCandidatesCatalogRaw" })
                 assertFalse(catalogB.first { it.name == "kotlin" }.isInstalled)
                 assertTrue(catalogB.first { it.name == "java" }.isInstalled)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun catalogRefreshErrorsConnectivitySelfUpdateMissingHomeBootstrapEmptyAndCurrentLinkEdgeCases(): Unit =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-repo-r10-05-")
+            try {
+                // 1. catalog(refreshMetadata = true) success & failure continuation
+                val refreshHome = root.resolve("refresh-home")
+                Files.createDirectories(refreshHome.resolve("candidates"))
+                val refreshOkApi = StubSdkmanApiClient()
+                val refreshOkRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { refreshHome.toString().toPath() },
+                        apiClient = refreshOkApi,
+                    )
+                val refreshedCatalog = refreshOkRepo.catalog(refreshMetadata = true)
+                assertTrue(refreshedCatalog.any { it.name == "kotlin" })
+                assertTrue("fetchCandidateIds" in refreshOkApi.calls)
+                assertEquals("java,kotlin,gradle", Files.readString(refreshHome.resolve("var/candidates")))
+
+                val refreshFailContinueApi =
+                    object : StubSdkmanApiClient() {
+                        override suspend fun fetchCandidateIds(
+                            config: SdkmanConfig,
+                            timeout: kotlin.time.Duration,
+                        ): List<String> = throw SdkmanApiException("metadata endpoint down", statusCode = 502)
+                    }
+                val refreshContinueRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { refreshHome.toString().toPath() },
+                        apiClient = refreshFailContinueApi,
+                    )
+                val continuedCatalog = refreshContinueRepo.catalog(refreshMetadata = true)
+                assertTrue(continuedCatalog.any { it.name == "java" })
+
+                // 2. catalog() API error & unparseable response
+                val failingCatalogApi =
+                    object : StubSdkmanApiClient() {
+                        override suspend fun fetchCandidatesCatalogRaw(
+                            config: SdkmanConfig,
+                            timeout: kotlin.time.Duration,
+                        ): String = throw SdkmanApiException("Failed https://u:secretpass@api.example for $refreshHome")
+                    }
+                val apiErrorRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { refreshHome.toString().toPath() },
+                        apiClient = failingCatalogApi,
+                    )
+                val apiFailure = assertFailsWith<IllegalStateException> { apiErrorRepo.catalog() }
+                assertFalse("secretpass" in apiFailure.message.orEmpty())
+                assertFalse(refreshHome.toString() in apiFailure.message.orEmpty())
+
+                val unparseableRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { refreshHome.toString().toPath() },
+                        apiClient = StubSdkmanApiClient(catalogRaw = "<html>unexpected proxy page</html>"),
+                    )
+                val parseFailure = assertFailsWith<IllegalStateException> { unparseableRepo.catalog() }
+                assertTrue("no parseable packages" in parseFailure.message.orEmpty())
+
+                // 3. checkConnectivity() unexpected exception -> Indeterminate
+                val throwingHealthApi =
+                    object : StubSdkmanApiClient() {
+                        override suspend fun probeHealth(
+                            config: SdkmanConfig,
+                            timeout: kotlin.time.Duration,
+                        ): com.worxbend.zephyr.domain.ConnectivityDiagnostic = throw IllegalStateException("TLS context error")
+                    }
+                val healthRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { refreshHome.toString().toPath() },
+                        apiClient = throwingHealthApi,
+                    )
+                val connStatus = healthRepo.checkConnectivity()
+                assertEquals(ConnectivityState.Offline, connStatus.state)
+                assertEquals(ConnectivityOutcome.Indeterminate, connStatus.diagnostic?.outcome)
+
+                // 4. selfUpdate() on missing home returns Failed without calling API
+                val missingHome = root.resolve("missing-self-update")
+                val missingHomeRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { missingHome.toString().toPath() },
+                        apiClient = FailingSdkmanApiClient("selfUpdate on missing home must not call API"),
+                    )
+                val selfUpdateMissing = assertIs<SdkmanSelfUpdateStatus.Failed>(missingHomeRepo.selfUpdate())
+                assertFalse(selfUpdateMissing.indeterminate)
+
+                // 5. install() bootstrapping an existing empty $SDKMAN_DIR (no candidates/ yet)
+                val emptyExistingHome = root.resolve("empty-existing-home")
+                Files.createDirectories(emptyExistingHome)
+                val emptyHomeRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { emptyExistingHome.toString().toPath() },
+                        apiClient = StubSdkmanApiClient(),
+                    )
+                assertFalse(emptyHomeRepo.detect().isInstalled)
+                val bootstrapInstall = emptyHomeRepo.install("kotlin", "2.5.0")
+                assertTrue(bootstrapInstall.success, bootstrapInstall.message)
+                assertTrue(emptyHomeRepo.detect().isInstalled)
+                assertTrue(Files.isDirectory(emptyExistingHome.resolve("candidates/kotlin/2.5.0"), LinkOption.NOFOLLOW_LINKS))
+                assertTrue(Files.isRegularFile(emptyExistingHome.resolve("var/platform"), LinkOption.NOFOLLOW_LINKS))
+                assertTrue(Files.isRegularFile(emptyExistingHome.resolve("etc/config"), LinkOption.NOFOLLOW_LINKS))
+
+                // 6. Broken vs unverifiable `current` links in setDefault() and cleanLocalOnly()
+                val brokenLinkHome = root.resolve("broken-current-home")
+                Files.createDirectories(brokenLinkHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(brokenLinkHome.resolve("candidates/gradle/9.0"))
+                Files.createSymbolicLink(
+                    brokenLinkHome.resolve("candidates/gradle/current"),
+                    java.nio.file.Path
+                        .of("deleted-version"),
+                )
+                val localOnlyApi = StubSdkmanApiClient(versionsByCandidate = mutableMapOf("gradle" to listOf("9.0")))
+                val brokenLinkRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { brokenLinkHome.toString().toPath() },
+                        apiClient = localOnlyApi,
+                    )
+                // Broken current link allows cleaning confirmed local-only version and repairing via setDefault
+                val cleanedWithBrokenLink = brokenLinkRepo.cleanLocalOnly("gradle", listOf("8.0"))
+                assertTrue(cleanedWithBrokenLink.success, cleanedWithBrokenLink.message)
+                assertFalse(Files.exists(brokenLinkHome.resolve("candidates/gradle/8.0"), LinkOption.NOFOLLOW_LINKS))
+                val repairedDefault = brokenLinkRepo.setDefault("gradle", "9.0")
+                assertTrue(repairedDefault.success, repairedDefault.message)
+                assertEquals(
+                    java.nio.file.Path
+                        .of("9.0"),
+                    Files.readSymbolicLink(brokenLinkHome.resolve("candidates/gradle/current")),
+                )
+
+                val unverifiableHome = root.resolve("unverifiable-current-home")
+                Files.createDirectories(unverifiableHome.resolve("candidates/gradle/8.0"))
+                Files.createDirectories(unverifiableHome.resolve("candidates/gradle/9.0"))
+                Files.writeString(unverifiableHome.resolve("candidates/gradle/current"), "regular-file-not-symlink")
+                val unverifiableRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { unverifiableHome.toString().toPath() },
+                        apiClient = localOnlyApi,
+                    )
+                assertEquals(CommandOutcomeStatus.Indeterminate, unverifiableRepo.setDefault("gradle", "9.0").status)
+                assertEquals(CommandOutcomeStatus.Indeterminate, unverifiableRepo.cleanLocalOnly("gradle", listOf("8.0")).status)
+                assertTrue(Files.isDirectory(unverifiableHome.resolve("candidates/gradle/8.0"), LinkOption.NOFOLLOW_LINKS))
+
+                // 7. Untrusted remote evidence (empty remote version list) blocks cleanLocalOnly
+                val untrustedHome = root.resolve("untrusted-evidence-home")
+                Files.createDirectories(untrustedHome.resolve("candidates/gradle/8.0"))
+                val emptyRemoteApi = StubSdkmanApiClient(versionsByCandidate = mutableMapOf("gradle" to emptyList()))
+                val untrustedRepo =
+                    JvmSdkmanRepository(
+                        fileSystem = FileSystem.SYSTEM,
+                        sdkmanHomeResolver = { untrustedHome.toString().toPath() },
+                        apiClient = emptyRemoteApi,
+                    )
+                val untrustedOutcome = untrustedRepo.cleanLocalOnly("gradle", listOf("8.0"))
+                assertFalse(untrustedOutcome.success)
+                assertTrue("incomplete" in untrustedOutcome.message, untrustedOutcome.message)
+                assertTrue(Files.isDirectory(untrustedHome.resolve("candidates/gradle/8.0"), LinkOption.NOFOLLOW_LINKS))
             } finally {
                 root.toFile().deleteRecursively()
             }

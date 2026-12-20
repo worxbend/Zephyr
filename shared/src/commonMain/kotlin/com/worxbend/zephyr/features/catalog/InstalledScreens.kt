@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +52,7 @@ internal fun InstalledJdkScreen(
     var query by remember { mutableStateOf("") }
     var grouping by remember { mutableStateOf(JavaVersionGrouping.None) }
     val terminalLaunchController = rememberVersionTerminalLaunchController()
+    val terminalLaunchState by terminalLaunchController.state.collectAsState()
     val installed =
         remember(jdk?.installedVersions) {
             jdk
@@ -69,7 +71,7 @@ internal fun InstalledJdkScreen(
         }
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle("Installed JDK", "${installed.size} local Java version(s) managed by SDKMAN.")
-        terminalLaunchController.lastResult?.let { result ->
+        terminalLaunchState.lastResult?.let { result ->
             InlineFeedbackText(
                 message = result.message,
                 isError = !result.launched,
@@ -116,7 +118,7 @@ internal fun InstalledJdkScreen(
                         onToggleProtected = { onProtectionChange("java", versionIdentifier, !protected) },
                         onClean = { onClean("java", listOf(versionIdentifier)) },
                         cleanupEligible = versionIdentifier in cleanupVersions,
-                        terminalLaunching = terminalLaunchController.isLaunching("java", versionIdentifier),
+                        terminalLaunching = terminalLaunchState.isLaunching("java", versionIdentifier),
                         onOpenTerminal =
                             state.sdkmanStatus.home?.takeIf(String::isNotBlank)?.let { sdkmanHome ->
                                 { terminalLaunchController.launch(sdkmanHome, "java", versionIdentifier) }

@@ -89,7 +89,7 @@ class JvmTerminalLauncherTest {
 
     @Test
     fun workspaceTerminalUsesProjectDirectoryAndEnvironmentOnlyWithoutChangingDefaults() {
-        val project = Files.createTempDirectory("zephyr-terminal-project-")
+        val project = testScratchDirectory("zephyr-terminal-project-")
         try {
             var started: ProcessBuilder? = null
             val launcher =
@@ -135,7 +135,7 @@ class JvmTerminalLauncherTest {
 
     @Test
     fun workspaceTerminalRejectsSymlinkedProjectDirectory() {
-        val root = Files.createTempDirectory("zephyr-terminal-link-")
+        val root = testScratchDirectory("zephyr-terminal-link-")
         try {
             val project = Files.createDirectory(root.resolve("project"))
             val link = root.resolve("linked-project")
@@ -190,7 +190,7 @@ class JvmTerminalLauncherTest {
 
     @Test
     fun defaultValidatorRejectsUnvalidatedAndSymlinkedSdkmanHomesBeforeStartingProcess() {
-        val root = Files.createTempDirectory("zephyr-terminal-sdkman-validation-")
+        val root = testScratchDirectory("zephyr-terminal-sdkman-validation-")
         try {
             val project = Files.createDirectory(root.resolve("project"))
             var started = false
@@ -266,7 +266,7 @@ class JvmTerminalLauncherTest {
 
     @Test
     fun defaultValidatorRejectsSymlinkedCandidateVersionAndBinDirectoriesAndMissingVersions() {
-        val root = Files.createTempDirectory("zephyr-terminal-target-validation-")
+        val root = testScratchDirectory("zephyr-terminal-target-validation-")
         try {
             val project = Files.createDirectory(root.resolve("project"))
             val outsideDir = Files.createDirectories(root.resolve("outside/21.0.5-tem/bin"))
@@ -361,7 +361,7 @@ class JvmTerminalLauncherTest {
     fun activationScriptsHardenSymlinkChecksLocaleCasingAndDigitLeadingCandidateNames() {
         val realBash = File("/usr/bin/bash")
         assertTrue(realBash.canExecute(), "Expected /usr/bin/bash to be executable")
-        val root = Files.createTempDirectory("zephyr-terminal-script-exec-")
+        val root = testScratchDirectory("zephyr-terminal-script-exec-")
         try {
             val sdkmanHome = Files.createDirectory(root.resolve("sdkman"))
             val candidatesDir = Files.createDirectory(sdkmanHome.resolve("candidates"))
@@ -448,7 +448,7 @@ class JvmTerminalLauncherTest {
     fun activationScriptsRestoreSdkmanDirAvoidEmptyPathTrailingColonValidateTargetCountAndUnsetHandoffVars() {
         val realBash = File("/usr/bin/bash")
         assertTrue(realBash.canExecute(), "Expected /usr/bin/bash to be executable")
-        val root = Files.createTempDirectory("zephyr-terminal-hardening-")
+        val root = testScratchDirectory("zephyr-terminal-hardening-")
         try {
             val sdkmanHome = Files.createDirectory(root.resolve("sdkman"))
             val javaBinDir = Files.createDirectories(sdkmanHome.resolve("candidates/java/21.0.5-tem/bin"))
@@ -573,7 +573,7 @@ class JvmTerminalLauncherTest {
     @Test
     fun asyncLaunchMethodsUseInjectedIoDispatcher() =
         runTest {
-            val project = Files.createTempDirectory("zephyr-terminal-async-")
+            val project = testScratchDirectory("zephyr-terminal-async-")
             try {
                 val ioDispatcher = RecordingDispatcher(StandardTestDispatcher(testScheduler))
                 var starts = 0
@@ -607,7 +607,7 @@ class JvmTerminalLauncherTest {
 
     @Test
     fun rejectsRelativeSdkmanHomeBeforeValidationAndExportsNormalizedAbsolutePath() {
-        val project = Files.createTempDirectory("zephyr-terminal-relative-")
+        val project = testScratchDirectory("zephyr-terminal-relative-")
         try {
             var validatorCalled = false
             var started: ProcessBuilder? = null
@@ -705,7 +705,7 @@ class JvmTerminalLauncherTest {
     fun activationScriptsNeverExecuteDecoyTrFromPathAndRejectTraversalOrInvalidEnvVars() {
         val realBash = File("/usr/bin/bash")
         assertTrue(realBash.canExecute(), "Expected /usr/bin/bash to be executable")
-        val root = Files.createTempDirectory("zephyr-terminal-decoy-tr-")
+        val root = testScratchDirectory("zephyr-terminal-decoy-tr-")
         try {
             val workspace = Files.createDirectory(root.resolve("workspace"))
             val sdkmanHome = Files.createDirectory(root.resolve("sdkman"))
@@ -726,7 +726,7 @@ class JvmTerminalLauncherTest {
 
             val singleScript = terminalCommand(executable, realBash).last()
             val workspaceScript = workspaceTerminalCommand(executable, realBash).last()
-            val poisonedPath = ".:${System.getenv("PATH").orEmpty()}"
+            val poisonedPath = ".:/usr/bin:/bin"
 
             val singleProcess =
                 ProcessBuilder(realBash.absolutePath, "-c", singleScript)
@@ -801,6 +801,116 @@ class JvmTerminalLauncherTest {
                         }.start()
                 assertEquals(1, badWorkspace.waitFor(), "Expected workspace script to reject ($badCandidate, $badVersion)")
             }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun activationScriptsRejectRelativeSdkmanDirEdgeIdentifiersAndNonAsciiGlobRanges() {
+        val realBash = File("/usr/bin/bash")
+        assertTrue(realBash.canExecute(), "Expected /usr/bin/bash to be executable")
+        val root = testScratchDirectory("zephyr-terminal-shell-validation-")
+        try {
+            val sdkmanHome = Files.createDirectory(root.resolve("sdkman"))
+            val candidatesDir = Files.createDirectory(sdkmanHome.resolve("candidates"))
+            // Create real directories on disk for every rejected identifier so exit 1 proves validation rejection.
+            Files.createDirectories(candidatesDir.resolve("java/21.0.5-tem/bin"))
+            Files.createDirectories(candidatesDir.resolve("java/CURRENT/bin"))
+            Files.createDirectories(candidatesDir.resolve("java/21./bin"))
+            Files.createDirectories(candidatesDir.resolve("java/.hidden/bin"))
+            Files.createDirectories(candidatesDir.resolve("java/_leading/bin"))
+            Files.createDirectories(candidatesDir.resolve("java/+leading/bin"))
+            Files.createDirectories(candidatesDir.resolve("java/-leading/bin"))
+            Files.createDirectories(candidatesDir.resolve("-java/21.0.5-tem/bin"))
+            Files.createDirectories(candidatesDir.resolve("Java/21.0.5-tem/bin"))
+            val envDumpShell = writeScratchExecutable(root, "dump-shell", "printf 'OK\\n'\n").toFile()
+
+            val singleScript = terminalCommand(executable, realBash).last()
+            val workspaceScript = workspaceTerminalCommand(executable, realBash).last()
+
+            // Relative ZEPHYR_SDKMAN_DIR must be rejected even when the relative directory exists under CWD.
+            val relativeSingle =
+                ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                    .directory(root.toFile())
+                    .apply {
+                        environment()["ZEPHYR_SDKMAN_DIR"] = "sdkman"
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "java"
+                        environment()["ZEPHYR_SDKMAN_VERSION"] = "21.0.5-tem"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            assertEquals(1, relativeSingle.waitFor(), "Expected single script to reject relative ZEPHYR_SDKMAN_DIR")
+
+            val relativeWorkspace =
+                ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
+                    .directory(root.toFile())
+                    .apply {
+                        environment()["ZEPHYR_SDKMAN_DIR"] = "sdkman"
+                        environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "1"
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = "java"
+                        environment()["ZEPHYR_SDKMAN_VERSION_0"] = "21.0.5-tem"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            assertEquals(1, relativeWorkspace.waitFor(), "Expected workspace script to reject relative ZEPHYR_SDKMAN_DIR")
+
+            val rejectedPairs =
+                listOf(
+                    "java" to "CURRENT",
+                    "-java" to "21.0.5-tem",
+                    "java" to "21.",
+                    "java" to ".hidden",
+                    "java" to "_leading",
+                    "java" to "+leading",
+                    "java" to "-leading",
+                )
+            rejectedPairs.forEach { (badCandidate, badVersion) ->
+                val badSingle =
+                    ProcessBuilder(realBash.absolutePath, "-c", singleScript)
+                        .apply {
+                            environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                            environment()["ZEPHYR_SDKMAN_CANDIDATE"] = badCandidate
+                            environment()["ZEPHYR_SDKMAN_VERSION"] = badVersion
+                            environment()["SHELL"] = envDumpShell.absolutePath
+                        }.start()
+                assertEquals(1, badSingle.waitFor(), "Expected single script to reject ($badCandidate, $badVersion)")
+
+                val badWorkspace =
+                    ProcessBuilder(realBash.absolutePath, "-c", workspaceScript)
+                        .apply {
+                            environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                            environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "1"
+                            environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = badCandidate
+                            environment()["ZEPHYR_SDKMAN_VERSION_0"] = badVersion
+                            environment()["SHELL"] = envDumpShell.absolutePath
+                        }.start()
+                assertEquals(1, badWorkspace.waitFor(), "Expected workspace script to reject ($badCandidate, $badVersion)")
+            }
+
+            // Even when caller disables globasciiranges under a UTF-8 collation locale, uppercase candidate must be rejected.
+            val singleWithGlobRangesDisabled =
+                ProcessBuilder(realBash.absolutePath, "-c", "shopt -u globasciiranges\n$singleScript")
+                    .apply {
+                        environment()["LC_ALL"] = "en_US.UTF-8"
+                        environment()["LANG"] = "en_US.UTF-8"
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE"] = "Java"
+                        environment()["ZEPHYR_SDKMAN_VERSION"] = "21.0.5-tem"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            assertEquals(1, singleWithGlobRangesDisabled.waitFor(), "Expected single script to enforce ASCII glob ranges")
+
+            val workspaceWithGlobRangesDisabled =
+                ProcessBuilder(realBash.absolutePath, "-c", "shopt -u globasciiranges\n$workspaceScript")
+                    .apply {
+                        environment()["LC_ALL"] = "en_US.UTF-8"
+                        environment()["LANG"] = "en_US.UTF-8"
+                        environment()["ZEPHYR_SDKMAN_DIR"] = sdkmanHome.toString()
+                        environment()["ZEPHYR_SDKMAN_TARGET_COUNT"] = "1"
+                        environment()["ZEPHYR_SDKMAN_CANDIDATE_0"] = "Java"
+                        environment()["ZEPHYR_SDKMAN_VERSION_0"] = "21.0.5-tem"
+                        environment()["SHELL"] = envDumpShell.absolutePath
+                    }.start()
+            assertEquals(1, workspaceWithGlobRangesDisabled.waitFor(), "Expected workspace script to enforce ASCII glob ranges")
         } finally {
             root.toFile().deleteRecursively()
         }

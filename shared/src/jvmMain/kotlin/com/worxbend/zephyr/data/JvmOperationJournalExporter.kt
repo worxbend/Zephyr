@@ -2,6 +2,7 @@ package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.domain.JournalExportResult
 import com.worxbend.zephyr.domain.OperationJournalEntry
+import com.worxbend.zephyr.storage.runInterruptibleStorageIo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
@@ -19,18 +20,20 @@ internal class JvmOperationJournalExporter(
     override suspend fun export(entries: List<OperationJournalEntry>): JournalExportResult =
         withContext(Dispatchers.IO) {
             require(entries.isNotEmpty()) { "The operation journal is empty." }
-            val directory = outputDirectory().toAbsolutePath().normalize()
-            Files.createDirectories(directory)
             val timestamp = FILE_TIMESTAMP_FORMAT.format(Instant.ofEpochMilli(clock()).atZone(ZoneId.systemDefault()))
             val content = entries.toCsv(sensitivePaths())
             val destination =
-                writeUniqueExportFile(
-                    directory = directory,
-                    stem = "zephyr-operation-journal-$timestamp",
-                    extension = ".csv",
-                    content = content,
-                    writeFile = writeFile,
-                )
+                runInterruptibleStorageIo {
+                    val directory = outputDirectory().toAbsolutePath().normalize()
+                    Files.createDirectories(directory)
+                    writeUniqueExportFile(
+                        directory = directory,
+                        stem = "zephyr-operation-journal-$timestamp",
+                        extension = ".csv",
+                        content = content,
+                        writeFile = writeFile,
+                    )
+                }
             JournalExportResult(destination.toString(), entries.size)
         }
 }

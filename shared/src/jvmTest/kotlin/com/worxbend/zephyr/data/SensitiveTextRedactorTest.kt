@@ -573,4 +573,91 @@ class SensitiveTextRedactorTest {
             assertTrue(redacted.endsWith(":<redacted-path>"))
         }
     }
+
+    @Test
+    fun fallbackUrlRedactionPreservesAmpersandInUserinfoOutsideQueryAndSplitsInsideQuery() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val cases =
+            listOf(
+                "http://alice:p;s&w@proxy.example.com:8080/path" to
+                    "http://<redacted-credentials>@proxy.example.com:8080/path",
+                "Failed? https://alice:a;b&c@proxy.example.com/api" to
+                    "Failed? https://<redacted-credentials>@proxy.example.com/api",
+                "https://outer.test/go?next=https://clean.example.test;x&contact=bob@example.com" to
+                    "https://outer.test/go?next=https://clean.example.test;x&contact=bob@example.com",
+                "https://outer.test/go?next=https://alice:p;s@inner.test/v1&contact=bob@example.com" to
+                    "https://outer.test/go?next=https://<redacted-credentials>@inner.test/v1&contact=bob@example.com",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            assertFalse(actual.contains("p;s&w"), "leaked password for $input: $actual")
+            assertFalse(actual.contains("a;b&c"), "leaked password for $input: $actual")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
+
+    @Test
+    fun delimitedAuthHeaderScanningRespectsQuotesEnclosingDelimitersAndMultiParameterSchemes() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val cases =
+            listOf(
+                "Authorization=Bearer tok]en" to "Authorization=<redacted-credentials>",
+                "Authorization=Bearer tok)en" to "Authorization=<redacted-credentials>",
+                "Authorization=Bearer tok}en" to "Authorization=<redacted-credentials>",
+                "Authorization=Bearer tok,secret" to "Authorization=<redacted-credentials>",
+                "Authorization=Bearer tok;secret" to "Authorization=<redacted-credentials>",
+                """Authorization=Digest username="Mufasa", realm="testrealm", response="secret-hash"""" to
+                    "Authorization=<redacted-credentials>",
+                """{Authorization=Digest username="Mufasa", realm="a}b", response="secret-hash"}""" to
+                    "{Authorization=<redacted-credentials>}",
+                """{"Authorization": Digest username="Mufasa", realm="test,realm", response="secret-hash"}""" to
+                    """{"Authorization": <redacted-credentials>}""",
+                """{Authorization=Bearer tok"a,b"c, Host=proxy.example.com}""" to
+                    """{Authorization=<redacted-credentials>, Host=proxy.example.com}""",
+                """{Authorization=Bearer tok]en, Host=proxy.example.com}""" to
+                    """{Authorization=<redacted-credentials>, Host=proxy.example.com}""",
+                """(Authorization=Bearer tok[1]2, Host=proxy.example.com)""" to
+                    """(Authorization=<redacted-credentials>, Host=proxy.example.com)""",
+                """{Authorization=Basic dXNlcjpwYXNz==, Host=proxy.example.com}""" to
+                    """{Authorization=<redacted-credentials>, Host=proxy.example.com}""",
+                "{Authorization=}" to "{Authorization=}",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            assertFalse(actual.contains("secret"), "leaked secret for $input: $actual")
+            assertFalse(actual.contains("tok]en"), "truncated token for $input: $actual")
+            assertFalse(actual.contains("tok)en"), "truncated token for $input: $actual")
+            assertFalse(actual.contains("tok}en"), "truncated token for $input: $actual")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
+
+    @Test
+    fun redactsJsonEscapedDoubleQuotedPathsWithoutSwallowingTrailingProse() {
+        val redactor = SensitiveTextRedactor(emptyList())
+        val cases =
+            listOf(
+                """\"/home/alice/secret.txt\" (HTTP 500)""" to
+                    """\"<redacted-path>\" (HTTP 500)""",
+                """{"error": "Failed to open \"/home/alice/secret.txt\" (HTTP 500)", "status": 500}""" to
+                    """{"error": "Failed to open \"<redacted-path>\" (HTTP 500)", "status": 500}""",
+                """{"error": "Failed to open \"/home/alice/my secret.txt\" (HTTP 500)", "status": 500}""" to
+                    """{"error": "Failed to open \"<redacted-path>\" (HTTP 500)", "status": 500}""",
+                """{"error": "Failed to open \"C:\\Users\\alice\\secret.txt\" (HTTP 500)", "status": 500}""" to
+                    """{"error": "Failed to open \"<redacted-path>\" (HTTP 500)", "status": 500}""",
+                """{"error": "Failed to open \"C:\\Users\\alice\\secret\\\" (HTTP 500)", "status": 500}""" to
+                    """{"error": "Failed to open \"<redacted-path>\" (HTTP 500)", "status": 500}""",
+                """{"error": "Unclosed \"/home/alice/secret.txt (HTTP 500)", "status": 500}""" to
+                    """{"error": "Unclosed \"<redacted-path>)", "status": 500}""",
+            )
+        cases.forEach { (input, expected) ->
+            val actual = redactor.redact(input)
+            kotlin.test.assertEquals(expected, actual, "input=$input")
+            assertFalse(actual.contains("alice"), "leaked username for $input: $actual")
+            assertFalse(actual.contains("secret.txt"), "leaked filename for $input: $actual")
+            kotlin.test.assertEquals(actual, redactor.redact(actual), "idempotency failed for $input")
+        }
+    }
 }

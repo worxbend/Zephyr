@@ -210,7 +210,7 @@ internal fun selfUpdateShortLabel(status: SdkmanSelfUpdateStatus): String =
         SdkmanSelfUpdateStatus.NotChecked -> "not checked"
         SdkmanSelfUpdateStatus.UpToDate -> "up to date"
         SdkmanSelfUpdateStatus.Updated -> "updated"
-        is SdkmanSelfUpdateStatus.Failed -> "failed"
+        is SdkmanSelfUpdateStatus.Failed -> if (status.indeterminate) "could not verify" else "failed"
     }
 
 internal fun metadataShortLabel(status: CandidateMetadataStatus): String =

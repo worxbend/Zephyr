@@ -13,7 +13,9 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -27,11 +29,18 @@ import com.worxbend.zephyr.domain.ActivitySeverity
 import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.ConnectivityState
+import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.SdkmanStatus
+import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.features.catalog.BrowseScreen
 import com.worxbend.zephyr.features.maintenance.BatchUninstallScreen
+import com.worxbend.zephyr.features.maintenance.LocalOnlyScreen
+import com.worxbend.zephyr.features.tasks.OperationHistoryScreen
 import com.worxbend.zephyr.settings.AppSettings
+import com.worxbend.zephyr.settings.CleanupGracePeriod
+import com.worxbend.zephyr.settings.MetadataRefreshSchedule
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -229,5 +238,112 @@ class ZephyrAccessibilityTest {
                 viewModel.close()
             }
             assertEquals(emptyList(), repositoryCalls.unexpectedCalls)
+        }
+
+    @Test
+    fun decorativeStatusDotsEmitNoSpuriousStatusDescriptions() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            var screen by mutableStateOf("metrics-and-bar")
+            val runningEntry = OperationJournalEntry(10L, SdkmanTransaction.Install("gradle", "9.0"), 1_000L)
+            setContent {
+                CompositionLocalProvider(LocalAppServices provides ports.services) {
+                    ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                        when (screen) {
+                            "metrics-and-bar" -> {
+                                Column {
+                                    ZephyrMetricTile(
+                                        label = "Installed SDKs",
+                                        value = "3",
+                                        detail = "5 total versions",
+                                        tone = StatusTone.Accent,
+                                    )
+                                    WorkbenchStatusBar(
+                                        model =
+                                            WorkbenchStatusBarModel(
+                                                busyLabel = null,
+                                                localOnlyAudit = null,
+                                                connectivityState = ConnectivityState.Checking,
+                                                candidateCount = 3,
+                                                jdkSubtitle = "Default JDK: 21.0.5-tem",
+                                                catalogCachedAtEpochMillis = null,
+                                                retryLabel = null,
+                                                sdkmanHome = "/sdkman",
+                                                sdkmanVersionLabel = "Zephyr Native Core",
+                                            ),
+                                        compact = false,
+                                        showSdkmanHome = false,
+                                        metadataRefreshSchedule = MetadataRefreshSchedule.Off,
+                                        onRetryFailedLocalOnlyReads = {},
+                                    )
+                                    WorkbenchStatusBar(
+                                        model =
+                                            WorkbenchStatusBarModel(
+                                                busyLabel = null,
+                                                localOnlyAudit = null,
+                                                connectivityState = ConnectivityState.Online,
+                                                candidateCount = 3,
+                                                jdkSubtitle = "Default JDK: 21.0.5-tem",
+                                                catalogCachedAtEpochMillis = null,
+                                                retryLabel = null,
+                                                sdkmanHome = "/sdkman",
+                                                sdkmanVersionLabel = "Zephyr Native Core",
+                                            ),
+                                        compact = false,
+                                        showSdkmanHome = false,
+                                        metadataRefreshSchedule = MetadataRefreshSchedule.Off,
+                                        onRetryFailedLocalOnlyReads = {},
+                                    )
+                                }
+                            }
+
+                            "history" -> {
+                                OperationHistoryScreen(
+                                    state =
+                                        memoryReady().copy(
+                                            operationLedgerError = "Ledger write failed",
+                                            operationJournal = listOf(runningEntry),
+                                        ),
+                                    onExport = {},
+                                    onOpenUpdateCenter = {},
+                                    onRecovery = { _, _ -> },
+                                    onResume = {},
+                                )
+                            }
+
+                            else -> {
+                                LocalOnlyScreen(
+                                    state = memoryReady(),
+                                    cleanupGracePeriod = CleanupGracePeriod.Off,
+                                    reviewDueVersions = emptySet(),
+                                    onNavigate = {},
+                                    onScan = {},
+                                    onRetryFailed = {},
+                                    onClean = { _, _ -> },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+
+            onNodeWithText("Installed SDKs").assertExists()
+            onNodeWithText("Checking").assertExists()
+            onNodeWithText("Online").assertExists()
+            onAllNodesWithContentDescription("In progress status", useUnmergedTree = true).assertCountEquals(0)
+            onAllNodesWithContentDescription("Healthy status", useUnmergedTree = true).assertCountEquals(0)
+
+            runOnIdle { screen = "history" }
+            waitForIdle()
+            onNodeWithText("Operation ledger unavailable").assertExists()
+            onAllNodesWithContentDescription("Error status", useUnmergedTree = true).assertCountEquals(0)
+            onAllNodesWithContentDescription("In progress status", useUnmergedTree = true).assertCountEquals(0)
+
+            runOnIdle { screen = "local-only" }
+            waitForIdle()
+            onNodeWithText("Environment is clean").assertExists()
+            onAllNodesWithContentDescription("Healthy status", useUnmergedTree = true).assertCountEquals(0)
+            onAllNodesWithContentDescription("Attention status", useUnmergedTree = true).assertCountEquals(0)
         }
 }

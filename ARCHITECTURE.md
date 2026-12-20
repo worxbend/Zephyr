@@ -36,8 +36,9 @@ migration from a renamed directory.
 ## Enforced static rules
 
 `tools/architecture_check.py` scans **all production `commonMain` Kotlin files**
-and **all `jvmMain` native SDKMAN core files** (every Kotlin file under
-`shared/src/jvmMain/kotlin/com/worxbend/zephyr/sdkman` as well as any
+and **all production `jvmMain` Kotlin files** (enforcing `PACKAGE_DIRECTORY`
+across all of `jvmMain`, and enforcing `SDKMAN_CORE_NATIVE` on every Kotlin file
+under `shared/src/jvmMain/kotlin/com/worxbend/zephyr/sdkman` as well as any
 `jvmMain` file declaring `com.worxbend.zephyr.sdkman` or a subpackage),
 including newly added files. It fails closed with exit status `2` if either
 `commonMain` or `jvmMain/sdkman` (`SDKMAN_CORE`) is missing or contains zero
@@ -61,27 +62,39 @@ platform APIs.
   packages are auto-discovered from source during repository checks; ordinary
   pure `create…` helpers in `commonMain` are not banned by naming alone.
 - `CORE_DEPENDENCY`: `domain`, `application`, `actions`, `logging`, `data`, and
-  `settings` reject Compose and Okio and enforce the inward import directions in
-  the table. Presenters reject Compose and Okio. Nonvisual `runtime` and
-  `viewmodel` packages reject Compose, Okio, and `features` dependencies.
-  Qualified references are checked too. Common coroutines are permitted.
+  `settings` enforce the inward import directions in the table and reject all
+  nonvisual-forbidden prefixes (`androidx.compose`, `org.jetbrains.compose`,
+  `zephyr.shared.generated.resources`, `androidx.lifecycle`,
+  `androidx.savedstate`, `androidx.navigationevent`, and `okio`). Feature
+  presenters and non-screen feature helpers (files under `features/` not ending
+  in `Screen.kt` or `Screens.kt`) reject those same nonvisual-forbidden
+  prefixes. Nonvisual `runtime` and `viewmodel` packages reject those prefixes
+  as well as `features` dependencies. Qualified references are checked too.
+  Common coroutines are permitted.
 - `PRESENTER_DEPENDENCY`: feature presenters cannot reference JVM adapter
   `sdkman`/`storage` packages; depend on common service ports instead.
 - `COMMON_LIFECYCLE`: common code cannot directly use process/thread APIs or
   `GlobalScope`; lifecycle ownership must be explicit.
 - `SDKMAN_CORE_NATIVE`: every file under `jvmMain/sdkman` (`SDKMAN_CORE`) or
   declaring `com.worxbend.zephyr.sdkman` rejects `ProcessBuilder`, `Process`,
-  `ProcessHandle`, `Runtime`, `org.apache.commons.exec`, process-spawning `data`
-  adapters (`SecretToolExecutor`, `JvmTerminalLauncher`, `JvmBrowserLauncher`,
-  `JvmDesktopNotificationService`) via direct, qualified, member, or aliased
-  imports/references, and remote `(?:^|/)hooks/` endpoint literals (case-insensitive,
-  decoding `\uXXXX` escapes in non-raw string literals before matching).
+  `ProcessHandle`, `Runtime`, external/desktop process prefixes
+  (`org.apache.commons.exec`, `java.awt.Desktop`, including `java.awt.*`
+  wildcard imports), process-spawning adapters, platform helpers, and factories
+  (`SecretToolExecutor`, `SecretToolProxyStore`, `JvmTerminalLauncher`,
+  `JvmBrowserLauncher`, `JvmDesktopNotificationService`,
+  `JvmProxyConfigurationService`, `readGsettings`, `isSystemDarkMode`,
+  `isSystemReducedMotion`, `createTerminalLauncher`, `createBrowserLauncher`,
+  `createDesktopNotificationService`, `createProxyConfigurationService`,
+  `createDesktopProxyConfigurationService`) via direct, qualified, member, or
+  aliased imports/references, and remote `(?:^|/)hooks/` endpoint literals
+  (case-insensitive, decoding `\uXXXX` escapes in non-raw string literals before
+  matching).
 - `PACKAGE_DIRECTORY`: every `commonMain` file declares exactly the package of
   its directory under `commonMain/kotlin` (for example
   `features/catalog/…` is `com.worxbend.zephyr.features.catalog`), and every
-  `jvmMain` file under `SDKMAN_CORE` or declaring `com.worxbend.zephyr.sdkman`
-  must declare the exact package matching its directory under `jvmMain/kotlin`.
-  A missing header is the default package and is reported. No file is exempt.
+  `jvmMain` file declares exactly the package matching its directory under
+  `jvmMain/kotlin`. A missing header is the default package and is reported.
+  No file is exempt.
 
 Both the declared package and directory determine core and `sdkman` scopes, and
 `PACKAGE_DIRECTORY` requires them to agree, so moving the file or renaming its
@@ -279,15 +292,16 @@ References: [ktlint CLI](https://ktlint.github.io/ktlint/1.8.0/install/cli/),
 Root Gradle verification (`env -u TMPDIR ./gradlew check kotlinFormatCheck --console=plain`)
 executes root architecture, dependency-audit, site-builder, formatting, and
 shared/desktop test and coverage checks. Root `./gradlew check` JUnit XML
-reports **1,004 Kotlin/Compose tests in 95 suites** (`shared`: **334**
-`commonTest` tests in **48** suites and **656** `jvmTest` tests in **46**
-suites; `desktopApp`: **14** tests in **1** suite), with zero failures, errors,
-or skips. The architecture checker has **51 passing synthetic tests** and scans
-**108 production `commonMain` Kotlin files** and **14 `jvmMain/sdkman` Kotlin
-files** with **0 violations** (alongside **9** dependency-audit tests and **19**
-site-builder tests in `tools/`). Packaging contract suites separately pass
-**76 tests** (**18** release, **18** Snap/store-listing, **20** AppImage,
-**20** Flatpak).
+reports **1,080 Kotlin/Compose tests in 95 suites** (`shared`: **353**
+`commonTest` tests in **48** suites and **710** `jvmTest` tests in **46**
+suites; `desktopApp`: **17** tests in **1** suite), with zero failures, errors,
+or skips. The architecture checker has **54 passing synthetic tests** and scans
+**108 production `commonMain` Kotlin files** and **42 `jvmMain` Kotlin files**
+(including **14 `jvmMain/sdkman` Kotlin files**) with **0 violations**
+(alongside **10** dependency-audit tests and **23** site-builder tests in
+`tools/`, **87** Python tool tests total). Packaging contract suites separately
+pass **84 tests** (**19** release, **20** Snap/store-listing, **22** AppImage,
+**23** Flatpak).
 
 Desktop `Main.kt` constructs every production port and one `AppRuntime` before
 composition. It provides `LocalAppServices` and invokes injected `App`.

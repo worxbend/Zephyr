@@ -12,37 +12,39 @@ Use the text below to open a topic in the Snapcraft forum's
   project `.sdkmanrc` environments, and launches terminals with selected host
   toolchains activated.
 - **snapcraft:**
-  https://github.com/w0rxbend/Zephyr/blob/main/snap/snapcraft.yaml
-- **upstream:** https://github.com/w0rxbend/Zephyr
+  https://github.com/worxbend/Zephyr/blob/main/snap/snapcraft.yaml
+- **upstream:** https://github.com/worxbend/Zephyr
 - **upstream-relation:** I am the upstream developer, repository owner, and
   Snap publisher.
 - **supported-category:** Tools for local, non-root user driven configuration
   of/switching to development workspaces/environments.
-- **reasoning:** Zephyr intentionally operates on the user's existing SDKMAN
-  installation, normally at `$HOME/.sdkman` but optionally at another
-  user-selected location. SDKMAN is implemented as shell functions: Zephyr
-  sources `sdkman-init.sh` and invokes its install, uninstall, default, update,
-  and self-update commands. Those operations modify the existing SDKMAN
-  installation and manage its host-installed toolchains. Zephyr also reads
-  project `.sdkmanrc` files and starts host terminal applications with selected
-  host-installed JDKs and SDKs activated.
+- **reasoning:** Zephyr implements the SDKMAN API v2 and `$SDKMAN_DIR` layout
+  natively in pure Kotlin, working standalone or alongside an existing SDKMAN
+  CLI installation without invoking Bash or sourcing shell scripts. It manages
+  the user's host-installed toolchains at `$HOME/.sdkman` or another
+  user-selected `SDKMAN_DIR` path (including custom paths outside `$HOME`),
+  performs install, uninstall, default-switching, and metadata refresh
+  operations, reads and writes project `.sdkmanrc` files across user
+  workspaces, and launches the user's host terminal emulator with selected
+  host-installed JDKs and SDKs activated on `PATH` and `<CANDIDATE>_HOME`.
 
   Strict interfaces such as `home`, `personal-files`, and desktop portals can
-  grant access to selected data, but they cannot let the application source an
-  arbitrary existing SDKMAN shell environment, expose arbitrary
-  SDKMAN-installed host binaries in activated shells, or launch arbitrary host
-  terminal programs.
-  Bundling a separate SDKMAN installation and toolchain set inside the snap
-  would replace, rather than manage, the user's development environment and
-  would not satisfy the application's purpose.
+  grant access to selected data, but they cannot access arbitrary user-selected
+  `SDKMAN_DIR` directories outside `$HOME`, expose host-installed SDKMAN
+  toolchains in activated host shells, or launch arbitrary host terminal
+  emulators.
+  Bundling a separate SDKMAN directory and toolchain set inside a strictly
+  confined snap would isolate and replace, rather than manage, the user's host
+  development environment and would not satisfy the application's purpose.
 
   All operations are initiated by the logged-in, non-root user. Mutating
   operations are shown in an explicit transaction preview before execution;
   Zephyr is not a system-management daemon and does not require root access.
 
 I understand that strict confinement is generally preferred over classic. I
-evaluated the available interfaces, but they do not provide the host shell and
-arbitrary host-toolchain execution required by this application.
+evaluated the available interfaces, but they do not provide arbitrary
+`SDKMAN_DIR` workspace access and host terminal activation with host-installed
+toolchains required by this application.
 
 ---
 

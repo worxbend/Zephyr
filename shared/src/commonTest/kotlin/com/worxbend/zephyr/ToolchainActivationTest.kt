@@ -1,12 +1,14 @@
 package com.worxbend.zephyr
 
 import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateInstalledState
 import com.worxbend.zephyr.domain.CandidateKind
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.DesiredCandidateState
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.SdkmanCommandAction
+import com.worxbend.zephyr.domain.installedStateByName
 import com.worxbend.zephyr.settings.ToolchainProfile
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -217,6 +219,58 @@ class ToolchainActivationTest {
         )
         assertNull(
             listOf(InstallTarget("../java", "21-tem")).toDesiredCandidateStatesOrNull(),
+        )
+    }
+
+    @Test
+    fun planToolchainActivationByStateMatchesListPlanningAndFailsClosedOnInvalidTargets() {
+        val current =
+            listOf(
+                candidate("java", default = "17-tem", installed = listOf("17-tem")),
+                candidate("gradle", default = "8.0", installed = listOf("8.0", "9.0")),
+                candidate("kotlin", default = "2.2", installed = listOf("2.2")),
+            )
+        val targets =
+            listOf(
+                InstallTarget("java", "21-tem"),
+                InstallTarget("gradle", "9.0"),
+                InstallTarget("kotlin", "2.2"),
+            )
+
+        val expected = planToolchainActivation(targets, current)
+        val fromState = planToolchainActivationByState(targets, current.installedStateByName())
+        assertEquals(expected, fromState)
+        assertEquals(
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "gradle", "9.0"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"),
+            ),
+            fromState,
+        )
+
+        val directState =
+            mapOf(
+                "java" to CandidateInstalledState("java", defaultVersion = "21-tem", installedVersions = setOf("17-tem")),
+            )
+        assertEquals(
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"),
+            ),
+            planToolchainActivationByState(listOf(InstallTarget("java", "21-tem")), directState),
+        )
+        assertEquals(emptyList(), planToolchainActivationByState(emptyList(), directState))
+        assertEquals(
+            emptyList(),
+            planToolchainActivationByState(
+                listOf(InstallTarget("java", "21-tem"), InstallTarget("java", "17-tem")),
+                directState,
+            ),
+        )
+        assertEquals(
+            emptyList(),
+            planToolchainActivationByState(listOf(InstallTarget("../java", "21-tem")), directState),
         )
     }
 

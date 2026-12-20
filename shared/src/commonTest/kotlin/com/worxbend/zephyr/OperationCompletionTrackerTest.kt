@@ -75,4 +75,48 @@ class OperationCompletionTrackerTest {
         assertTrue(liveTracker.observe(listOf(runningWithTimestamp)).isEmpty())
         assertEquals(listOf(terminal), liveTracker.observe(listOf(terminal)))
     }
+
+    @Test
+    fun timestampLessHistoricalEntriesAreRecordedDuringHydrationAndNeverReplayWhenReconciled() {
+        val historicalInterrupted =
+            OperationJournalEntry(
+                id = 10L,
+                transaction = SdkmanTransaction.Install("gradle", "8.0"),
+                startedAtEpochMillis = 1L,
+                completedAtEpochMillis = null,
+                status = OperationStatus.Interrupted,
+            )
+        val historicalIndeterminate =
+            OperationJournalEntry(
+                id = 11L,
+                transaction = SdkmanTransaction.Install("java", "21.0.5-tem"),
+                startedAtEpochMillis = 2L,
+                completedAtEpochMillis = null,
+                status = OperationStatus.Indeterminate,
+            )
+        val liveRunning = entry(12L, completed = null)
+
+        val tracker = OperationCompletionTracker()
+        assertTrue(tracker.observe(listOf(historicalInterrupted, historicalIndeterminate, liveRunning)).isEmpty())
+
+        // Reconciling the historical timestamp-less entries to Succeeded with timestamps must not emit notifications,
+        // while the live Running entry completing afterwards must still emit exactly once.
+        val reconciledInterrupted =
+            historicalInterrupted.copy(
+                status = OperationStatus.Succeeded,
+                completedAtEpochMillis = 50L,
+            )
+        val reconciledIndeterminate =
+            historicalIndeterminate.copy(
+                status = OperationStatus.Succeeded,
+                completedAtEpochMillis = 60L,
+            )
+        val completedLive = entry(12L, completed = 70L)
+
+        assertEquals(
+            listOf(completedLive),
+            tracker.observe(listOf(reconciledInterrupted, reconciledIndeterminate, completedLive)),
+        )
+        assertTrue(tracker.observe(listOf(reconciledInterrupted, reconciledIndeterminate, completedLive)).isEmpty())
+    }
 }

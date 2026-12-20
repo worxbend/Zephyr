@@ -458,4 +458,170 @@ class ProjectWorkspacesPresenterTest {
             assertEquals("Unable to open scoped terminal.", presenter.state.value.launchMessages[ref.sdkmanRcPath])
             presenter.close()
         }
+
+    @Test
+    fun removingNewlyPinnedWorkspaceDuringCancelledPostPinRefreshDoesNotResurrectIt() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val existingRef = ProjectWorkspaceReference("/tmp/existing/.sdkmanrc", "Existing")
+            val pinnedRef = ProjectWorkspaceReference("/tmp/pinned/.sdkmanrc", "Pinned")
+            val existingDoc = ProjectWorkspaceDocument(existingRef, "/tmp/existing", ports.project)
+            val pinnedDoc = ProjectWorkspaceDocument(pinnedRef, "/tmp/pinned", ports.project)
+            var postPinReadGate: CompletableDeferred<Unit>? = null
+            var readCount = 0
+            val service =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun chooseWorkspace(): ProjectWorkspaceDocument = pinnedDoc
+
+                    override suspend fun readWorkspace(reference: ProjectWorkspaceReference): ProjectWorkspaceDocument {
+                        readCount++
+                        if (reference == existingRef) {
+                            postPinReadGate?.await()
+                            return existingDoc
+                        }
+                        return ProjectWorkspaceDocument(reference, "/tmp/other", ports.project)
+                    }
+                }
+            val presenter =
+                ProjectWorkspacesPresenter(
+                    service = service,
+                    terminal = ports.terminal,
+                    parentScope = backgroundScope,
+                    launchDispatcher = StandardTestDispatcher(testScheduler),
+                )
+            var settings = AppSettings(projectWorkspaces = listOf(existingRef))
+
+            presenter.refresh(settings.projectWorkspaces)
+            runCurrent()
+            assertEquals(setOf(existingRef.sdkmanRcPath), presenter.state.value.documents.keys)
+
+            presenter.pin { transform -> settings = transform(settings) }
+            runCurrent()
+            assertEquals(setOf(existingRef.sdkmanRcPath, pinnedRef.sdkmanRcPath), presenter.state.value.documents.keys)
+            assertEquals(listOf(existingRef, pinnedRef), settings.projectWorkspaces)
+
+            val gate = CompletableDeferred<Unit>()
+            postPinReadGate = gate
+            presenter.refresh(settings.projectWorkspaces)
+            runCurrent()
+            assertTrue(presenter.state.value.loading)
+
+            // Delete the newly pinned workspace while its post-pin refresh is still suspended.
+            postPinReadGate = null
+            presenter.remove(pinnedRef.sdkmanRcPath) { transform -> settings = transform(settings) }
+            assertEquals(listOf(existingRef), settings.projectWorkspaces)
+
+            presenter.refresh(settings.projectWorkspaces)
+            gate.complete(Unit)
+            runCurrent()
+
+            assertEquals(setOf(existingRef.sdkmanRcPath), presenter.state.value.documents.keys)
+            assertFalse(pinnedRef.sdkmanRcPath in presenter.state.value.documents)
+
+            // Even if settings removes the pin without calling remove(), reusedPin clearance prevents resurrection.
+            presenter.pin { transform -> settings = transform(settings) }
+            runCurrent()
+            assertTrue(pinnedRef.sdkmanRcPath in presenter.state.value.documents)
+
+            val secondGate = CompletableDeferred<Unit>()
+            postPinReadGate = secondGate
+            presenter.refresh(settings.projectWorkspaces)
+            runCurrent()
+
+            postPinReadGate = null
+            presenter.refresh(listOf(existingRef))
+            secondGate.complete(Unit)
+            runCurrent()
+
+            assertEquals(setOf(existingRef.sdkmanRcPath), presenter.state.value.documents.keys)
+            assertFalse(pinnedRef.sdkmanRcPath in presenter.state.value.documents)
+            assertTrue(readCount >= 3)
+            presenter.close()
+        }
+
+    @Test
+    fun prePinRefreshPreservesLaunchFeedbackAndActiveKeyForCarriedPin() =
+        runTest {
+            val ports = MemoryRouteServices()
+            val existingRef = ProjectWorkspaceReference("/tmp/existing/.sdkmanrc", "Existing")
+            val pinnedRef = ProjectWorkspaceReference("/tmp/pinned/.sdkmanrc", "Pinned")
+            val existingDoc = ProjectWorkspaceDocument(existingRef, "/tmp/existing", ports.project)
+            val pinnedDoc = ProjectWorkspaceDocument(pinnedRef, "/tmp/pinned", ports.project)
+            var launchAttempt = 0
+            val secondLaunchGate = CompletableDeferred<TerminalLaunchResult>()
+            val service =
+                object : ProjectToolchainService by ports.projects {
+                    override suspend fun chooseWorkspace(): ProjectWorkspaceDocument = pinnedDoc
+
+                    override suspend fun readWorkspace(reference: ProjectWorkspaceReference): ProjectWorkspaceDocument =
+                        if (reference == existingRef) existingDoc else pinnedDoc
+                }
+            val terminal =
+                object : TerminalLauncher {
+                    override fun launch(
+                        sdkmanHome: String,
+                        candidate: String,
+                        version: String,
+                    ) = TerminalLaunchResult(false, "Unused")
+
+                    override fun launchWorkspace(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ) = error("Expected launchWorkspaceAsync")
+
+                    override suspend fun launchWorkspaceAsync(
+                        sdkmanHome: String,
+                        workingDirectory: String,
+                        targets: List<InstallTarget>,
+                    ): TerminalLaunchResult =
+                        when (++launchAttempt) {
+                            1 -> TerminalLaunchResult(launched = false, message = "First launch failed")
+                            else -> secondLaunchGate.await()
+                        }
+                }
+            val presenter =
+                ProjectWorkspacesPresenter(
+                    service = service,
+                    terminal = terminal,
+                    parentScope = backgroundScope,
+                    launchDispatcher = StandardTestDispatcher(testScheduler),
+                )
+
+            presenter.refresh(listOf(existingRef))
+            runCurrent()
+
+            var settings = AppSettings(projectWorkspaces = listOf(existingRef))
+            presenter.pin { transform -> settings = transform(settings) }
+            runCurrent()
+            assertTrue(pinnedRef.sdkmanRcPath in presenter.state.value.documents)
+
+            // Launch fails before stale pre-pin refresh completes.
+            presenter.launch("/tmp/sdkman", pinnedDoc)
+            runCurrent()
+            assertEquals("First launch failed", presenter.state.value.launchMessages[pinnedRef.sdkmanRcPath])
+            assertEquals(setOf(pinnedRef.sdkmanRcPath), presenter.state.value.failedLaunchKeys)
+
+            // Stale pre-pin refresh completes with only [existingRef]: carriedPin must preserve document and launch feedback.
+            presenter.refresh(listOf(existingRef))
+            runCurrent()
+            assertEquals(setOf(existingRef.sdkmanRcPath, pinnedRef.sdkmanRcPath), presenter.state.value.documents.keys)
+            assertEquals("First launch failed", presenter.state.value.launchMessages[pinnedRef.sdkmanRcPath])
+            assertEquals(setOf(pinnedRef.sdkmanRcPath), presenter.state.value.failedLaunchKeys)
+
+            // A second launch completing after the pre-pin refresh must still be accepted by activeWorkspaces.
+            presenter.launch("/tmp/sdkman", pinnedDoc)
+            runCurrent()
+            presenter.refresh(listOf(existingRef))
+            runCurrent()
+            secondLaunchGate.complete(TerminalLaunchResult(launched = true, message = "Opened pinned terminal"))
+            runCurrent()
+
+            assertEquals("Opened pinned terminal", presenter.state.value.launchMessages[pinnedRef.sdkmanRcPath])
+            assertTrue(
+                presenter.state.value.failedLaunchKeys
+                    .isEmpty(),
+            )
+            presenter.close()
+        }
 }

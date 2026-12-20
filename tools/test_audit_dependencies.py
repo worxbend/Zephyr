@@ -14,6 +14,21 @@ import urllib.error
 import audit_dependencies
 from audit_dependencies import MAX_RESPONSE_BYTES, audit, main, read_inventory, request_json
 
+PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+)
+
+
+def _without_proxy_env() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if key not in PROXY_ENV_VARS}
+
 
 class FakeUrlopenResponse:
     def __init__(self, body: bytes, status: int = 200):
@@ -175,7 +190,10 @@ class DependencyAuditTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_address[1]}/v1/querybatch"
 
-        with mock.patch.object(audit_dependencies, "OSV_QUERY_URL", url):
+        with (
+            mock.patch.dict(os.environ, _without_proxy_env(), clear=True),
+            mock.patch.object(audit_dependencies, "OSV_QUERY_URL", url),
+        ):
             for redirect_code in (301, 302, 303, 307, 308):
                 state["status"] = redirect_code
                 state["location"] = f"{url}/next"
@@ -198,6 +216,20 @@ class DependencyAuditTest(unittest.TestCase):
             # Exact 200 OK succeeds.
             state["status"] = 200
             self.assertEqual(request_json({"queries": []}), {"results": [{}]})
+
+    def test_loopback_request_test_ignores_ambient_proxy_environment(self):
+        ambient_proxies = {
+            "http_proxy": "http://127.0.0.1:1",
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "https_proxy": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+            "all_proxy": "http://127.0.0.1:1",
+            "ALL_PROXY": "http://127.0.0.1:1",
+            "no_proxy": "",
+            "NO_PROXY": "",
+        }
+        with mock.patch.dict(os.environ, ambient_proxies, clear=False):
+            self.test_request_json_rejects_http_redirects_and_non_200_over_loopback()
 
     def test_main_exit_codes_for_clean_findings_and_incomplete_audits(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:

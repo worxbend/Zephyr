@@ -23,6 +23,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +50,7 @@ import com.worxbend.zephyr.PackageTable
 import com.worxbend.zephyr.PageTitle
 import com.worxbend.zephyr.SearchField
 import com.worxbend.zephyr.VersionTerminalLaunchController
+import com.worxbend.zephyr.VersionTerminalLaunchState
 import com.worxbend.zephyr.ZephyrLazyGridScrollPane
 import com.worxbend.zephyr.ZephyrLazyScrollPane
 import com.worxbend.zephyr.ZephyrPanel
@@ -64,6 +66,7 @@ import com.worxbend.zephyr.domain.JdkVendorKnowledge
 import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.containsTarget
+import com.worxbend.zephyr.domain.isControlCharacter
 import com.worxbend.zephyr.domain.jdkVendorKnowledge
 import com.worxbend.zephyr.domain.toJavaVersion
 import com.worxbend.zephyr.features.maintenance.trustedCleanupVersions
@@ -254,6 +257,7 @@ internal fun BrowseScreen(
             )
         }
     val terminalLaunchController = rememberVersionTerminalLaunchController()
+    val terminalLaunchState by terminalLaunchController.state.collectAsState()
     val isLoadingJava = state.detailLoadingCandidate == "java" && state.selectedCandidate?.name != "java"
     val resetFilters: () -> Unit = { filters = JdkFilterState.Default }
     val refreshMetadata: () -> Unit = { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) }
@@ -351,6 +355,7 @@ internal fun BrowseScreen(
                 cleanupVersions = cleanupVersions,
                 onClean = onClean,
                 onUninstall = onUninstall,
+                terminalLaunchState = terminalLaunchState,
                 terminalLaunchController = terminalLaunchController,
             )
         }
@@ -415,10 +420,10 @@ private fun JdkBrowseFilterPanel(
                 filters = filters,
                 selectedProviderLabel = selectedProviderLabel,
                 savedFilterName = savedFilterName,
-                onSavedFilterNameChange = { savedFilterName = it.take(40) },
+                onSavedFilterNameChange = { savedFilterName = it.filterNot(Char::isControlCharacter).take(40) },
                 onClearFilters = onResetFilters,
                 onSaveFilter = {
-                    onSaveFilter(filters.toSavedJdkFilter(savedFilterName.trim()))
+                    onSaveFilter(filters.toSavedJdkFilter(savedFilterName))
                     savedFilterName = ""
                 },
             )
@@ -636,6 +641,7 @@ private fun JdkVersionGroupsList(
     cleanupVersions: Set<String>,
     onClean: (String, List<String>) -> Unit,
     onUninstall: (String, String) -> Unit,
+    terminalLaunchState: VersionTerminalLaunchState,
     terminalLaunchController: VersionTerminalLaunchController,
 ) {
     ZephyrLazyScrollPane(modifier = Modifier.fillMaxSize(), spacing = 10.dp) {
@@ -688,8 +694,8 @@ private fun JdkVersionGroupsList(
                         onClean = onClean,
                         onUninstall = onUninstall,
                         cleanupEligible = java.identifier in cleanupVersions,
-                        terminalLaunching = terminalLaunchController.isLaunching("java", java.identifier),
-                        terminalResult = terminalLaunchController.resultFor("java", java.identifier),
+                        terminalLaunching = terminalLaunchState.isLaunching("java", java.identifier),
+                        terminalResult = terminalLaunchState.resultFor("java", java.identifier),
                         onOpenTerminal = { terminalLaunchController.launch(sdkmanHome, "java", java.identifier) },
                     )
                 }
@@ -713,7 +719,7 @@ private data class JdkFilterState(
 
     fun toSavedJdkFilter(name: String): SavedJdkFilter =
         SavedJdkFilter(
-            name = name,
+            name = name.filterNot(Char::isControlCharacter).trim(),
             query = query,
             status = status.name,
             providerCode = providerCode,

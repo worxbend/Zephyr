@@ -8,8 +8,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -89,20 +87,19 @@ internal class VersionTerminalLaunchController(
     private val scope = childPresenterScope(parentScope)
     private val mutableState = MutableStateFlow(VersionTerminalLaunchState())
     val state: StateFlow<VersionTerminalLaunchState> = mutableState.asStateFlow()
-    private var observedState: State<VersionTerminalLaunchState>? = null
 
     val lastResult: TerminalLaunchResult?
-        get() = currentState().lastResult
+        get() = state.value.lastResult
 
     fun isLaunching(
         candidateName: String,
         version: String,
-    ): Boolean = currentState().isLaunching(candidateName, version)
+    ): Boolean = state.value.isLaunching(candidateName, version)
 
     fun resultFor(
         candidateName: String,
         version: String,
-    ): TerminalLaunchResult? = currentState().resultFor(candidateName, version)
+    ): TerminalLaunchResult? = state.value.resultFor(candidateName, version)
 
     fun launch(
         sdkmanHome: String?,
@@ -174,21 +171,6 @@ internal class VersionTerminalLaunchController(
     }
 
     fun close() = scope.cancel()
-
-    internal fun bindObservedState(observed: State<VersionTerminalLaunchState>) {
-        observedState = observed
-    }
-
-    internal fun unbindObservedState() {
-        observedState = null
-    }
-
-    private fun currentState(): VersionTerminalLaunchState {
-        // Subscribe the active Compose recomposition scope when read inside composition,
-        // while always returning the latest authoritative StateFlow snapshot.
-        observedState?.value
-        return mutableState.value
-    }
 }
 
 @Composable
@@ -199,13 +181,8 @@ internal fun rememberVersionTerminalLaunchController(key: Any? = Unit): VersionT
         remember(key, terminalLauncher, coroutineScope) {
             VersionTerminalLaunchController(terminalLauncher, coroutineScope)
         }
-    val observed = controller.state.collectAsState()
-    controller.bindObservedState(observed)
     DisposableEffect(controller) {
-        onDispose {
-            controller.close()
-            controller.unbindObservedState()
-        }
+        onDispose(controller::close)
     }
     return controller
 }

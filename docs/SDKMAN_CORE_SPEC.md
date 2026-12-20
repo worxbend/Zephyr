@@ -50,16 +50,21 @@ and `sdkman-hooks/app/domain/domain.scala`:
 | Linux | `amd64` / `x86_64` | `linuxx64` |
 | Linux | `aarch64` / `arm64` | `linuxarm64` |
 | Linux | `i386` / `i686` / `x86` | `linuxx32` |
-| Linux | `arm` / `armv6l` / `armv7l` / `armv8l` | `linuxarm32hf` |
+| Linux | `arm` / `armv6l` / `armv7l` / `armv8l` | `linuxarm32hf` (host JVM default; `linuxarm32sf` is also recognized as a valid platform ID / `var/platform` override for 32-bit ARM soft-float) |
 | macOS / Darwin | `amd64` / `x86_64` | `darwinx64` |
 | macOS / Darwin | `aarch64` / `arm64` | `darwinarm64` (or `darwinx64` when `sdkman_rosetta2_compatible=true`) |
 | Windows | `amd64` / `x86_64` | `windowsx64` |
 | Other | Any | `exotic` |
 
-Resolution precedence:
-1. If `$SDKMAN_DIR/var/platform` exists, is a regular non-symlink file, and
-   contains a valid known platform token (trimmed, ASCII lowercase), honor it
-   (preserving compatibility with CLI-configured platform overrides).
+Resolution precedence (`SdkmanPlatform.resolveForHome`):
+1. If `$SDKMAN_DIR/var` is a real non-symlink directory and `$SDKMAN_DIR/var/platform`
+   exists as a regular non-symlink file (bounded to 128 bytes via
+   `AtomicDocumentStore`) containing a valid known platform token (trimmed, ASCII
+   lowercase, including `linuxarm32sf` and legacy aliases `linux`/`linux64`,
+   `darwin`, and `cygwin*`/`mingw64*`/`msys*`), honor it — **except** that when
+   `var/platform` resolves to `darwinarm64` and `etc/config` sets
+   `sdkman_rosetta2_compatible=true`, `sdkman_rosetta2_compatible=true` takes
+   precedence and resolves the effective platform to `darwinx64`.
 2. Otherwise infer from the host JVM `os.name` / `os.arch` and `etc/config`
    `sdkman_rosetta2_compatible`.
 
@@ -141,9 +146,11 @@ $SDKMAN_DIR/
 │   └── config                  # Key=value SDKMAN configuration file
 ├── ext/                        # User extensions (preserved untouched)
 ├── tmp/
-│   ├── <c>-<v>.bin             # In-flight download (deleted after install or failure)
 │   └── stage/
-│       └── <op-id>/            # Per-operation isolated extraction staging root
+│       ├── op-<uuid>/          # Per-operation isolated download & extraction staging root
+│       │   ├── <c>-<v>.bin     # In-flight downloaded archive (deleted in finally)
+│       │   └── extract/        # Isolated archive extraction and hook-normalization root
+│       └── uninstall-<uuid>/   # Staged version directory moved prior to no-follow deletion
 └── var/
     ├── candidates              # Comma-separated candidate IDs from /2/candidates/all
     ├── delay_upgrade           # Marker file preserved for CLI interop
@@ -152,6 +159,12 @@ $SDKMAN_DIR/
     ├── platform                # Platform ID (e.g. linuxx64)
     └── version                 # Present if sdkman-cli is also installed (read-only)
 ```
+
+Transient sibling temp files (`candidates/<candidate>/.current.<uuid>.tmp` and
+`.zephyr-sdkman-*.tmp` under `var/`, `var/metadata/`, and `etc/`) and any
+abandoned `tmp/stage/op-*` or `tmp/stage/uninstall-*` directories left by a
+prior interrupted process are cleaned by `SdkmanFilesystemManager.recoverAbandonedArtifacts`
+under single-operation ownership without following symbolic links.
 
 ### 4.2 Dual-Mode Interoperability & Standalone Bootstrap
 
@@ -162,13 +175,23 @@ $SDKMAN_DIR/
    `libexec/`, `contrib/`, and `ext/` completely untouched.
 2. **Standalone Zephyr mode:** Zephyr does **not** require `bin/sdkman-init.sh`
    or Bash `sdkman-cli` to be installed.
-   - `detect()` validates `$SDKMAN_DIR` as **ready** whenever the canonical home
-     is safe and `$SDKMAN_DIR/candidates` is a valid non-symlink directory (with
-     or without `bin/sdkman-init.sh`), OR can bootstrap a missing/empty `$SDKMAN_DIR`
-     safely when requested (creating `candidates/`, `etc/config` with canonical
-     defaults, `tmp/`, `var/`, `var/platform`, `ext/`).
-   - If `$SDKMAN_DIR` or `candidates/` is a symlink, regular file, or unreadable,
-     `detect()` fails closed and reports an explicit unsafe/unreadable reason.
+   - `detect()` (and `validateNativeSdkmanHome()`) validates `$SDKMAN_DIR` as
+     **ready** whenever `$SDKMAN_DIR` and `$SDKMAN_DIR/candidates` are valid
+     non-symlink directories (with or without `bin/sdkman-init.sh`) **and** all
+     optional core directories that exist (`etc`, `var`, `tmp`, `bin`, `src`,
+     `var/metadata`, `tmp/stage`) are real non-symlink directories **and**
+     `bin/sdkman-init.sh` (if present) is a regular non-symlink file.
+   - Zephyr can bootstrap a missing `$SDKMAN_DIR` safely when requested
+     (`bootstrapStandaloneHome`, creating `candidates/`, `etc/`, `ext/`, `tmp/`,
+     `var/`, `var/metadata/`, and default `etc/config` and `var/platform`), or
+     ensure runtime directories in an existing home (`ensureRuntimeLayout`)
+     while leaving `ext/`, `bin/`, `src/`, `libexec/`, and `contrib/` untouched.
+   - If `$SDKMAN_DIR`, `candidates/`, or any present optional core directory
+     (`etc`, `var`, `tmp`, `bin`, `src`, `var/metadata`, `tmp/stage`) is a
+     symlink or non-directory, if `bin/sdkman-init.sh` is a symlink or
+     non-regular file, or if inspection fails with an I/O error, `detect()`
+     fails closed (`isInstalled = false`) and reports an explicit
+     unsafe/unreadable reason.
 
 ### 4.3 Atomic Install, Checksum, Extraction & Promotion Pipeline
 
@@ -181,17 +204,20 @@ $SDKMAN_DIR/
    and require exact `valid` response.
 3. **Broker Resolution & Download:** Query `GET /2/broker/download/{candidate}/{version}/{platform}`
    (no auto-redirect), capture `Location`, `X-Sdkman-ArchiveType`, and
-   `X-Sdkman-Checksum-*`, stream artifact to `$SDKMAN_DIR/tmp/<c>-<v>.<op-id>.part`,
-   and flush.
+   `X-Sdkman-Checksum-*`, create the isolated per-operation staging directory
+   `$SDKMAN_DIR/tmp/stage/op-<uuid>/`, stream the artifact directly to
+   `$SDKMAN_DIR/tmp/stage/op-<uuid>/<c>-<v>.bin`, and flush.
 4. **Checksum Verification:** When `sdkman_checksum_enable` is `true` (the
    default) and the broker returned one or more `X-Sdkman-Checksum-*` headers,
    compute the matching cryptographic digest (`SHA-512`, `SHA-256`, `SHA-1`,
    `MD5`) over the downloaded archive bytes. On any mismatch or unrecognized
-   checksum algorithm format, delete the download immediately and fail closed.
+   checksum algorithm format, delete the staging directory immediately in
+   `finally` and fail closed.
    *(Note: Checksums are verified against the downloaded broker archive itself,
    fixing the CLI quirk where re-zipping tarballs mutated bytes before checksums.)*
-5. **Hardened Extraction:** Extract `.zip` or `.tar.gz`/`.tgz` into an isolated
-   per-operation directory `$SDKMAN_DIR/tmp/stage/<op-id>/extract`:
+5. **Hardened Extraction:** Extract `.zip` or `.tar.gz`/`.tgz` into the
+   isolated per-operation extraction directory
+   `$SDKMAN_DIR/tmp/stage/op-<uuid>/extract`:
    - Reject absolute paths, drive prefixes, `..` traversal segments, NUL bytes,
      or any resolved entry escaping the extraction root (zip-slip).
    - Reject symlink entries whose targets escape the extraction root or point
@@ -204,36 +230,70 @@ $SDKMAN_DIR/
      to ensuring files under `bin/` are executable when an archive omits POSIX
      mode bits).
 6. **Native Hook Normalization:** Apply Section 3 layout normalization in place
-   inside the per-operation extract root `$SDKMAN_DIR/tmp/stage/<op-id>/extract`
+   inside the per-operation extract root `$SDKMAN_DIR/tmp/stage/op-<uuid>/extract`
    (`SdkmanHookNormalizer.normalize`), resolving the normalized candidate root
    directory (unwrapping a single top-level directory, macOS `.jdk/Contents/Home`,
    or JMC layout + `bin/jmc` relative symlink) and verifying strict non-symlink
    path containment, non-emptiness, and full symlink-tree containment within
    that root before promotion.
-7. **Atomic Promotion:** Ensure `$SDKMAN_DIR/candidates/<candidate>` exists
-   (verified safe directory), move the normalized directory atomically (same
-   filesystem under `$SDKMAN_DIR`) to `$SDKMAN_DIR/candidates/<candidate>/<version>`.
-   Persist `var/metadata/<c>-<v>.headers` atomically. Clean up temp/stage files
-   in `finally` (including on exception or coroutine cancellation).
-8. **Default Selection (`setDefault`):** Match `sdkman-path-helpers.sh` and
-   `sdkman-cli-native/src/bin/default.rs`:
-   - Verify `candidates/<candidate>/<version>` exists as an ordinary directory.
-   - Create a sibling temporary relative symlink targeting `<version>` inside
-     `candidates/<candidate>/` and atomically `Files.move(..., REPLACE_EXISTING, ATOMIC_MOVE)`
-     onto `candidates/<candidate>/current` (ensuring readers never observe a
-     missing `current` window). The symlink target MUST be the relative version
+7. **Atomic Promotion (`promoteStagedVersion`):** Ensure
+   `$SDKMAN_DIR/candidates/<candidate>` exists (verified safe directory), verify
+   that the normalized source path resides strictly inside canonical
+   `$SDKMAN_DIR/tmp/stage` without traversing symlinks, and move the normalized
+   directory to `$SDKMAN_DIR/candidates/<candidate>/<version>` via
+   `Files.move(source, destination, StandardCopyOption.ATOMIC_MOVE)`. If the
+   underlying filesystem throws `AtomicMoveNotSupportedException`,
+   `promoteStagedVersion` intentionally falls back to `Files.move(source, destination)`
+   so installs remain functional on filesystems without atomic directory rename.
+   Persist `var/metadata/<c>-<v>.headers` atomically. Clean up the entire
+   `$SDKMAN_DIR/tmp/stage/op-<uuid>/` directory (including `<c>-<v>.bin` and
+   `extract/`) in `finally` under `NonCancellable` (including on exception or
+   coroutine cancellation).
+8. **Default Selection (`setDefault` / `setDefaultLink`):** Match
+   `sdkman-path-helpers.sh` and `sdkman-cli-native/src/bin/default.rs`:
+   - Verify `candidates/<candidate>/<version>` exists as an ordinary non-symlink
+     directory and `candidates/<candidate>/current` (if present) is a symlink.
+   - Create a sibling temporary relative symlink
+     `candidates/<candidate>/.current.<uuid>.tmp -> <version>` and move it onto
+     `candidates/<candidate>/current` with
+     `Files.move(tempLink, currentLink, ATOMIC_MOVE, REPLACE_EXISTING)`
+     (ensuring readers never observe a missing `current` window on atomic-move
+     filesystems). If the underlying filesystem throws
+     `AtomicMoveNotSupportedException`, `setDefaultLink` intentionally falls
+     back to `Files.move(tempLink, currentLink, REPLACE_EXISTING)` and cleans up
+     `tempLink` on any failure. The symlink target MUST be the relative version
      name (`<version>`), matching `ln -s "${version}" .../current`.
 
 ### 4.4 Safe Uninstall Semantics
 
 1. Reject uninstall of protected versions (revalidating `ProtectedVersionStore`
-   at the adapter boundary).
-2. Verify canonical trust boundary below `$SDKMAN_DIR/candidates/<candidate>`.
-3. If `candidates/<candidate>/current` is a symlink resolving to `<version>`:
-   - Unlink `current` first (never following `current` into `<version>`).
-4. Recursively delete `candidates/<candidate>/<version>` using no-follow
-   traversal (`LinkOption.NOFOLLOW_LINKS`), ensuring symlinks inside the
-   version tree are unlinked rather than traversed externally.
+   at the adapter boundary) and active default versions unless
+   `removeCurrentIfPointingToVersion` is explicitly enabled.
+2. Verify canonical trust boundary below `$SDKMAN_DIR/candidates/<candidate>`
+   and confirm `candidates/<candidate>/<version>` is a non-symlink directory
+   (treating an already-absent version as an idempotent no-op).
+3. Stage removal atomically via `stageUninstallVersion`:
+   - Inspect `candidates/<candidate>/current` (rejecting non-symlink entries)
+     and record its raw symlink target if it resolves to `<version>`.
+   - Validate/create safe `tmp/` and `tmp/stage/` directories **before**
+     unlinking `current`, ensuring staging prerequisites cannot fail after
+     mutating `current`.
+   - Ensure owner-writable POSIX permissions on `<version>` if needed, then
+     unlink `current` (if permitted and pointing to `<version>`, never following
+     `current` into `<version>`).
+   - Move `candidates/<candidate>/<version>` to
+     `$SDKMAN_DIR/tmp/stage/uninstall-<uuid>` (attempting `ATOMIC_MOVE` with the
+     same intentional `AtomicMoveNotSupportedException` fallback to `Files.move`).
+     If moving the version directory fails after `current` was unlinked, roll
+     back by recreating `candidates/<candidate>/current` pointing to its prior
+     raw target (attaching any rollback failure as a suppressed exception) and
+     rethrow.
+4. Recursively delete `$SDKMAN_DIR/tmp/stage/uninstall-<uuid>` using no-follow
+   traversal (`deleteDirectoryNoFollow` with `LinkOption.NOFOLLOW_LINKS`,
+   restoring owner-writable directory permissions before descending), ensuring
+   symlinks inside the version tree are unlinked rather than traversed
+   externally. Any interrupted `tmp/stage/uninstall-*` directory is cleaned on
+   subsequent `recoverAbandonedArtifacts` sweeps.
 5. Note: `cleanLocalOnly` enforces both protected-version and current-default
    guards before removing each version.
 

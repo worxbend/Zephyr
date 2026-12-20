@@ -21,12 +21,22 @@ JVM_MAIN = Path("shared/src/jvmMain/kotlin")
 SDKMAN_PACKAGE = PACKAGE + ".sdkman"
 SDKMAN_CORE = JVM_MAIN / "com/worxbend/zephyr/sdkman"
 SDKMAN_NATIVE_FORBIDDEN_NAMES = {"ProcessBuilder", "Process", "ProcessHandle", "Runtime"}
-SDKMAN_NATIVE_FORBIDDEN_PREFIXES = ("org.apache.commons.exec",)
+SDKMAN_NATIVE_FORBIDDEN_PREFIXES = ("org.apache.commons.exec", "java.awt.Desktop")
 SDKMAN_NATIVE_FORBIDDEN_ADAPTERS = {
     "SecretToolExecutor",
+    "SecretToolProxyStore",
     "JvmTerminalLauncher",
     "JvmBrowserLauncher",
     "JvmDesktopNotificationService",
+    "JvmProxyConfigurationService",
+    "readGsettings",
+    "isSystemDarkMode",
+    "isSystemReducedMotion",
+    "createTerminalLauncher",
+    "createBrowserLauncher",
+    "createDesktopNotificationService",
+    "createProxyConfigurationService",
+    "createDesktopProxyConfigurationService",
 }
 HOOKS_ENDPOINT_PATTERN = re.compile(r"(?:^|/)hooks/", re.IGNORECASE | re.MULTILINE)
 # Stable platform factories, supplemented by expect declarations and jvmMain shared-package factories found in source.
@@ -59,6 +69,13 @@ PLATFORM_CODE_PREFIXES = tuple(
      "kotlin.concurrent", "kotlin.io.path", "kotlin.system",
      "kotlinx.coroutines.swing", "org.apache.commons.exec", "okio")
 COMPOSE_PREFIXES = ("androidx.compose", "org.jetbrains.compose")
+NONVISUAL_FORBIDDEN_PREFIXES = COMPOSE_PREFIXES + (
+    "zephyr.shared.generated.resources",
+    "androidx.lifecycle",
+    "androidx.savedstate",
+    "androidx.navigationevent",
+    "okio",
+)
 CORE_LAYER_ALLOWED = {
     "domain": ("domain",),
     "logging": ("logging",),
@@ -312,11 +329,11 @@ def _extract_package(tokens):
 
 
 def check_source(path, source, factories=None):
-    """Return violations for one commonMain or sdkman core file, using path AND package scopes."""
+    """Return violations for one commonMain or jvmMain file, using path AND package scopes."""
     path = Path(path)
     if JVM_MAIN in path.parents:
         tokens, literals = _lex(source)
-        return _check_sdkman_core_native(path, source, tokens, literals)
+        return _check_jvm_main(path, source, tokens, literals)
     if COMMON not in path.parents:
         return []
     return _check_tokens(path, source, tokenize(source), factories)
@@ -396,14 +413,38 @@ def _discover_jvm_shared_factories(tokens):
     return discovered
 
 
+def _check_jvm_package_directory(path, source, tokens):
+    path = Path(path)
+    if JVM_MAIN not in path.parents:
+        return []
+    package, package_token = _extract_package(tokens)
+    directory_package = ".".join(path.relative_to(JVM_MAIN).parts[:-1])
+    if package == directory_package:
+        return []
+    return [
+        Violation(
+            path.as_posix(),
+            source.count("\n", 0, package_token.offset) + 1,
+            "PACKAGE_DIRECTORY",
+            f"package {package or '<default>'} does not match directory; declare {directory_package or '<default>'}",
+        )
+    ]
+
+
+def _check_jvm_main(path, source, tokens, literals):
+    violations = set(_check_jvm_package_directory(path, source, tokens))
+    violations.update(_check_sdkman_core_native(path, source, tokens, literals))
+    return sorted(violations)
+
+
 def _check_sdkman_core_native(path, source, tokens, literals):
     path = Path(path)
-    package, package_token = _extract_package(tokens)
+    package, _ = _extract_package(tokens)
     in_sdkman_dir = SDKMAN_CORE in path.parents
     in_sdkman_pkg = inside(package, SDKMAN_PACKAGE)
     if not (in_sdkman_dir or (JVM_MAIN in path.parents and in_sdkman_pkg)):
         return []
-    violations = set()
+    violations = set(_check_jvm_package_directory(path, source, tokens))
     imports = set()
     aliases = set()
     adapter_aliases = set()
@@ -412,15 +453,6 @@ def _check_sdkman_core_native(path, source, tokens, literals):
         violations.add(
             Violation(path.as_posix(), source.count("\n", 0, offset) + 1, rule, detail)
         )
-
-    if JVM_MAIN in path.parents:
-        directory_package = ".".join(path.relative_to(JVM_MAIN).parts[:-1])
-        if package != directory_package:
-            report(
-                package_token.offset,
-                f"package {package or '<default>'} does not match directory; declare {directory_package or '<default>'}",
-                rule="PACKAGE_DIRECTORY",
-            )
 
     brace_depth = 0
     for i, token in enumerate(tokens):
@@ -441,6 +473,8 @@ def _check_sdkman_core_native(path, source, tokens, literals):
             alias = tokens[end + 1].text
             imports.update((end, end + 1))
         bound_name = alias or imported
+        if name == "java.awt.*":
+            aliases.add("Desktop")
         if any(seg in SDKMAN_NATIVE_FORBIDDEN_NAMES for seg in segments):
             if _is_identifier(bound_name):
                 aliases.add(bound_name)
@@ -569,7 +603,7 @@ def _check_tokens(path, source, tokens, factories=None):
         if any(inside(name, prefix) for prefix in PLATFORM_PREFIXES):
             report(token, "COMMON_PLATFORM", f"platform dependency {name} belongs in jvmMain")
         if isolated:
-            if any(inside(name, prefix) for prefix in COMPOSE_PREFIXES + ("okio",)):
+            if any(inside(name, prefix) for prefix in NONVISUAL_FORBIDDEN_PREFIXES):
                 report(token, "CORE_DEPENDENCY", f"non-core dependency {name}")
             if core:
                 external = inside(name, "kotlin") or inside(name, "kotlinx.coroutines")
@@ -601,7 +635,7 @@ def _check_tokens(path, source, tokens, factories=None):
             report(token, "COMMON_PLATFORM", f"JVM System reference {full}; use an injected platform port")
         if any(inside(full, prefix) for prefix in PLATFORM_CODE_PREFIXES):
             report(token, "COMMON_PLATFORM", f"platform reference {full} belongs in jvmMain")
-        if isolated and any(inside(full, prefix) for prefix in COMPOSE_PREFIXES + ("okio",)):
+        if isolated and any(inside(full, prefix) for prefix in NONVISUAL_FORBIDDEN_PREFIXES):
             report(token, "CORE_DEPENDENCY", f"non-core reference {full}")
         if core and inside(full, PACKAGE) and not any(
             inside(full, prefix) for prefix in allowed_core
@@ -646,6 +680,7 @@ def check_repository(root):
         source = path.read_text(encoding="utf-8")
         tokens, literals = _lex(source)
         package, _ = _extract_package(tokens)
+        violations.update(_check_jvm_package_directory(rel, source, tokens))
         if (
             inside(package, PACKAGE)
             and not inside(package, SDKMAN_PACKAGE)

@@ -68,7 +68,6 @@ class ZephyrViewModel(
             state = _state,
             workScope = workScope,
             nextBusyToken = ::nextBusyToken,
-            releaseBusyToken = ::releaseBusyToken,
             launchQueuedOperation = ::launchQueuedOperation,
             checkOnline = { reads.checkOnline() },
             onCancelLocalOnlyAuditUpTo = { audits.cancelUpTo(it) },
@@ -130,42 +129,62 @@ class ZephyrViewModel(
         val budget = ShutdownBudget(timeoutMillis.coerceAtLeast(0L))
         var outcome = ShutdownOutcome()
         var drainingActivity = false
+        val executeShutdown: suspend () -> Boolean = {
+            try {
+                // Stop new operation admissions first, then cancel UI/read/review coroutines
+                // so in-flight reviewRemaining/initialize release OperationCoordinator.lifecycle
+                // promptly while activityPersistScope stays alive to drain.
+                transactions.close()
+                workScope.cancel()
+                outcome = outcome.copy(persisted = transactions.shutdownAndJoin(budget.remainingMillis()))
+                drainingActivity = true
+                val drainOutcome = activityLedger.drainPersistenceOutcome(budget.remainingMillis())
+                drainingActivity = false
+                outcome =
+                    outcome.copy(
+                        activityDrained = drainOutcome == ActivityLedgerController.DrainOutcome.Drained,
+                        activityDrainTimedOut = drainOutcome == ActivityLedgerController.DrainOutcome.TimedOut,
+                        activityPersistFailed = drainOutcome == ActivityLedgerController.DrainOutcome.PersistFailed,
+                    )
+            } catch (cancelled: CancellationException) {
+                if (drainingActivity && !outcome.activityDrained) {
+                    outcome = outcome.copy(activityDrainTimedOut = true)
+                }
+                throw cancelled
+            } finally {
+                rootJob.cancel()
+            }
+            outcome = outcome.copy(joined = joinRootScope(budget.remainingMillis()))
+            true
+        }
         val completedWithinBudget =
             try {
-                withTimeoutOrNull(budget.totalMillis) {
-                    try {
-                        // Stop new operation admissions first, then cancel UI/read/review coroutines
-                        // so in-flight reviewRemaining/initialize release OperationCoordinator.lifecycle
-                        // promptly while activityPersistScope stays alive to drain.
-                        transactions.close()
-                        workScope.cancel()
-                        outcome = outcome.copy(persisted = transactions.shutdownAndJoin(budget.remainingMillis()))
-                        drainingActivity = true
-                        val activityDrained = activityLedger.drainPersistence(budget.remainingMillis())
-                        drainingActivity = false
-                        outcome =
-                            outcome.copy(
-                                activityDrained = activityDrained,
-                                activityDrainTimedOut = !activityDrained,
-                            )
-                    } catch (cancelled: CancellationException) {
-                        if (drainingActivity && !outcome.activityDrained) {
-                            outcome = outcome.copy(activityDrainTimedOut = true)
-                        }
-                        throw cancelled
-                    } finally {
-                        rootJob.cancel()
-                    }
-                    outcome = outcome.copy(joined = joinRootScope(budget.remainingMillis()))
-                    true
-                } != null
+                if (budget.totalMillis <= 0L) {
+                    executeShutdown()
+                } else {
+                    withTimeoutOrNull(budget.totalMillis) {
+                        executeShutdown()
+                    } != null
+                }
             } finally {
                 close()
             }
-        if (outcome.activityDrainTimedOut) {
-            ZephyrLogger.warn("Activity ledger persistence drain timed out during shutdown.")
-        } else if (!completedWithinBudget) {
-            ZephyrLogger.warn("ViewModel shutdown timed out after ${budget.totalMillis}ms.")
+        when {
+            outcome.activityPersistFailed -> {
+                ZephyrLogger.warn("Activity ledger persistence failed during shutdown.")
+            }
+
+            outcome.activityDrainTimedOut -> {
+                ZephyrLogger.warn("Activity ledger persistence drain timed out during shutdown.")
+            }
+
+            !outcome.persisted -> {
+                ZephyrLogger.warn("Operation ledger persistence did not complete cleanly during shutdown.")
+            }
+
+            !completedWithinBudget -> {
+                ZephyrLogger.warn("ViewModel shutdown timed out after ${budget.totalMillis}ms.")
+            }
         }
         return outcome.succeeded(completedWithinBudget)
     }
@@ -207,6 +226,9 @@ class ZephyrViewModel(
     fun navigate(route: ZephyrRoute) {
         if (_state.value !is ZephyrUiState.Ready) return
         reads.cancelDetailRead()
+        if (route != ZephyrRoute.Storage) {
+            reads.cancelRouteStorageRead()
+        }
         val updated =
             _state.tryUpdateReady(default = false) { ready ->
                 ready
@@ -240,6 +262,9 @@ class ZephyrViewModel(
                         detailLoadingCandidate = null,
                     ).withClearedError() to destination
             } ?: return
+        if (targetRoute != ZephyrRoute.Storage) {
+            reads.cancelRouteStorageRead()
+        }
         triggerRouteLoads(targetRoute)
     }
 
@@ -265,7 +290,7 @@ class ZephyrViewModel(
             }
 
             ZephyrRoute.Storage -> {
-                reads.refreshStorage()
+                reads.refreshStorage(queueIfBusy = true)
             }
 
             ZephyrRoute.Overview,
@@ -450,6 +475,7 @@ class ZephyrViewModel(
                 )
             } else {
                 activityLedger.endReloadWithoutHydration()
+                transactions.clearPendingCompletedEntry()
                 _state.value =
                     ZephyrUiState.SdkmanMissing(
                         detected.reason ?: failure.message?.takeIf(String::isNotBlank) ?: "SDKMAN could not be found.",
@@ -458,6 +484,7 @@ class ZephyrViewModel(
         }.onFailure { fallbackFailure ->
             ZephyrLogger.error("Failed to build fallback UI after SDKMAN load failure.", fallbackFailure)
             activityLedger.endReloadWithoutHydration()
+            transactions.clearPendingCompletedEntry()
             _state.value =
                 ZephyrUiState.SdkmanMissing(
                     failure.message?.takeIf(String::isNotBlank) ?: "SDKMAN could not be loaded.",
@@ -472,20 +499,22 @@ class ZephyrViewModel(
     ) {
         if (!detected.isInstalled) {
             activityLedger.endReloadWithoutHydration()
+            transactions.clearPendingCompletedEntry()
             _state.value = ZephyrUiState.SdkmanMissing(detected.reason ?: "SDKMAN could not be found.")
             return
         }
-        val (ready, pendingCompletedEntry) =
+        val hydrated =
             hydrateReadyState(
                 detected = detected,
                 route = ZephyrRoute.Overview,
                 storageInventoryGeneration = maxOf(nextStorageGeneration, reads.currentStorageGeneration),
                 mode = mode,
             )
-        _state.value = ready
-        if (pendingCompletedEntry != null) {
-            transactions.clearPendingCompletedEntry(pendingCompletedEntry)
+        if (hydrated.pendingCompletedEntry != null) {
+            transactions.clearPendingCompletedEntry(hydrated.pendingCompletedEntry)
         }
+        _state.value = hydrated.ready
+        transactions.reconcileHydratedBusyTokens(hydrated.activeBusyTokens)
         transactions.projectOperationState()
         syncActivityEventsToState()
         reads.refreshConnectivity()
@@ -496,11 +525,12 @@ class ZephyrViewModel(
         route: ZephyrRoute,
         storageInventoryGeneration: Long,
         mode: HydrationMode,
-    ): Pair<ZephyrUiState.Ready, OperationJournalEntry?> {
+    ): HydratedReadyState {
         val snapshot = reads.loadStartupSnapshot(detected, fallbackMode = mode is HydrationMode.Fallback)
         transactions.initialize()
         val activityEvents = activityLedger.reload()
         val pendingCompletedEntry = transactions.peekPendingCompletedEntry()
+        val activeBusyTokens = transactions.activeBusyTokensSnapshot()
         val ready =
             buildHydratedReadyState(
                 snapshot = snapshot,
@@ -512,8 +542,13 @@ class ZephyrViewModel(
                 transactionPreviewGeneration = transactions.currentPreviewGeneration,
                 fallbackError = (mode as? HydrationMode.Fallback)?.fallbackError,
                 pendingCompletedEntry = pendingCompletedEntry,
+                viewModelBusyTokens = activeBusyTokens,
             )
-        return ready to pendingCompletedEntry
+        return HydratedReadyState(
+            ready = ready,
+            pendingCompletedEntry = pendingCompletedEntry,
+            activeBusyTokens = activeBusyTokens,
+        )
     }
 
     private fun nextBusyToken(): Long = nextBusyTokenCounter.getAndUpdate { it + 1L }
@@ -660,10 +695,17 @@ private class ShutdownBudget(
     fun remainingMillis(): Long = (totalMillis - started.elapsedNow().inWholeMilliseconds).coerceAtLeast(0L)
 }
 
+private data class HydratedReadyState(
+    val ready: ZephyrUiState.Ready,
+    val pendingCompletedEntry: OperationJournalEntry?,
+    val activeBusyTokens: Set<Long>,
+)
+
 private data class ShutdownOutcome(
     val persisted: Boolean = false,
     val activityDrained: Boolean = false,
     val activityDrainTimedOut: Boolean = false,
+    val activityPersistFailed: Boolean = false,
     val joined: Boolean = false,
 ) {
     fun succeeded(completedWithinBudget: Boolean): Boolean = completedWithinBudget && persisted && activityDrained && joined

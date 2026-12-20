@@ -33,6 +33,7 @@ internal class SensitiveTextRedactor(
             var nextUrl = findNextNonFileUrl(text, 0)
             var currentLineEnd = -1
             var unclosedDoubleQuoteLineEnd = -1
+            var unclosedEscapedDoubleQuoteLineEnd = -1
             var unclosedSingleQuoteLineEnd = -1
 
             while (cursor < text.length) {
@@ -41,20 +42,39 @@ internal class SensitiveTextRedactor(
                 var matchedQuotedPath = false
                 while (scan < urlStart) {
                     val ch = text[scan]
-                    if (ch == '"' && scan >= unclosedDoubleQuoteLineEnd && startsWithAbsolutePathRoot(text, scan + 1)) {
-                        if (scan >= currentLineEnd) {
-                            currentLineEnd = findLineEnd(text, scan)
-                        }
-                        val endQuote = findDoubleQuotedPathEnd(text, scan, currentLineEnd)
-                        if (endQuote >= 0) {
-                            append(redactPlatformPaths(text.substring(pendingStart, scan)))
-                            append("\"<redacted-path>\"")
-                            cursor = endQuote + 1
-                            pendingStart = cursor
-                            matchedQuotedPath = true
-                            break
-                        } else {
-                            unclosedDoubleQuoteLineEnd = currentLineEnd
+                    if (ch == '"' && startsWithAbsolutePathRoot(text, scan + 1)) {
+                        if (isEscapedQuote(text, scan, 0)) {
+                            if (scan >= unclosedEscapedDoubleQuoteLineEnd) {
+                                if (scan >= currentLineEnd) {
+                                    currentLineEnd = findLineEnd(text, scan)
+                                }
+                                val endQuote = findEscapedDoubleQuotedPathEnd(text, scan, currentLineEnd)
+                                if (endQuote >= 0) {
+                                    append(redactPlatformPaths(text.substring(pendingStart, scan)))
+                                    append("\"<redacted-path>\\\"")
+                                    cursor = endQuote + 1
+                                    pendingStart = cursor
+                                    matchedQuotedPath = true
+                                    break
+                                } else if (findCharUntil(text, '"', scan + 1, currentLineEnd) < 0) {
+                                    unclosedEscapedDoubleQuoteLineEnd = currentLineEnd
+                                }
+                            }
+                        } else if (scan >= unclosedDoubleQuoteLineEnd) {
+                            if (scan >= currentLineEnd) {
+                                currentLineEnd = findLineEnd(text, scan)
+                            }
+                            val endQuote = findDoubleQuotedPathEnd(text, scan, currentLineEnd)
+                            if (endQuote >= 0) {
+                                append(redactPlatformPaths(text.substring(pendingStart, scan)))
+                                append("\"<redacted-path>\"")
+                                cursor = endQuote + 1
+                                pendingStart = cursor
+                                matchedQuotedPath = true
+                                break
+                            } else {
+                                unclosedDoubleQuoteLineEnd = currentLineEnd
+                            }
                         }
                     } else if (ch == '\'' && scan >= unclosedSingleQuoteLineEnd && startsWithAbsolutePathRoot(text, scan + 1)) {
                         if (scan >= currentLineEnd) {
@@ -149,6 +169,17 @@ private fun findDoubleQuotedPathEnd(
     } else {
         -1
     }
+}
+
+private fun findEscapedDoubleQuotedPathEnd(
+    text: String,
+    openQuote: Int,
+    lineEnd: Int,
+): Int {
+    val contentStart = openQuote + 1
+    val quote = findCharUntil(text, '"', contentStart, lineEnd)
+    if (quote < 0) return -1
+    return if (isEscapedQuote(text, quote, contentStart)) quote else -1
 }
 
 private fun isEscapedQuote(
@@ -321,9 +352,20 @@ private fun redactFallbackUrlCredentials(text: String): String {
     var cursor = 0
     var copiedUntil = 0
     var result: StringBuilder? = null
+    var tokenScanCursor = 0
+    var inQueryToken = false
     while (cursor < text.length) {
         val schemeEnd = text.indexOf("://", cursor)
         if (schemeEnd < 0) break
+        while (tokenScanCursor < schemeEnd) {
+            val ch = text[tokenScanCursor]
+            if (ch.isWhitespace()) {
+                inQueryToken = false
+            } else if (ch == '?') {
+                inQueryToken = true
+            }
+            tokenScanCursor += 1
+        }
         val authorityStart = schemeEnd + 3
         if (!hasValidNonFileSchemeBefore(text, schemeEnd, minStart = cursor, allowSlashBefore = true, allowUnderscoreBefore = true)) {
             cursor = authorityStart
@@ -332,7 +374,7 @@ private fun redactFallbackUrlCredentials(text: String): String {
         var authorityEnd = text.length
         for (index in authorityStart until text.length) {
             val ch = text[index]
-            if (ch.isWhitespace() || ch == '/' || ch == '?' || ch == '#' || ch == '&') {
+            if (ch.isWhitespace() || ch == '/' || ch == '?' || ch == '#' || (inQueryToken && ch == '&')) {
                 authorityEnd = index
                 break
             }
@@ -529,7 +571,7 @@ private fun redactAuthorizationHeaders(text: String): String {
                         if (isUnquotedColon) {
                             scanUnquotedColonAuthValue(text, valueStart, lineEnd, enclosingStack)
                         } else {
-                            scanDelimitedAuthValue(text, valueStart, lineEnd)
+                            scanDelimitedAuthValue(text, valueStart, lineEnd, enclosingStack)
                         }
                     if (valueEnd <= valueStart) {
                         null
@@ -668,22 +710,36 @@ private fun scanDelimitedAuthValue(
     text: String,
     valueStart: Int,
     lineEnd: Int,
-): Int {
-    var index = valueStart
-    while (index < lineEnd) {
-        when (text[index]) {
-            ',', ';', ']', ')', '}' -> return index
-            else -> index += 1
-        }
-    }
-    return lineEnd
-}
+    enclosingStack: ArrayDeque<Char>,
+): Int =
+    scanUnquotedAuthValue(
+        text = text,
+        valueStart = valueStart,
+        lineEnd = lineEnd,
+        enclosingStack = enclosingStack,
+        splitOnCollectionDelimiter = enclosingStack.isNotEmpty() && !isMultiParameterAuthScheme(text, valueStart, lineEnd),
+    )
 
 private fun scanUnquotedColonAuthValue(
     text: String,
     valueStart: Int,
     lineEnd: Int,
     enclosingStack: ArrayDeque<Char>,
+): Int =
+    scanUnquotedAuthValue(
+        text = text,
+        valueStart = valueStart,
+        lineEnd = lineEnd,
+        enclosingStack = enclosingStack,
+        splitOnCollectionDelimiter = false,
+    )
+
+private fun scanUnquotedAuthValue(
+    text: String,
+    valueStart: Int,
+    lineEnd: Int,
+    enclosingStack: ArrayDeque<Char>,
+    splitOnCollectionDelimiter: Boolean,
 ): Int {
     val innerStack = ArrayDeque<Char>()
     var index = valueStart
@@ -696,6 +752,10 @@ private fun scanUnquotedColonAuthValue(
 
             ch == '\'' && (index == valueStart || !text[index - 1].isLetterOrDigit()) -> {
                 index = skipQuotedAuthSegment(text, index, lineEnd, '\'')
+            }
+
+            (ch == ',' || ch == ';') && splitOnCollectionDelimiter && innerStack.isEmpty() -> {
+                return index
             }
 
             ch == '{' || ch == '(' || ch == '[' -> {
@@ -723,6 +783,51 @@ private fun scanUnquotedColonAuthValue(
     return lineEnd
 }
 
+private fun isMultiParameterAuthScheme(
+    text: String,
+    valueStart: Int,
+    lineEnd: Int,
+): Boolean {
+    var index = valueStart
+    while (index < lineEnd && isAuthSchemeChar(text[index])) {
+        index += 1
+    }
+    if (index == valueStart || index >= lineEnd) return false
+    if (text[index] != ' ' && text[index] != '\t') return false
+    val schemeLength = index - valueStart
+    if (MULTI_PARAM_AUTH_SCHEMES.any { scheme ->
+            scheme.length == schemeLength &&
+                text.regionMatches(valueStart, scheme, 0, schemeLength, ignoreCase = true)
+        }
+    ) {
+        return true
+    }
+    if (SINGLE_TOKEN_AUTH_SCHEMES.any { scheme ->
+            scheme.length == schemeLength &&
+                text.regionMatches(valueStart, scheme, 0, schemeLength, ignoreCase = true)
+        }
+    ) {
+        return false
+    }
+    var paramStart = index
+    while (paramStart < lineEnd && (text[paramStart] == ' ' || text[paramStart] == '\t')) {
+        paramStart += 1
+    }
+    var paramEnd = paramStart
+    while (paramEnd < lineEnd && isAuthParamNameChar(text[paramEnd])) {
+        paramEnd += 1
+    }
+    return paramEnd > paramStart &&
+        paramEnd + 1 < lineEnd &&
+        text[paramEnd] == '=' &&
+        text[paramEnd + 1] != '=' &&
+        !text[paramEnd + 1].isWhitespace()
+}
+
+private fun isAuthSchemeChar(ch: Char): Boolean = ch.isAsciiLetter() || ch in '0'..'9' || ch == '-' || ch == '_'
+
+private fun isAuthParamNameChar(ch: Char): Boolean = ch.isAsciiLetter() || ch in '0'..'9' || ch == '-' || ch == '_' || ch == '.'
+
 private fun matchingOpenDelimiter(closing: Char): Char =
     when (closing) {
         '}' -> '{'
@@ -743,6 +848,28 @@ private fun isBareDrivePrefix(value: String): Boolean = value.length == 2 && val
 // Apostrophes are valid filename characters, not unquoted-path terminators. Quoted
 // paths above use their matching delimiter (and allow embedded O'Reilly-style names).
 private const val REDACTED_CREDENTIALS_TOKEN = "<redacted-credentials>@"
+private val MULTI_PARAM_AUTH_SCHEMES =
+    listOf(
+        "Digest",
+        "OAuth",
+        "Signature",
+        "AWS4-HMAC-SHA256",
+        "Mutual",
+        "HOBA",
+        "SCRAM-SHA-1",
+        "SCRAM-SHA-256",
+    )
+private val SINGLE_TOKEN_AUTH_SCHEMES =
+    listOf(
+        "Basic",
+        "Bearer",
+        "Token",
+        "ApiKey",
+        "Api-Key",
+        "Bot",
+        "Negotiate",
+        "NTLM",
+    )
 private const val UNQUOTED_PATH_TAIL = """[^\r\n\t"<>;,|)\]}“”]*"""
 private val WINDOWS_ABSOLUTE_PATH = Regex("""(?i)(?<![A-Za-z0-9])[A-Z]:[\\/]$UNQUOTED_PATH_TAIL""")
 private val UNC_ABSOLUTE_PATH = Regex("""(?<!\\)\\\\$UNQUOTED_PATH_TAIL""")

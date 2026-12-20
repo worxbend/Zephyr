@@ -3,6 +3,7 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.InMemoryPreferences
 import com.worxbend.zephyr.logging.currentLogRedactor
 import com.worxbend.zephyr.logging.registerLogSensitivePathsProvider
+import com.worxbend.zephyr.testScratchDirectory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -33,7 +34,7 @@ class JvmSdkmanHomeConfigurationServiceTest {
     @Test
     fun validatesRequiredSdkmanStructureBeforePersisting() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-sdkman-home")
+            val directory = testScratchDirectory("zephyr-sdkman-home")
             val preferences = InMemoryPreferences()
             try {
                 val invalid = JvmSdkmanHomeConfigurationService(preferences) { directory }
@@ -55,7 +56,7 @@ class JvmSdkmanHomeConfigurationServiceTest {
     @OptIn(kotlin.io.path.ExperimentalPathApi::class)
     @Test
     fun rejectsSymlinkedBinInitScriptAndCandidatesDirectories() {
-        val root = Files.createTempDirectory("zephyr-sdkman-symlink")
+        val root = testScratchDirectory("zephyr-sdkman-symlink")
         try {
             val outside = root.resolve("outside").createDirectories()
             val outsideInit = outside.resolve("sdkman-init.sh").createFile()
@@ -112,7 +113,7 @@ class JvmSdkmanHomeConfigurationServiceTest {
     @OptIn(kotlin.io.path.ExperimentalPathApi::class)
     @Test
     fun rejectsNonDirectoryEntryAtSrc() {
-        val root = Files.createTempDirectory("zephyr-sdkman-src-file")
+        val root = testScratchDirectory("zephyr-sdkman-src-file")
         try {
             root.resolve("bin").createDirectories()
             root.resolve("bin/sdkman-init.sh").createFile()
@@ -129,8 +130,8 @@ class JvmSdkmanHomeConfigurationServiceTest {
     @Test
     fun chooseAndSaveAndClearRollBackPreferencesOnFlushFailure() =
         runBlocking {
-            val firstHome = Files.createTempDirectory("zephyr-sdkman-home-1")
-            val secondHome = Files.createTempDirectory("zephyr-sdkman-home-2")
+            val firstHome = testScratchDirectory("zephyr-sdkman-home-1")
+            val secondHome = testScratchDirectory("zephyr-sdkman-home-2")
             try {
                 listOf(firstHome, secondHome).forEach { dir ->
                     dir.resolve("bin").createDirectories()
@@ -261,7 +262,7 @@ class JvmSdkmanHomeConfigurationServiceTest {
     @Test
     fun chooseAndSaveKeepsDirectoryChooserOutsideMutexAndSerializesPreferenceSections() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-sdkman-mutex-")
+            val directory = testScratchDirectory("zephyr-sdkman-mutex-")
             try {
                 directory.resolve("candidates").createDirectories()
                 val preferences = InMemoryPreferences()
@@ -322,8 +323,8 @@ class JvmSdkmanHomeConfigurationServiceTest {
     @Test
     fun resolveHomeNeverObservesUncommittedPreRollbackPreferenceWrites() =
         runBlocking {
-            val firstHome = Files.createTempDirectory("zephyr-sdkman-committed-1-")
-            val secondHome = Files.createTempDirectory("zephyr-sdkman-committed-2-")
+            val firstHome = testScratchDirectory("zephyr-sdkman-committed-1-")
+            val secondHome = testScratchDirectory("zephyr-sdkman-committed-2-")
             try {
                 listOf(firstHome, secondHome).forEach { dir ->
                     dir.resolve("candidates").createDirectories()
@@ -395,8 +396,8 @@ class JvmSdkmanHomeConfigurationServiceTest {
     @Test
     fun repositoryPinsStartupSessionHomeWhileRedactionCoversBothSessionAndNewlyCommittedHome() =
         runBlocking {
-            val initialHome = Files.createTempDirectory("zephyr-sdkman-session-a-")
-            val updatedHome = Files.createTempDirectory("zephyr-sdkman-session-b-")
+            val initialHome = testScratchDirectory("zephyr-sdkman-session-a-")
+            val updatedHome = testScratchDirectory("zephyr-sdkman-session-b-")
             try {
                 listOf(initialHome, updatedHome).forEach { dir ->
                     dir.resolve("bin").createDirectories()
@@ -440,6 +441,70 @@ class JvmSdkmanHomeConfigurationServiceTest {
             } finally {
                 initialHome.deleteRecursively()
                 updatedHome.deleteRecursively()
+            }
+        }
+
+    @OptIn(kotlin.io.path.ExperimentalPathApi::class)
+    @Test
+    fun retainsAllObservedAndCommittedCustomHomesAcrossMultiSwitchAndClearSession() =
+        runBlocking {
+            val homeA = testScratchDirectory("zephyr-sdkman-multi-a-")
+            val homeB = testScratchDirectory("zephyr-sdkman-multi-b-")
+            val homeC = testScratchDirectory("zephyr-sdkman-multi-c-")
+            val homeD = testScratchDirectory("zephyr-sdkman-multi-d-")
+            try {
+                listOf(homeA, homeB, homeC, homeD).forEach { dir ->
+                    dir.resolve("candidates").createDirectories()
+                }
+                val pathA = homeA.toAbsolutePath().normalize().toString()
+                val pathB = homeB.toAbsolutePath().normalize().toString()
+                val pathC = homeC.toAbsolutePath().normalize().toString()
+                val pathD = homeD.toAbsolutePath().normalize().toString()
+
+                val preferences = InMemoryPreferences()
+                preferences.values["custom-sdkman-home"] = pathA
+                var nextChoice: Path = homeB
+                val service = JvmSdkmanHomeConfigurationService(preferences, chooseDirectory = { nextChoice })
+                configureSensitiveLogPaths(service)
+                try {
+                    assertEquals(listOf(pathA), service.sensitiveConfiguredHomes())
+                    // Prime cached log redactor before switches.
+                    currentLogRedactor()
+
+                    // Switch A -> B -> C -> clear, then observe external D via configuredPath().
+                    assertTrue(assertNotNull(service.chooseAndSave()).success)
+                    nextChoice = homeC
+                    assertTrue(assertNotNull(service.chooseAndSave()).success)
+                    assertTrue(service.clear().success)
+                    assertNull(service.configuredPath())
+
+                    preferences.values["custom-sdkman-home"] = pathD
+                    assertEquals(pathD, service.configuredPath())
+
+                    val retained = service.sensitiveConfiguredHomes()
+                    listOf(pathA, pathB, pathC, pathD).forEach { expected ->
+                        assertTrue(expected in retained, "Missing $expected in $retained")
+                    }
+
+                    val exportPaths = defaultSensitiveExportPaths(service)
+                    listOf(pathA, pathB, pathC, pathD).forEach { expected ->
+                        assertTrue(expected in exportPaths, "Missing $expected in export paths $exportPaths")
+                    }
+
+                    // Log redactor must have been invalidated for the newly observed pathD and redact all session paths.
+                    val redacted = currentLogRedactor().redact("a=$pathA/x b=$pathB/x c=$pathC/x d=$pathD/x")
+                    listOf(pathA, pathB, pathC, pathD).forEach { expected ->
+                        assertFalse(redacted.contains(expected), "Leaked $expected in: $redacted")
+                    }
+                    assertTrue(redacted.contains("<redacted-path>"), redacted)
+                } finally {
+                    registerLogSensitivePathsProvider(null)
+                }
+            } finally {
+                homeA.deleteRecursively()
+                homeB.deleteRecursively()
+                homeC.deleteRecursively()
+                homeD.deleteRecursively()
             }
         }
 }

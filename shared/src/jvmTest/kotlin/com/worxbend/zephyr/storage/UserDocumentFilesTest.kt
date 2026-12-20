@@ -8,6 +8,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayInputStream
 import java.nio.channels.Channels
+import java.nio.channels.ClosedByInterruptException
 import java.nio.charset.MalformedInputException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -332,7 +333,12 @@ class UserDocumentFilesTest {
                     )
                 val ioFailure = assertFailsWith<java.io.IOException> { moveFailureFiles.write(document, "new") { true } }
                 assertEquals("primary move failure", ioFailure.message)
-                assertEquals(listOf("cleanup failure"), ioFailure.suppressed.map { it.message })
+                val ioSuppressed =
+                    generateSequence<Throwable>(ioFailure) { it.cause }
+                        .flatMap { it.suppressed.asSequence() }
+                        .map { it.message }
+                        .toList()
+                assertEquals(listOf("cleanup failure"), ioSuppressed)
 
                 val cancelFailureFiles =
                     UserDocumentFiles(
@@ -341,7 +347,12 @@ class UserDocumentFilesTest {
                     )
                 val cancelFailure = assertFailsWith<CancellationException> { cancelFailureFiles.write(document, "new") { true } }
                 assertEquals("cancelled move", cancelFailure.message)
-                assertEquals(listOf("cleanup failure"), cancelFailure.suppressed.map { it.message })
+                val cancelSuppressed =
+                    generateSequence<Throwable>(cancelFailure) { it.cause }
+                        .flatMap { it.suppressed.asSequence() }
+                        .map { it.message }
+                        .toList()
+                assertEquals(listOf("cleanup failure"), cancelSuppressed)
             } finally {
                 root.toFile().deleteRecursively()
             }
@@ -375,6 +386,39 @@ class UserDocumentFilesTest {
                     }
                 }
                 assertFalse(confirmCalled)
+            } finally {
+                root.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun readInterruptibleAndWriteTranslateClosedByInterruptExceptionToCancellationException() =
+        runBlocking {
+            val root = operationTestDirectory("zephyr-selected-closed-by-interrupt-")
+            try {
+                val document = root.resolve("snapshot")
+                Files.writeString(document, "initial")
+                val files = UserDocumentFiles()
+
+                Thread.currentThread().interrupt()
+                val readCancel = assertFailsWith<CancellationException> { files.readInterruptible(document) }
+                assertEquals("Storage I/O was interrupted.", readCancel.message)
+                assertTrue(generateSequence<Throwable>(readCancel) { it.cause }.any { it is ClosedByInterruptException })
+                assertFalse(Thread.currentThread().isInterrupted)
+                assertEquals("initial", files.readInterruptible(document))
+
+                val writeCancel =
+                    assertFailsWith<CancellationException> {
+                        files.write(document, "updated") {
+                            Thread.currentThread().interrupt()
+                            true
+                        }
+                    }
+                assertEquals("Storage I/O was interrupted.", writeCancel.message)
+                assertTrue(generateSequence<Throwable>(writeCancel) { it.cause }.any { it is ClosedByInterruptException })
+                assertFalse(Thread.currentThread().isInterrupted)
+                assertEquals("initial", Files.readString(document))
+                Files.list(root).use { assertEquals(listOf(document), it.toList()) }
             } finally {
                 root.toFile().deleteRecursively()
             }

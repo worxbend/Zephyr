@@ -4,7 +4,10 @@ import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.storage.AtomicDocumentStore
+import com.worxbend.zephyr.storage.MAX_DOCUMENT_BYTES
+import com.worxbend.zephyr.storage.writeFileAtomically
 import java.io.IOException
+import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -12,6 +15,7 @@ import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.util.EnumSet
 import java.util.UUID
@@ -84,11 +88,11 @@ internal class SdkmanFilesystemManager(
 
         val platformFile = varDir.resolve("platform")
         if (!Files.exists(platformFile, LinkOption.NOFOLLOW_LINKS)) {
-            writeAtomicText(platformFile, "${platform.apiCode}\n")
+            writeAtomicText(platformFile, "${platform.apiCode}\n", maxBytes = SdkmanPlatform.MAX_PLATFORM_FILE_BYTES)
         }
         val configFile = canonicalHome.resolve("etc").resolve("config")
         if (!Files.exists(configFile, LinkOption.NOFOLLOW_LINKS)) {
-            writeAtomicText(configFile, SdkmanConfig.defaultConfigContent())
+            writeAtomicText(configFile, SdkmanConfig.defaultConfigContent(), maxBytes = SdkmanConfigStore.MAX_CONFIG_FILE_BYTES)
         }
     }
 
@@ -143,12 +147,9 @@ internal class SdkmanFilesystemManager(
     private fun writeAtomicText(
         target: Path,
         content: String,
+        maxBytes: Long = MAX_DOCUMENT_BYTES,
     ) {
-        try {
-            AtomicDocumentStore(target).replace(content)
-        } catch (exception: IllegalStateException) {
-            throw IOException("Unable to atomically write ${target.fileName}: ${exception.message}", exception)
-        }
+        writeSdkmanAtomicText(target = target, content = content, maxBytes = maxBytes)
     }
 
     fun createOperationStagingDir(
@@ -403,7 +404,51 @@ internal class SdkmanFilesystemManager(
             }
         }
 
+        val varDir = canonicalHome.resolve("var")
+        if (!Files.isSymbolicLink(varDir) && Files.isDirectory(varDir, LinkOption.NOFOLLOW_LINKS)) {
+            removedCount += sweepStaleTempFiles(varDir, "var")
+            val metadataDir = varDir.resolve("metadata")
+            if (!Files.isSymbolicLink(metadataDir) && Files.isDirectory(metadataDir, LinkOption.NOFOLLOW_LINKS)) {
+                removedCount += sweepStaleTempFiles(metadataDir, "var/metadata")
+            }
+        }
+
+        val etcDir = canonicalHome.resolve("etc")
+        if (!Files.isSymbolicLink(etcDir) && Files.isDirectory(etcDir, LinkOption.NOFOLLOW_LINKS)) {
+            removedCount += sweepStaleTempFiles(etcDir, "etc")
+        }
+
         return removedCount
+    }
+
+    private fun sweepStaleTempFiles(
+        directory: Path,
+        label: String,
+    ): Int {
+        val entries =
+            try {
+                Files.list(directory).use { stream -> stream.toList() }
+            } catch (exception: IOException) {
+                ZephyrLogger.warn("Unable to list SDKMAN $label directory during recovery sweep.", exception)
+                return 0
+            }
+        var removed = 0
+        for (entry in entries) {
+            val name = entry.fileName?.toString() ?: continue
+            if (isStaleSdkmanTempFileName(name) &&
+                !Files.isSymbolicLink(entry) &&
+                Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                try {
+                    if (Files.deleteIfExists(entry)) {
+                        removed += 1
+                    }
+                } catch (exception: IOException) {
+                    ZephyrLogger.warn("Unable to clean stale SDKMAN temporary file '$name' in $label.", exception)
+                }
+            }
+        }
+        return removed
     }
 
     fun deleteDirectoryNoFollow(root: Path) {
@@ -447,25 +492,19 @@ internal class SdkmanFilesystemManager(
         versionDir: Path,
         rawTarget: Path,
     ): Boolean {
-        val resolved =
+        val unresolved =
             if (rawTarget.isAbsolute) {
-                rawTarget.normalize()
+                rawTarget
             } else {
-                candidateDir.resolve(rawTarget).normalize()
+                candidateDir.resolve(rawTarget)
             }
-        if (resolved == versionDir) {
-            return true
-        }
-        if (Files.exists(resolved)) {
-            val canonicalTarget =
-                try {
-                    resolved.toRealPath()
-                } catch (_: NoSuchFileException) {
-                    return false
-                }
-            return canonicalTarget == versionDir
-        }
-        return false
+        val canonicalTarget =
+            try {
+                unresolved.toRealPath()
+            } catch (_: NoSuchFileException) {
+                return false
+            }
+        return canonicalTarget == versionDir
     }
 
     private fun ensureOwnerDirectoryWritable(dir: Path) {
@@ -501,6 +540,11 @@ internal class SdkmanFilesystemManager(
         name.startsWith(CURRENT_TEMP_LINK_PREFIX) &&
             name.endsWith(CURRENT_TEMP_LINK_SUFFIX) &&
             name.length > CURRENT_TEMP_LINK_PREFIX.length + CURRENT_TEMP_LINK_SUFFIX.length
+
+    private fun isStaleSdkmanTempFileName(name: String): Boolean =
+        name.startsWith(SDKMAN_TEMP_FILE_PREFIX) &&
+            name.endsWith(SDKMAN_TEMP_FILE_SUFFIX) &&
+            name.length > SDKMAN_TEMP_FILE_PREFIX.length + SDKMAN_TEMP_FILE_SUFFIX.length
 
     private fun requireCanonicalHome(sdkmanHome: Path): Path {
         val normalized = sdkmanHome.toAbsolutePath().normalize()
@@ -548,12 +592,68 @@ internal class SdkmanFilesystemManager(
         return directory
     }
 
-    private companion object {
+    internal companion object {
         const val MAX_VERSION_STRING_LENGTH = 64
         const val OP_STAGE_PREFIX = "op-"
         const val UNINSTALL_STAGE_PREFIX = "uninstall-"
         const val CURRENT_TEMP_LINK_PREFIX = ".current."
         const val CURRENT_TEMP_LINK_SUFFIX = ".tmp"
+        const val SDKMAN_TEMP_FILE_PREFIX = ".zephyr-sdkman-"
+        const val SDKMAN_TEMP_FILE_SUFFIX = ".tmp"
+    }
+}
+
+internal fun writeSdkmanAtomicText(
+    target: Path,
+    content: String,
+    maxBytes: Long = MAX_DOCUMENT_BYTES,
+) {
+    require(maxBytes in 1L..MAX_DOCUMENT_BYTES) {
+        "SDKMAN file size limit must be between 1 and $MAX_DOCUMENT_BYTES bytes."
+    }
+    val bytes = content.toByteArray(StandardCharsets.UTF_8)
+    if (bytes.size.toLong() > maxBytes) {
+        throw IOException("SDKMAN file '${target.fileName}' exceeds maximum allowed size ($maxBytes bytes).")
+    }
+    val normalizedTarget = target.toAbsolutePath().normalize()
+    val parentDir = normalizedTarget.parent ?: throw IOException("SDKMAN target path has no parent directory.")
+    if (Files.isSymbolicLink(parentDir)) {
+        throw IOException("Refusing to write '${normalizedTarget.fileName}' inside a symbolic link directory.")
+    }
+    if (!Files.isDirectory(parentDir, LinkOption.NOFOLLOW_LINKS)) {
+        throw IOException("Parent directory for '${normalizedTarget.fileName}' does not exist or is not a directory.")
+    }
+    val resolvedDir = parentDir.toRealPath()
+    val fileName = normalizedTarget.fileName ?: throw IOException("SDKMAN target path has no file name.")
+    val resolvedTarget = resolvedDir.resolve(fileName)
+    validateWritableSdkmanTarget(resolvedTarget)
+    writeFileAtomically(
+        resolvedDirectory = resolvedDir,
+        fileName = fileName,
+        bytes = bytes,
+        temporaryPrefix = SdkmanFilesystemManager.SDKMAN_TEMP_FILE_PREFIX,
+        move = { temporary, destination ->
+            Files.move(
+                temporary,
+                destination,
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        },
+        enforceOwnerOnly = false,
+        beforeMove = { validateWritableSdkmanTarget(resolvedTarget) },
+    )
+}
+
+private fun validateWritableSdkmanTarget(target: Path) {
+    val attributes =
+        try {
+            Files.readAttributes(target, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return
+        }
+    if (attributes.isSymbolicLink || !attributes.isRegularFile) {
+        throw IOException("Refusing to overwrite unsafe non-regular SDKMAN file '${target.fileName}'.")
     }
 }
 

@@ -30,14 +30,9 @@ import com.worxbend.zephyr.domain.Candidate
 import com.worxbend.zephyr.domain.CandidateCatalogItem
 import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.CommandOutcome
-import com.worxbend.zephyr.domain.ConnectivityDiagnostic
-import com.worxbend.zephyr.domain.ConnectivityOutcome
-import com.worxbend.zephyr.domain.ConnectivityRouteKind
 import com.worxbend.zephyr.domain.ConnectivityStatus
 import com.worxbend.zephyr.domain.DiagnosticsSnapshot
 import com.worxbend.zephyr.domain.DiskImpactEstimate
-import com.worxbend.zephyr.domain.DiskImpactKind
-import com.worxbend.zephyr.domain.EstimateConfidence
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.IntegrityCheck
 import com.worxbend.zephyr.domain.JournalExportResult
@@ -52,7 +47,6 @@ import com.worxbend.zephyr.domain.SupportBundleExportResult
 import com.worxbend.zephyr.logging.registerLogSensitivePathsProvider
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.AppSettingsRepository
-import com.worxbend.zephyr.settings.OperationNotificationPolicy
 import com.worxbend.zephyr.settings.PortablePreferences
 import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import com.worxbend.zephyr.settings.SettingsCloseResult
@@ -62,21 +56,15 @@ import com.worxbend.zephyr.settings.ThemePreference
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
 import kotlin.test.BeforeTest
@@ -450,8 +438,11 @@ class MainRuntimeTest {
         assertEquals(1, bestEffortOnException)
 
         val dummyHook = Thread({}, "test-shutdown-hook")
+        assertTrue(registerShutdownHook(dummyHook) {})
         assertFalse(registerShutdownHook(dummyHook) { throw IllegalStateException("Shutdown in progress") })
-        unregisterShutdownHook(dummyHook) { throw IllegalStateException("Shutdown in progress") }
+        assertTrue(unregisterShutdownHook(dummyHook) { true })
+        assertFalse(unregisterShutdownHook(dummyHook) { false })
+        assertFalse(unregisterShutdownHook(dummyHook) { throw IllegalStateException("Shutdown in progress") })
     }
 
     @Test
@@ -494,112 +485,187 @@ class MainRuntimeTest {
         }
 
     @Test
-    fun shutdownHookReservesFlushWindowForDirtySettingsWhenNotificationAndViewModelStall() =
+    fun shutdownHookDelegatesToRuntimeProcessExitDrainAndFlushesDirtySettings() =
         runBlocking {
-            val savedSettings = AtomicReference(AppSettings(operationNotificationPolicy = OperationNotificationPolicy.AllCompletions))
-            val settingsSaveStarted = CompletableDeferred<Unit>()
-            val allowSettingsSave = CompletableDeferred<Unit>()
+            val savedSettings = AtomicReference(AppSettings(themePreference = ThemePreference.System))
+            var saveCalls = 0
             val settingsRepository =
                 object : AppSettingsRepository {
                     override suspend fun load(): AppSettings = savedSettings.get()
 
                     override suspend fun save(settings: AppSettings) {
-                        settingsSaveStarted.complete(Unit)
-                        allowSettingsSave.await()
+                        saveCalls++
                         savedSettings.set(settings)
                     }
                 }
-            val notifyStarted = CompletableDeferred<Unit>()
-            val notifyGate = CompletableDeferred<Unit>()
-            val stalledNotifications =
-                object : DesktopNotificationService {
-                    override fun show(
-                        title: String,
-                        message: String,
-                    ): Boolean = true
-
-                    override suspend fun showAsync(
-                        title: String,
-                        message: String,
-                    ): Boolean {
-                        withContext(NonCancellable) {
-                            notifyStarted.complete(Unit)
-                            notifyGate.await()
-                        }
-                        return true
-                    }
-                }
-            val activitySaveStarted = CompletableDeferred<Unit>()
-            val activitySaveGate = CompletableDeferred<Unit>()
-            val stalledActivityStore =
-                object : ActivityStore {
-                    override suspend fun load(): List<ActivityEvent> = emptyList()
-
-                    override suspend fun save(events: List<ActivityEvent>) {
-                        activitySaveStarted.complete(Unit)
-                        activitySaveGate.await()
-                    }
-                }
-            val sdkman = InstalledTestSdkmanRepository()
-            val runtime =
-                createRuntime(
-                    memoryAdapters(
-                        settings = settingsRepository,
-                        sdkman = sdkman,
-                        activityStore = stalledActivityStore,
-                        notifications = stalledNotifications,
-                    ),
-                )
+            val sdkman = MissingSdkmanRepository()
+            val runtime = createRuntime(memoryAdapters(settingsRepository, sdkman))
             try {
                 withTimeout(10.seconds) {
-                    runtime.viewModel.state.first { it is ZephyrUiState.Ready }
+                    sdkman.detected.await()
                     runtime.settings.saveStatus.first { it is SettingsSaveStatus.Saved }
                 }
-                // Trigger a completed operation so both a stalled notification and a stalled activity save exist.
-                runtime.viewModel.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
-                withTimeout(10.seconds) {
-                    runtime.viewModel.state.first { (it as? ZephyrUiState.Ready)?.pendingTransaction != null }
-                }
-                runtime.viewModel.confirmTransaction()
-                withTimeout(10.seconds) {
-                    notifyStarted.await()
-                    activitySaveStarted.await()
-                }
 
-                // Queue a dirty settings change whose save finishes during the reserved flush slice (after 600ms quiesce).
                 runtime.settings.update { it.copy(themePreference = ThemePreference.Dark) }
-                withTimeout(10.seconds) { settingsSaveStarted.await() }
+                runShutdownHook(runtime)
 
-                val hookRelease =
-                    launch(Dispatchers.Default) {
-                        // Release settings save after the 600ms quiesce slice on a 1,000ms hook budget,
-                        // inside the 400ms reserved settings flush window.
-                        delay(700L)
-                        allowSettingsSave.complete(Unit)
-                    }
-                try {
-                    runShutdownHook(runtime, timeoutMillis = 1_000L)
-                } finally {
-                    hookRelease.cancel()
-                }
+                assertTrue(runtime.isClosed)
+                assertEquals(ThemePreference.Dark, savedSettings.get().themePreference)
+                val savesAfterFirstHook = saveCalls
+                assertTrue(savesAfterFirstHook >= 1)
 
-                assertEquals(
-                    ThemePreference.Dark,
-                    savedSettings.get().themePreference,
-                    "Dirty settings must receive their reserved flush window even when policies and ViewModel stall",
-                )
+                // Subsequent hook invocation is a no-op once closed.
+                runShutdownHook(runtime)
+                assertEquals(savesAfterFirstHook, saveCalls)
+                assertEquals(emptyList(), unexpectedPortCalls)
             } finally {
-                notifyGate.complete(Unit)
-                activitySaveGate.complete(Unit)
-                allowSettingsSave.complete(Unit)
                 if (!runtime.isClosed) runtime.closeBestEffort()
             }
         }
 
     @Test
-    fun shutdownHookDuringActiveUiDrainWaitsInsteadOfAbortingReceiptPersistence() =
+    fun runDesktopMainNormalExitUnregistersHookAndExitsZero() =
         runBlocking {
-            val savedSettings = AtomicReference(AppSettings())
+            // Case 1: UI already closed the runtime cleanly -> skip closeBestEffort, still exitProcess(0).
+            val closedSdkman = MissingSdkmanRepository()
+            val closedRuntime = createRuntime(memoryAdapters(MemorySettingsRepository(AppSettings()), closedSdkman))
+            var registeredHook: Thread? = null
+            var unregisteredHook: Thread? = null
+            var bestEffortCalls = 0
+            val exitCodes = mutableListOf<Int>()
+            try {
+                runDesktopMain(
+                    createRuntime = { closedRuntime },
+                    addShutdownHook = { registeredHook = it },
+                    removeShutdownHook = {
+                        unregisteredHook = it
+                        true
+                    },
+                    runApplication = { runtime ->
+                        runBlocking {
+                            withTimeout(10.seconds) { closedSdkman.detected.await() }
+                            assertIs<SettingsCloseResult.Saved>(runtime.requestClose())
+                        }
+                    },
+                    closeBestEffort = {
+                        bestEffortCalls++
+                        it.closeBestEffort()
+                    },
+                    exitProcess = { exitCodes += it },
+                )
+                assertNotNull(registeredHook)
+                assertSame(registeredHook, unregisteredHook)
+                assertTrue(closedRuntime.isClosed)
+                assertEquals(0, bestEffortCalls)
+                assertEquals(listOf(0), exitCodes)
+            } finally {
+                if (!closedRuntime.isClosed) closedRuntime.closeBestEffort()
+            }
+
+            // Case 2: Application returns without closing runtime -> call closeBestEffort and exitProcess(0).
+            val unclosedSdkman = MissingSdkmanRepository()
+            val unclosedRuntime = createRuntime(memoryAdapters(MemorySettingsRepository(AppSettings()), unclosedSdkman))
+            var unclosedBestEffortCalls = 0
+            val unclosedExitCodes = mutableListOf<Int>()
+            try {
+                runDesktopMain(
+                    createRuntime = { unclosedRuntime },
+                    addShutdownHook = {},
+                    removeShutdownHook = { true },
+                    runApplication = {
+                        runBlocking { withTimeout(10.seconds) { unclosedSdkman.detected.await() } }
+                    },
+                    closeBestEffort = {
+                        unclosedBestEffortCalls++
+                        it.closeBestEffort()
+                    },
+                    exitProcess = { unclosedExitCodes += it },
+                )
+                assertEquals(1, unclosedBestEffortCalls)
+                assertEquals(listOf(0), unclosedExitCodes)
+            } finally {
+                if (!unclosedRuntime.isClosed) unclosedRuntime.closeBestEffort()
+            }
+        }
+
+    @Test
+    fun runDesktopMainApplicationExceptionUnregistersHookClosesBestEffortAndSkipsExit() =
+        runBlocking {
+            val sdkman = MissingSdkmanRepository()
+            val runtime = createRuntime(memoryAdapters(MemorySettingsRepository(AppSettings()), sdkman))
+            val expectedFailure = IllegalStateException("UI startup crashed")
+            var registeredHook: Thread? = null
+            var unregisteredHook: Thread? = null
+            var bestEffortCalls = 0
+            val exitCodes = mutableListOf<Int>()
+            try {
+                val thrown =
+                    assertFailsWith<IllegalStateException> {
+                        runDesktopMain(
+                            createRuntime = { runtime },
+                            addShutdownHook = { registeredHook = it },
+                            removeShutdownHook = {
+                                unregisteredHook = it
+                                true
+                            },
+                            runApplication = {
+                                runBlocking { withTimeout(10.seconds) { sdkman.detected.await() } }
+                                throw expectedFailure
+                            },
+                            closeBestEffort = {
+                                bestEffortCalls++
+                                it.closeBestEffort()
+                            },
+                            exitProcess = { exitCodes += it },
+                        )
+                    }
+                assertSame(expectedFailure, thrown)
+                assertNotNull(registeredHook)
+                assertSame(registeredHook, unregisteredHook)
+                assertEquals(1, bestEffortCalls)
+                assertTrue(exitCodes.isEmpty())
+            } finally {
+                if (!runtime.isClosed) runtime.closeBestEffort()
+            }
+        }
+
+    @Test
+    fun runDesktopMainAlreadyShuttingDownSkipsApplicationClosesBestEffortAndSkipsExit() {
+        val runtime = createRuntime(memoryAdapters(MemorySettingsRepository(AppSettings()), MissingSdkmanRepository()))
+        var runApplicationCalls = 0
+        var removeHookCalls = 0
+        var bestEffortCalls = 0
+        val exitCodes = mutableListOf<Int>()
+        try {
+            runDesktopMain(
+                createRuntime = { runtime },
+                addShutdownHook = { throw IllegalStateException("Shutdown in progress") },
+                removeShutdownHook = {
+                    removeHookCalls++
+                    true
+                },
+                runApplication = { runApplicationCalls++ },
+                closeBestEffort = {
+                    bestEffortCalls++
+                    it.closeBestEffort()
+                },
+                exitProcess = { exitCodes += it },
+            )
+            assertEquals(0, runApplicationCalls)
+            assertEquals(0, removeHookCalls)
+            assertEquals(1, bestEffortCalls)
+            assertTrue(exitCodes.isEmpty())
+        } finally {
+            if (!runtime.isClosed) runtime.closeBestEffort()
+        }
+    }
+
+    @Test
+    fun runDesktopMainSkipsBestEffortAndExitWhenRemoveShutdownHookThrowsSoHookOwnsDrain() =
+        runBlocking {
+            // Normal exit racing with JVM shutdown: hook owns the drain; main must not cancel it or call exitProcess.
+            val sdkman = MissingSdkmanRepository()
+            val savedSettings = AtomicReference(AppSettings(themePreference = ThemePreference.System))
             val settingsRepository =
                 object : AppSettingsRepository {
                     override suspend fun load(): AppSettings = savedSettings.get()
@@ -608,124 +674,71 @@ class MainRuntimeTest {
                         savedSettings.set(settings)
                     }
                 }
-            val installStarted = CompletableDeferred<Unit>()
-            val interruptReceiptSaveStarted = CompletableDeferred<Unit>()
-            val allowInterruptReceiptSave = CompletableDeferred<Unit>()
-            val receiptPersisted = AtomicBoolean(false)
-            val receiptSaveCancelled = AtomicBoolean(false)
-            val operationSaveCount =
-                java.util.concurrent.atomic
-                    .AtomicInteger(0)
-            val operationStore =
-                object : OperationStore {
-                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
-
-                    override suspend fun save(entries: List<OperationJournalEntry>) {
-                        val call = operationSaveCount.incrementAndGet()
-                        if (call == 3) {
-                            interruptReceiptSaveStarted.complete(Unit)
-                            try {
-                                allowInterruptReceiptSave.await()
-                                receiptPersisted.set(true)
-                            } catch (cancelled: CancellationException) {
-                                receiptSaveCancelled.set(true)
-                                throw cancelled
-                            }
-                        }
-                    }
-                }
-            val activityPersisted = AtomicBoolean(false)
-            val activitySaveCancelled = AtomicBoolean(false)
-            val activitySaveStarted = CompletableDeferred<Unit>()
-            val allowActivitySave = CompletableDeferred<Unit>()
-            val activityStore =
-                object : ActivityStore {
-                    override suspend fun load(): List<ActivityEvent> = emptyList()
-
-                    override suspend fun save(events: List<ActivityEvent>) {
-                        activitySaveStarted.complete(Unit)
-                        try {
-                            allowActivitySave.await()
-                            activityPersisted.set(true)
-                        } catch (cancelled: CancellationException) {
-                            activitySaveCancelled.set(true)
-                            throw cancelled
-                        }
-                    }
-                }
-            val sdkman =
-                object : InstalledTestSdkmanRepository() {
-                    override suspend fun install(
-                        candidate: String,
-                        version: String,
-                    ): CommandOutcome {
-                        installStarted.complete(Unit)
-                        awaitCancellation()
-                    }
-                }
-            val runtime =
-                createRuntime(
-                    memoryAdapters(
-                        settings = settingsRepository,
-                        sdkman = sdkman,
-                        operationStore = operationStore,
-                        activityStore = activityStore,
-                    ),
-                )
+            val runtime = createRuntime(memoryAdapters(settingsRepository, sdkman))
+            var capturedHook: Thread? = null
+            var bestEffortCalls = 0
+            val exitCodes = mutableListOf<Int>()
             try {
-                withTimeout(10.seconds) {
-                    runtime.viewModel.state.first { it is ZephyrUiState.Ready }
-                    runtime.settings.saveStatus.first { it is SettingsSaveStatus.Saved }
-                }
-
-                // Start an operation so UI close must cancel it and drain both receipt and activity persistence.
-                runtime.viewModel.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
-                withTimeout(10.seconds) {
-                    runtime.viewModel.state.first { (it as? ZephyrUiState.Ready)?.pendingTransaction != null }
-                }
-                runtime.viewModel.confirmTransaction()
-                withTimeout(10.seconds) { installStarted.await() }
-
-                runtime.settings.update { it.copy(themePreference = ThemePreference.Dark) }
-
-                // Start UI-driven graceful close and wait until receipt persistence is actively draining.
-                val uiClose = async(Dispatchers.Default) { runtime.requestClose() }
-                withTimeout(10.seconds) { interruptReceiptSaveStarted.await() }
-
-                // Simulate SIGTERM arriving while UI close is draining receipts and activity.
-                val hookStarted = CompletableDeferred<Unit>()
-                val hookJob =
-                    async(Dispatchers.Default) {
-                        hookStarted.complete(Unit)
-                        runShutdownHook(runtime, timeoutMillis = 5_000L)
-                    }
-                withTimeout(10.seconds) { hookStarted.await() }
-                delay(100L)
-
-                // The hook must be waiting on the active UI drain rather than calling closeBestEffort()/viewModel.close().
-                assertFalse(hookJob.isCompleted, "Shutdown hook must wait for active UI drain within its budget")
-                assertFalse(receiptSaveCancelled.get())
-                assertFalse(activitySaveCancelled.get())
-
-                allowInterruptReceiptSave.complete(Unit)
-                withTimeout(10.seconds) { activitySaveStarted.await() }
-                delay(50L)
-                assertFalse(
-                    activitySaveCancelled.get(),
-                    "Shutdown hook must not cancel rootJob/activityPersistScope out from under UI drain",
+                runDesktopMain(
+                    createRuntime = { runtime },
+                    addShutdownHook = { capturedHook = it },
+                    removeShutdownHook = { throw IllegalStateException("Shutdown in progress") },
+                    runApplication = { activeRuntime ->
+                        runBlocking {
+                            withTimeout(10.seconds) {
+                                sdkman.detected.await()
+                                activeRuntime.settings.saveStatus.first { it is SettingsSaveStatus.Saved }
+                            }
+                            activeRuntime.settings.update { it.copy(themePreference = ThemePreference.Dark) }
+                        }
+                    },
+                    closeBestEffort = {
+                        bestEffortCalls++
+                        it.closeBestEffort()
+                    },
+                    exitProcess = { exitCodes += it },
                 )
-                allowActivitySave.complete(Unit)
+                assertEquals(0, bestEffortCalls, "closeBestEffort must be skipped when shutdown hook owns the drain")
+                assertTrue(exitCodes.isEmpty(), "exitProcess(0) must be skipped when JVM shutdown is already in progress")
+                assertFalse(runtime.isClosed)
 
-                assertIs<SettingsCloseResult.Saved>(withTimeout(10.seconds) { uiClose.await() })
-                withTimeout(10.seconds) { hookJob.await() }
-                assertTrue(receiptPersisted.get(), "In-flight receipt persistence must complete cleanly")
-                assertTrue(activityPersisted.get(), "In-flight activity persistence must complete cleanly")
-                assertEquals(ThemePreference.Dark, savedSettings.get().themePreference)
+                // Now run the captured shutdown hook to prove it cleanly flushes and closes the runtime.
+                assertNotNull(capturedHook).run()
                 assertTrue(runtime.isClosed)
+                assertEquals(ThemePreference.Dark, savedSettings.get().themePreference)
             } finally {
-                allowInterruptReceiptSave.complete(Unit)
-                allowActivitySave.complete(Unit)
                 if (!runtime.isClosed) runtime.closeBestEffort()
+            }
+
+            // Application exception racing with JVM shutdown: still skip closeBestEffort and exitProcess.
+            val crashingRuntime =
+                createRuntime(memoryAdapters(MemorySettingsRepository(AppSettings()), MissingSdkmanRepository()))
+            val crash = IllegalStateException("Crash during SIGTERM")
+            var crashingHook: Thread? = null
+            var crashingBestEffortCalls = 0
+            val crashingExitCodes = mutableListOf<Int>()
+            try {
+                val thrown =
+                    assertFailsWith<IllegalStateException> {
+                        runDesktopMain(
+                            createRuntime = { crashingRuntime },
+                            addShutdownHook = { crashingHook = it },
+                            removeShutdownHook = { throw IllegalStateException("Shutdown in progress") },
+                            runApplication = { throw crash },
+                            closeBestEffort = {
+                                crashingBestEffortCalls++
+                                it.closeBestEffort()
+                            },
+                            exitProcess = { crashingExitCodes += it },
+                        )
+                    }
+                assertSame(crash, thrown)
+                assertEquals(0, crashingBestEffortCalls)
+                assertTrue(crashingExitCodes.isEmpty())
+                assertNotNull(crashingHook).run()
+                assertTrue(crashingRuntime.isClosed)
+            } finally {
+                if (!crashingRuntime.isClosed) crashingRuntime.closeBestEffort()
             }
         }
 
@@ -802,77 +815,6 @@ class MainRuntimeTest {
         activityStore = activityStore,
         notifications = notifications,
     )
-}
-
-private open class InstalledTestSdkmanRepository : SdkmanRepository {
-    override suspend fun detect(): SdkmanStatus = SdkmanStatus(isInstalled = true, home = "/tmp/sdkman")
-
-    override suspend fun cliVersion(): String? = "SDKMAN 5"
-
-    override suspend fun installedCandidates(): List<Candidate> = emptyList()
-
-    override suspend fun catalog(refreshMetadata: Boolean): List<CandidateCatalogItem> = emptyList()
-
-    override suspend fun cachedCatalog(): CandidateMetadataCache? = null
-
-    override suspend fun versions(candidate: String): List<CandidateVersion> = emptyList()
-
-    override suspend fun mergedCandidate(candidate: String): Candidate? = null
-
-    override suspend fun checkConnectivity(): ConnectivityStatus =
-        ConnectivityStatus.from(
-            ConnectivityDiagnostic(
-                route = ConnectivityRouteKind.Direct,
-                checkedAtEpochMillis = 0L,
-                latencyMillis = 1L,
-                outcome = ConnectivityOutcome.Online,
-            ),
-        )
-
-    override suspend fun integrityChecks(): List<IntegrityCheck> = emptyList()
-
-    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
-        DiskImpactEstimate(
-            kind = DiskImpactKind.Unknown,
-            confidence = EstimateConfidence.Unknown,
-            explanation = "Test estimate",
-        )
-
-    override suspend fun storageInventory(candidates: List<Candidate>): StorageInventory = unused()
-
-    override suspend fun protectedVersions(): Set<ProtectedVersion> = emptySet()
-
-    override suspend fun setVersionProtected(
-        candidate: String,
-        version: String,
-        protected: Boolean,
-    ): CommandOutcome = unused()
-
-    override suspend fun commandSatisfaction(command: PlannedSdkmanCommand): CommandSatisfaction = unused()
-
-    override suspend fun refreshCandidateMetadata(): CommandOutcome = unused()
-
-    override suspend fun selfUpdate(): SdkmanSelfUpdateStatus = unused()
-
-    override suspend fun install(
-        candidate: String,
-        version: String,
-    ): CommandOutcome = CommandOutcome(true, "Installed $candidate $version")
-
-    override suspend fun uninstall(
-        candidate: String,
-        version: String,
-    ): CommandOutcome = unused()
-
-    override suspend fun setDefault(
-        candidate: String,
-        version: String,
-    ): CommandOutcome = unused()
-
-    override suspend fun cleanLocalOnly(
-        candidate: String,
-        versions: List<String>,
-    ): CommandOutcome = unused()
 }
 
 private class MemorySettingsRepository(

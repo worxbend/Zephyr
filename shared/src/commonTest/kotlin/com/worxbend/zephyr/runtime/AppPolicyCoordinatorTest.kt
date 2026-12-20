@@ -20,6 +20,8 @@ import com.worxbend.zephyr.settings.CleanupGracePeriod
 import com.worxbend.zephyr.settings.LocalOnlyObservation
 import com.worxbend.zephyr.settings.MetadataRefreshSchedule
 import com.worxbend.zephyr.settings.OperationNotificationPolicy
+import com.worxbend.zephyr.settings.SettingsFailureReason
+import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.UpdateNotificationPolicy
 import com.worxbend.zephyr.viewmodel.ZephyrRoute
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
@@ -986,6 +988,180 @@ class AppPolicyCoordinatorTest {
                     ready(journal = listOf(entry(4), entry(3), entry(2), entry(1)), candidates = listOf(candidate), catalog = catalog)
                 runCurrent()
                 assertTrue(seenTitles.any { it.contains("Zephyr update check") })
+            } finally {
+                assertTrue(coordinator.closeAndJoin())
+                settings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun localOnlyObservationPolicyAwaitsSuccessfulLoadAfterLoadFailureAndClearsOffObservations() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            var failLoad = true
+            var saveCalls = 0
+            var persisted =
+                AppSettings(
+                    cleanupGracePeriod = CleanupGracePeriod.Off,
+                    localOnlyObservations = listOf(LocalOnlyObservation("gradle", "7.6", 1L)),
+                )
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings {
+                            if (failLoad) error("settings unreadable")
+                            return persisted
+                        }
+
+                        override suspend fun save(settings: AppSettings) {
+                            saveCalls += 1
+                            persisted = settings
+                        }
+                    },
+                    dispatcher,
+                )
+            val coordinator =
+                AppPolicyCoordinator(
+                    states = MutableStateFlow<ZephyrUiState>(ready()),
+                    settings = settings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ) = true
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                )
+            try {
+                runCurrent()
+                val failedStatus = settings.saveStatus.value as SettingsSaveStatus.Failed
+                assertEquals(SettingsFailureReason.Load, failedStatus.reason)
+                assertEquals(0, saveCalls)
+
+                failLoad = false
+                settings.retry()
+                runCurrent()
+
+                assertTrue(
+                    settings.state.value.localOnlyObservations
+                        .isEmpty(),
+                )
+                assertTrue(persisted.localOnlyObservations.isEmpty())
+                assertEquals(1, saveCalls)
+            } finally {
+                assertTrue(coordinator.closeAndJoin())
+                settings.close()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun localOnlyObservationPolicySurvivesThrowingClockAndProcessesSubsequentFindings() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            var saveCalls = 0
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings = AppSettings(cleanupGracePeriod = CleanupGracePeriod.SevenDays)
+
+                        override suspend fun save(settings: AppSettings) {
+                            saveCalls += 1
+                        }
+                    },
+                    dispatcher,
+                )
+            val firstCandidate =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions =
+                        listOf(CandidateVersion("8.14", isInstalled = true, isDefault = false, isRemoteAvailable = false)),
+                    defaultVersion = null,
+                    hasLocalOnlyVersions = true,
+                    localOnlyVersionCount = 1,
+                    localOnlyVersions = listOf("8.14"),
+                    remoteEvidence = RemoteEvidenceState.LiveComplete,
+                )
+            val secondCandidate =
+                Candidate(
+                    name = "java",
+                    displayName = "JDK",
+                    kind = CandidateKind.Jdk,
+                    installedVersions =
+                        listOf(CandidateVersion("21-tem", isInstalled = true, isDefault = false, isRemoteAvailable = false)),
+                    defaultVersion = null,
+                    hasLocalOnlyVersions = true,
+                    localOnlyVersionCount = 1,
+                    localOnlyVersions = listOf("21-tem"),
+                    remoteEvidence = RemoteEvidenceState.LiveComplete,
+                )
+            val states = MutableStateFlow<ZephyrUiState>(ready())
+            var clockCalls = 0
+            val coordinator =
+                AppPolicyCoordinator(
+                    states = states,
+                    settings = settings,
+                    notifications =
+                        object : DesktopNotificationService {
+                            override fun show(
+                                title: String,
+                                message: String,
+                            ) = true
+                        },
+                    refreshMetadataIfIdle = {},
+                    dispatcher = dispatcher,
+                    clock = {
+                        clockCalls += 1
+                        if (clockCalls == 1) {
+                            throw IllegalStateException("wall clock unavailable")
+                        }
+                        500L
+                    },
+                )
+            try {
+                runCurrent()
+                states.value =
+                    ready(
+                        scan =
+                            LocalOnlyScanProgress(
+                                listOf(LocalOnlyCandidateScanProgress("gradle", LocalOnlyCandidateScanStatus.Completed, firstCandidate)),
+                                running = false,
+                            ),
+                    )
+                runCurrent()
+                assertEquals(1, clockCalls)
+                assertEquals(0, saveCalls)
+                assertTrue(
+                    settings.state.value.localOnlyObservations
+                        .isEmpty(),
+                )
+
+                states.value =
+                    ready(
+                        scan =
+                            LocalOnlyScanProgress(
+                                listOf(
+                                    LocalOnlyCandidateScanProgress("gradle", LocalOnlyCandidateScanStatus.Completed, firstCandidate),
+                                    LocalOnlyCandidateScanProgress("java", LocalOnlyCandidateScanStatus.Completed, secondCandidate),
+                                ),
+                                running = false,
+                            ),
+                    )
+                runCurrent()
+                assertEquals(2, clockCalls)
+                assertEquals(1, saveCalls)
+                assertEquals(
+                    listOf(
+                        LocalOnlyObservation("gradle", "8.14", 500L),
+                        LocalOnlyObservation("java", "21-tem", 500L),
+                    ),
+                    settings.state.value.localOnlyObservations,
+                )
             } finally {
                 assertTrue(coordinator.closeAndJoin())
                 settings.close()

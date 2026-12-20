@@ -1,9 +1,12 @@
 # Snap Store publication checklist
 
-Zephyr's snap needs `confinement: classic`. The application manages the
-user's existing SDKMAN installation, executes SDKMAN's shell functions and
-installed toolchains, and can launch an activated host terminal. Strict
-confinement cannot provide those host-development-environment semantics.
+Zephyr's snap needs `confinement: classic`. Zephyr implements the SDKMAN API v2
+and `$SDKMAN_DIR` layout natively in pure Kotlin (standalone or alongside an
+existing SDKMAN CLI installation), manages host-installed toolchains at
+`$HOME/.sdkman` or a user-selected `SDKMAN_DIR` path, reads and writes project
+`.sdkmanrc` workspaces, and launches an activated host terminal with selected
+toolchains on `PATH`. Strict confinement cannot provide those arbitrary
+host-workspace and host-terminal activation semantics.
 
 Listing copy, project/support links, the Development category, and reviewed
 screenshots are maintained in [`STORE_LISTING.md`](STORE_LISTING.md). Save and

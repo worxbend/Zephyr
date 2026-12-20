@@ -221,6 +221,7 @@ data class BrokerDownloadSpec(
     val archiveType: SdkmanArchiveType,
     val checksums: Map<String, String> = emptyMap(),
     val rawSdkmanHeaders: Map<String, String> = emptyMap(),
+    val hasExplicitArchiveTypeHeader: Boolean = false,
 )
 
 data class DownloadedArtifact(

@@ -42,6 +42,8 @@ internal class UserDocumentFiles(
         }
     }
 
+    suspend fun readInterruptible(path: Path): String = runInterruptibleStorageIo { read(path) }
+
     suspend fun write(
         path: Path,
         content: String,
@@ -51,27 +53,33 @@ internal class UserDocumentFiles(
         val bytes = content.toByteArray(UTF_8)
         check(bytes.size <= maxBytes) { "The exported document exceeds the $maxBytes byte safety limit." }
         val selected = path.toAbsolutePath().normalize()
-        val directory = requireNotNull(selected.parent).toRealPath()
-        val destination = directory.resolve(selected.fileName)
-        val original = attributes(destination)
+        val (directory, destination, original) =
+            runInterruptibleStorageIo {
+                val resolvedDirectory = requireNotNull(selected.parent).toRealPath()
+                val resolvedDestination = resolvedDirectory.resolve(selected.fileName)
+                Triple(resolvedDirectory, resolvedDestination, attributes(resolvedDestination))
+            }
         currentCoroutineContext().ensureActive()
         if (original != null && !confirmOverwrite()) return false
         currentCoroutineContext().ensureActive()
-        writeFileAtomically(
-            resolvedDirectory = directory,
-            fileName = selected.fileName,
-            bytes = bytes,
-            temporaryPrefix = ".zephyr-export-",
-            move = move,
-            deleteTemporary = deleteTemporary,
-            enforceOwnerOnly = false,
-            createOwnerOnlyTemporary = original != null,
-            beforeMove = {
-                val current = attributes(destination)
-                check(current.sameVersionAs(original)) { "The selected document changed; choose it again before replacing it." }
-                currentCoroutineContext().ensureActive()
-            },
-        )
+        val writeContext = currentCoroutineContext()
+        runInterruptibleStorageIo {
+            writeFileAtomically(
+                resolvedDirectory = directory,
+                fileName = selected.fileName,
+                bytes = bytes,
+                temporaryPrefix = ".zephyr-export-",
+                move = move,
+                deleteTemporary = deleteTemporary,
+                enforceOwnerOnly = false,
+                createOwnerOnlyTemporary = original != null,
+                beforeMove = {
+                    val current = attributes(destination)
+                    check(current.sameVersionAs(original)) { "The selected document changed; choose it again before replacing it." }
+                    writeContext.ensureActive()
+                },
+            )
+        }
         return true
     }
 

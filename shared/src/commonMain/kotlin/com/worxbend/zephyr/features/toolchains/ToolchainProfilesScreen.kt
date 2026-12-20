@@ -39,7 +39,7 @@ import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.installedStateByName
 import com.worxbend.zephyr.domain.isControlCharacter
-import com.worxbend.zephyr.planToolchainActivation
+import com.worxbend.zephyr.planToolchainActivationByState
 import com.worxbend.zephyr.settings.AppSettings
 import com.worxbend.zephyr.settings.ToolchainProfile
 import com.worxbend.zephyr.settings.ToolchainProfileValidationIssue
@@ -117,11 +117,11 @@ internal fun ToolchainProfilesScreen(
                 key = { index, profile -> "$index:${profile.name}" },
             ) { index, profile ->
                 val presentation =
-                    remember(profile, state.candidates, installedByName) {
+                    remember(profile, installedByName) {
                         val validationIssue = profile.validationIssue()
                         val activationPlan =
                             if (validationIssue == null) {
-                                planToolchainActivation(profile.targets, state.candidates)
+                                planToolchainActivationByState(profile.targets, installedByName)
                             } else {
                                 emptyList()
                             }

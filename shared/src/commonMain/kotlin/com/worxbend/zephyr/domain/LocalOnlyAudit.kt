@@ -86,8 +86,8 @@ class LocalOnlyAudit(
     ): LocalOnlyScanProgress =
         coroutineScope {
             val snapshot = installedSnapshot.toList()
-            val snapshotNames = snapshot.map(Candidate::name)
-            require(snapshotNames.size == snapshotNames.distinct().size) {
+            val snapshotNames = snapshot.mapTo(linkedSetOf(), Candidate::name)
+            require(snapshotNames.size == snapshot.size) {
                 "Installed candidate snapshot contains duplicate names."
             }
             require(targetCandidates.all { it in snapshotNames }) {
@@ -105,11 +105,17 @@ class LocalOnlyAudit(
                             }
                             ?: LocalOnlyCandidateScanProgress(candidate.name, LocalOnlyCandidateScanStatus.Pending)
                     }.toMutableList()
-            val indexByName = snapshotNames.withIndex().associate { it.value to it.index }
-            val stateMutex = Mutex()
 
             fun progress(running: Boolean) = LocalOnlyScanProgress(items.toList(), running)
-            publish(progress(running = targetCandidates.isNotEmpty()))
+            if (targetCandidates.isEmpty()) {
+                val complete = progress(running = false)
+                publish(complete)
+                return@coroutineScope complete
+            }
+
+            val indexByName = snapshotNames.withIndex().associate { it.value to it.index }
+            val stateMutex = Mutex()
+            publish(progress(running = true))
 
             val queue = Channel<String>(capacity = targetCandidates.size)
             targetCandidates.forEach { queue.trySend(it).getOrThrow() }

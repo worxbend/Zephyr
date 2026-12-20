@@ -17,7 +17,7 @@ internal class JvmPortablePreferencesService(
         withContext(Dispatchers.IO) {
             val path = dialogs.chooseOpen("Import portable Zephyr preferences", "zephyr-prefs") ?: return@withContext null
             currentCoroutineContext().ensureActive()
-            parsePortablePreferences(files.read(path))
+            parsePortablePreferences(files.readInterruptible(path))
         }
 
     override suspend fun chooseAndWrite(preferences: PortablePreferences): String? =

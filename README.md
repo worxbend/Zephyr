@@ -493,10 +493,12 @@ Gradle verifies dependency checksums using [`gradle/verification-metadata.xml`](
 # Portable application image
 ./gradlew :desktopApp:packageAppImage
 
-# Native package formats (require a JDK jpackage installation with the matching system packager)
+# Local-only jpackage convenience targets (require a JDK jpackage installation with the matching host system packager)
 ./gradlew :desktopApp:packageDeb
 ./gradlew :desktopApp:packageRpm
 ```
+
+Automated signed Linux releases publish AppImage, Flatpak, and Snap (`amd64`, `arm64`); see [`DISTRIBUTION.md`](DISTRIBUTION.md) for the release matrix and local bundle scripts.
 
 ---
 
@@ -506,7 +508,7 @@ Kotlin Multiplatform + Compose Multiplatform desktop app.
 
 The current technical review and completed hardening work are tracked in [ARCHITECTURE_REVIEW.md](ARCHITECTURE_REVIEW.md). The groomed product backlog, UX direction, and design guardrails are in [PRODUCT_UX_ROADMAP.md](PRODUCT_UX_ROADMAP.md).
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for enforced boundaries and verification contracts, and [QUALITY_REVIEW.md](QUALITY_REVIEW.md) for relevant engineering skills, resolved quality findings, measured evidence, and remaining validation limits.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for enforced boundaries and verification contracts, [docs/SDKMAN_CORE_SPEC.md](docs/SDKMAN_CORE_SPEC.md) for the native pure-Kotlin SDKMAN API v2 and `$SDKMAN_DIR` specification, and [QUALITY_REVIEW.md](QUALITY_REVIEW.md) for quality review findings, measured test/coverage evidence, and remaining validation limits.
 
 | Module | Content |
 | --- | --- |

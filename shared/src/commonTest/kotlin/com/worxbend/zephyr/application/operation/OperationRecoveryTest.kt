@@ -651,4 +651,94 @@ class OperationRecoveryTest {
                 reviewedMissingOutcome.outcome,
             )
         }
+
+    @Test
+    fun timestampLessNonRunningEntryWithOrphanedRunningStepStampsCompletedAtDuringReconciliation() =
+        runTest {
+            val transaction = SdkmanTransaction.Install("gradle", "8.14")
+            val command = transaction.commands.single()
+            val orphanedEntry =
+                OperationJournalEntry(
+                    id = 300L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 1_000L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Interrupted,
+                    outcome = "Interrupted with orphaned step.",
+                    steps = listOf(OperationStep(0, command, OperationStepStatus.Running)),
+                )
+
+            val unsatisfiedRecovery =
+                OperationRecovery(
+                    verifier = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Unsatisfied)),
+                    clock = { 1_500L },
+                )
+            val reconciledInterrupted = unsatisfiedRecovery.reconcileAfterRestart(orphanedEntry)
+            assertEquals(OperationStatus.Interrupted, reconciledInterrupted.status)
+            assertEquals(OperationStepStatus.Interrupted, reconciledInterrupted.steps.single().status)
+            assertEquals(1_500L, reconciledInterrupted.completedAtEpochMillis)
+            assertNull(reconciledInterrupted.steps.single().completedAtEpochMillis)
+
+            val backwardClockRecovery =
+                OperationRecovery(
+                    verifier = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Indeterminate)),
+                    clock = { 500L },
+                )
+            val reconciledIndeterminate = backwardClockRecovery.reconcileAfterRestart(orphanedEntry)
+            assertEquals(OperationStatus.Indeterminate, reconciledIndeterminate.status)
+            assertEquals(OperationStepStatus.Indeterminate, reconciledIndeterminate.steps.single().status)
+            assertEquals(1_000L, reconciledIndeterminate.completedAtEpochMillis)
+        }
+
+    @Test
+    fun reviewTransitionsIndeterminateEntryToInterruptedOnUnsatisfiedAndSucceededOnSatisfied() =
+        runTest {
+            val transaction = SdkmanTransaction.Install("java", "21.0.5-tem")
+            val command = transaction.commands.single()
+            val indeterminateWithoutTimestamp =
+                OperationJournalEntry(
+                    id = 310L,
+                    transaction = transaction,
+                    startedAtEpochMillis = 200L,
+                    completedAtEpochMillis = null,
+                    status = OperationStatus.Indeterminate,
+                    outcome = "Install outcome could not be verified.",
+                    steps =
+                        listOf(
+                            OperationStep(
+                                index = 0,
+                                command = command,
+                                status = OperationStepStatus.Indeterminate,
+                                outcome = "Install outcome could not be verified.",
+                                completedAtEpochMillis = 250L,
+                            ),
+                        ),
+                )
+            assertNull(indeterminateWithoutTimestamp.resumeTransaction())
+
+            val unsatisfiedRecovery =
+                OperationRecovery(
+                    verifier = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Unsatisfied)),
+                    clock = { 600L },
+                )
+            val reviewedUnsatisfied = unsatisfiedRecovery.reconcileForReview(indeterminateWithoutTimestamp)
+            assertEquals(OperationStatus.Interrupted, reviewedUnsatisfied.status)
+            assertNull(reviewedUnsatisfied.completedAtEpochMillis)
+            assertEquals(OperationStepStatus.Interrupted, reviewedUnsatisfied.steps.single().status)
+            assertNull(reviewedUnsatisfied.steps.single().completedAtEpochMillis)
+            assertEquals("Current SDKMAN state does not satisfy this step.", reviewedUnsatisfied.steps.single().outcome)
+            assertEquals(transaction, reviewedUnsatisfied.resumeTransaction())
+
+            val satisfiedRecovery =
+                OperationRecovery(
+                    verifier = StubOperationRepository(satisfaction = mapOf(command to CommandSatisfaction.Satisfied)),
+                    clock = { 600L },
+                )
+            val reviewedSatisfied = satisfiedRecovery.reconcileForReview(indeterminateWithoutTimestamp)
+            assertEquals(OperationStatus.Succeeded, reviewedSatisfied.status)
+            assertEquals(600L, reviewedSatisfied.completedAtEpochMillis)
+            assertEquals(OperationStepStatus.Succeeded, reviewedSatisfied.steps.single().status)
+            assertEquals(250L, reviewedSatisfied.steps.single().completedAtEpochMillis)
+            assertNull(reviewedSatisfied.resumeTransaction())
+        }
 }

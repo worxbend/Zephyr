@@ -164,6 +164,7 @@ internal fun buildHydratedReadyState(
     transactionPreviewGeneration: Long,
     fallbackError: String?,
     pendingCompletedEntry: OperationJournalEntry? = null,
+    viewModelBusyTokens: Set<Long> = emptySet(),
 ): ZephyrUiState.Ready {
     val operationJournal = operationState.entries
     val ledgerFailure = operationState.ledgerFailure
@@ -193,7 +194,7 @@ internal fun buildHydratedReadyState(
             catalogCachedAtEpochMillis = catalogCache?.cachedAtEpochMillis,
             catalogIsCached = catalogCache != null,
             selectedCandidate = null,
-            isRefreshing = operationState.liveOperationIds.isNotEmpty(),
+            isRefreshing = operationState.liveOperationIds.isNotEmpty() || viewModelBusyTokens.isNotEmpty(),
             isCatalogLoading = false,
             localOnlyScanInProgress = false,
             errorMessage = combinedError,
@@ -213,11 +214,13 @@ internal fun buildHydratedReadyState(
             localOnlyAuditGeneration = localOnlyAuditGeneration,
             storageInventoryGeneration = storageInventoryGeneration,
             transactionPreviewGeneration = transactionPreviewGeneration,
+            viewModelBusyTokens = viewModelBusyTokens,
         )
-    val withProgress = operationJournal.firstOrNull()?.let(ready::withBatchProgress) ?: ready
-    return pendingCompletedEntry?.let { entry ->
-        withProgress.withCompletedOperationReceipt(entry = entry, ledgerFailure = ledgerFailure)
-    } ?: withProgress
+    val withPending =
+        pendingCompletedEntry?.let { entry ->
+            ready.withCompletedOperationReceipt(entry = entry, ledgerFailure = ledgerFailure)
+        } ?: ready
+    return operationJournal.firstOrNull()?.let(withPending::withBatchProgress) ?: withPending
 }
 
 internal sealed interface DetailLoadTrigger {
@@ -367,7 +370,10 @@ internal fun ZephyrUiState.Ready.withOperationReceiptStatus(entry: OperationJour
                         selfUpdateStatus =
                             when {
                                 entry.status != OperationStatus.Succeeded -> {
-                                    SdkmanSelfUpdateStatus.Failed(entry.outcome.orEmpty())
+                                    SdkmanSelfUpdateStatus.Failed(
+                                        message = entry.outcome.orEmpty(),
+                                        indeterminate = entry.status == OperationStatus.Indeterminate,
+                                    )
                                 }
 
                                 entry.outcome == SDKMAN_UPDATED_OUTCOME -> {
@@ -424,7 +430,10 @@ internal fun ZephyrUiState.Ready.withCompletedOperationReceipt(
         listOfNotNull(
             activeLedgerFailure,
             existingWithoutLedger,
-            entryError?.takeUnless { it == activeLedgerFailure || it == existingWithoutLedger },
+            entryError?.takeUnless {
+                containsErrorSegment(activeLedgerFailure, it) ||
+                    containsErrorSegment(existingWithoutLedger, it)
+            },
         ).takeIf { it.isNotEmpty() }?.joinToString(" ")
     return withOperationReceiptStatus(entry)
         .withBatchProgress(entry)
@@ -432,6 +441,17 @@ internal fun ZephyrUiState.Ready.withCompletedOperationReceipt(
             lastOutcome = entry.outcome.orEmpty(),
             errorMessage = mergedError,
         )
+}
+
+private fun containsErrorSegment(
+    existing: String?,
+    segment: String,
+): Boolean {
+    if (existing.isNullOrBlank()) return false
+    return existing == segment ||
+        existing.startsWith("$segment ") ||
+        existing.endsWith(" $segment") ||
+        existing.contains(" $segment ")
 }
 
 internal class GenerationLease {
@@ -587,25 +607,56 @@ internal fun resolveOperationErrorMessage(
     }
 
 internal fun operationErrorMessage(entry: OperationJournalEntry): String? {
-    val fallback =
-        if (entry.transaction == SdkmanTransaction.SelfUpdate) {
-            "unexpected error"
-        } else {
-            when (entry.status) {
-                OperationStatus.Succeeded -> return null
-                OperationStatus.Failed -> "Operation failed."
-                OperationStatus.Interrupted -> "Operation was interrupted."
-                OperationStatus.Indeterminate -> "Operation outcome could not be verified."
-                OperationStatus.Running -> "Operation did not complete."
+    if (entry.status == OperationStatus.Succeeded) return null
+    val detail = entry.outcome?.takeIf(String::isNotBlank)
+    if (entry.transaction == SdkmanTransaction.SelfUpdate) {
+        return when (entry.status) {
+            OperationStatus.Succeeded -> {
+                null
+            }
+
+            OperationStatus.Failed -> {
+                if (detail != null) {
+                    "SDKMAN home verification and metadata refresh failed: $detail"
+                } else {
+                    "SDKMAN home verification and metadata refresh failed."
+                }
+            }
+
+            OperationStatus.Interrupted -> {
+                if (detail != null) {
+                    "SDKMAN home verification and metadata refresh was interrupted: $detail"
+                } else {
+                    "SDKMAN home verification and metadata refresh was interrupted."
+                }
+            }
+
+            OperationStatus.Indeterminate -> {
+                if (detail != null) {
+                    "SDKMAN home verification and metadata refresh outcome could not be verified: $detail"
+                } else {
+                    "SDKMAN home verification and metadata refresh outcome could not be verified."
+                }
+            }
+
+            OperationStatus.Running -> {
+                if (detail != null) {
+                    "SDKMAN home verification and metadata refresh did not complete: $detail"
+                } else {
+                    "SDKMAN home verification and metadata refresh did not complete."
+                }
             }
         }
-    if (entry.status == OperationStatus.Succeeded) return null
-    val message = entry.outcome?.takeIf(String::isNotBlank) ?: fallback
-    return if (entry.transaction == SdkmanTransaction.SelfUpdate) {
-        "SDKMAN self-update failed: $message"
-    } else {
-        message
     }
+    val fallback =
+        when (entry.status) {
+            OperationStatus.Succeeded -> return null
+            OperationStatus.Failed -> "Operation failed."
+            OperationStatus.Interrupted -> "Operation was interrupted."
+            OperationStatus.Indeterminate -> "Operation outcome could not be verified."
+            OperationStatus.Running -> "Operation did not complete."
+        }
+    return detail ?: fallback
 }
 
 internal fun detailLoadErrorMessage(

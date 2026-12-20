@@ -51,7 +51,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.awt.Dimension
 import java.io.InputStream
-import kotlin.system.exitProcess
 
 private const val SETTINGS_NOT_SAVED_FAILURE = "Settings have not been durably saved."
 private const val SETTINGS_TIMEOUT_FAILURE = "Settings shutdown timed out; saving may still be in progress."
@@ -177,13 +176,13 @@ internal fun registerShutdownHook(
 internal fun unregisterShutdownHook(
     hook: Thread,
     removeHook: (Thread) -> Boolean = { Runtime.getRuntime().removeShutdownHook(it) },
-) {
+): Boolean =
     try {
         removeHook(hook)
     } catch (_: IllegalStateException) {
         // Shutdown is already in progress; the JVM will run or has already started the hook.
+        false
     }
-}
 
 internal fun runShutdownHook(
     runtime: AppRuntime,
@@ -230,83 +229,99 @@ internal fun runShutdownHook(
 }
 
 fun main() {
+    runDesktopMain()
+}
+
+internal fun runDesktopMain(
+    createRuntime: () -> AppRuntime = ::createRuntime,
+    addShutdownHook: (Thread) -> Unit = { Runtime.getRuntime().addShutdownHook(it) },
+    removeShutdownHook: (Thread) -> Boolean = { Runtime.getRuntime().removeShutdownHook(it) },
+    runApplication: (AppRuntime) -> Unit = ::runDesktopApplication,
+    closeBestEffort: (AppRuntime) -> Unit = AppRuntime::closeBestEffort,
+    exitProcess: (Int) -> Unit = { status -> kotlin.system.exitProcess(status) },
+) {
     val runtime = createRuntime()
     val shutdownHook = Thread({ runShutdownHook(runtime) }, "zephyr-shutdown-hook")
-    val hookRegistered = registerShutdownHook(shutdownHook)
+    val hookRegistered = registerShutdownHook(shutdownHook, addHook = addShutdownHook)
+    var hookUnregistered = false
     var normalExit = false
     try {
         if (hookRegistered) {
-            application(exitProcessOnExit = false) {
-                var closeState by remember { mutableStateOf(DesktopCloseState()) }
-                val closeStateMachine =
-                    remember(runtime) {
-                        DesktopCloseStateMachine(
-                            requestRuntimeClose = { retry -> runtime.requestClose(retry = retry) },
-                            closeBestEffort = runtime::closeBestEffort,
-                            exitApplication = ::exitApplication,
-                            onStateChanged = { closeState = it },
-                        )
-                    }
-
-                val windowIcon = remember { loadWindowIcon() }
-                Window(
-                    onCloseRequest = { closeStateMachine.requestWindowClose() },
-                    state = remember { WindowState(width = 1280.dp, height = 820.dp) },
-                    title = "Zephyr",
-                    icon = windowIcon,
-                ) {
-                    LaunchedEffect(window) { window.minimumSize = Dimension(800, 600) }
-                    val currentSettings by runtime.settings.state.collectAsState()
-                    var systemDarkTheme by remember { mutableStateOf(false) }
-                    var systemReducedMotion by remember { mutableStateOf(false) }
-                    LaunchedEffect(Unit) {
-                        systemDarkTheme = isSystemDarkMode()
-                        systemReducedMotion = isSystemReducedMotion()
-                    }
-                    val darkTheme =
-                        when (currentSettings.themePreference) {
-                            ThemePreference.System -> systemDarkTheme
-                            ThemePreference.Light -> false
-                            ThemePreference.Dark -> true
-                        }
-                    val activeAttempt = closeState.attempt
-                    if (activeAttempt != null) {
-                        LaunchedEffect(activeAttempt) {
-                            closeStateMachine.executeAttempt(activeAttempt)
-                        }
-                        AppShutdownScreen(
-                            failure = closeState.failure,
-                            onRetry = { closeStateMachine.requestRetry() },
-                            onExitWithoutAcknowledgement = closeStateMachine::exitWithoutAcknowledgement,
-                            darkTheme = darkTheme,
-                            density = currentSettings.uiDensity,
-                            textScale = currentSettings.textScale,
-                            reducedMotion = currentSettings.motionPreference.reducesMotion(systemReducedMotion),
-                        )
-                    } else {
-                        CompositionLocalProvider(LocalAppServices provides runtime.services) {
-                            App(
-                                viewModel = runtime.viewModel,
-                                settingsStore = runtime.settings,
-                                systemDarkMode = systemDarkTheme,
-                                systemReducedMotion = systemReducedMotion,
-                            )
-                        }
-                    }
-                }
-            }
+            runApplication(runtime)
             normalExit = true
         }
     } finally {
         if (hookRegistered) {
-            unregisterShutdownHook(shutdownHook)
+            hookUnregistered = unregisterShutdownHook(shutdownHook, removeHook = removeShutdownHook)
         }
-        if (!runtime.isClosed) {
-            runtime.closeBestEffort()
+        if ((!hookRegistered || hookUnregistered) && !runtime.isClosed) {
+            closeBestEffort(runtime)
         }
     }
-    if (normalExit) {
+    if (normalExit && hookUnregistered) {
         exitProcess(0)
+    }
+}
+
+private fun runDesktopApplication(runtime: AppRuntime) {
+    application(exitProcessOnExit = false) {
+        var closeState by remember { mutableStateOf(DesktopCloseState()) }
+        val closeStateMachine =
+            remember(runtime) {
+                DesktopCloseStateMachine(
+                    requestRuntimeClose = { retry -> runtime.requestClose(retry = retry) },
+                    closeBestEffort = runtime::closeBestEffort,
+                    exitApplication = ::exitApplication,
+                    onStateChanged = { closeState = it },
+                )
+            }
+
+        val windowIcon = remember { loadWindowIcon() }
+        Window(
+            onCloseRequest = { closeStateMachine.requestWindowClose() },
+            state = remember { WindowState(width = 1280.dp, height = 820.dp) },
+            title = "Zephyr",
+            icon = windowIcon,
+        ) {
+            LaunchedEffect(window) { window.minimumSize = Dimension(800, 600) }
+            val currentSettings by runtime.settings.state.collectAsState()
+            var systemDarkTheme by remember { mutableStateOf(false) }
+            var systemReducedMotion by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) {
+                systemDarkTheme = isSystemDarkMode()
+                systemReducedMotion = isSystemReducedMotion()
+            }
+            val darkTheme =
+                when (currentSettings.themePreference) {
+                    ThemePreference.System -> systemDarkTheme
+                    ThemePreference.Light -> false
+                    ThemePreference.Dark -> true
+                }
+            val activeAttempt = closeState.attempt
+            if (activeAttempt != null) {
+                LaunchedEffect(activeAttempt) {
+                    closeStateMachine.executeAttempt(activeAttempt)
+                }
+                AppShutdownScreen(
+                    failure = closeState.failure,
+                    onRetry = { closeStateMachine.requestRetry() },
+                    onExitWithoutAcknowledgement = closeStateMachine::exitWithoutAcknowledgement,
+                    darkTheme = darkTheme,
+                    density = currentSettings.uiDensity,
+                    textScale = currentSettings.textScale,
+                    reducedMotion = currentSettings.motionPreference.reducesMotion(systemReducedMotion),
+                )
+            } else {
+                CompositionLocalProvider(LocalAppServices provides runtime.services) {
+                    App(
+                        viewModel = runtime.viewModel,
+                        settingsStore = runtime.settings,
+                        systemDarkMode = systemDarkTheme,
+                        systemReducedMotion = systemReducedMotion,
+                    )
+                }
+            }
+        }
     }
 }
 

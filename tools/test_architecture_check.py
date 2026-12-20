@@ -736,6 +736,142 @@ internal class NativeClient(private val fileSystem: FileSystem) {{
             result = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(0, result.returncode, result.stdout)
 
+    def test_sdkman_core_native_blocks_desktop_and_process_spawning_helpers_and_factories(self):
+        forbidden_adapters = (
+            ("readGsettings", f"{PACKAGE}.readGsettings", "readGsettings(\"schema\", \"key\")"),
+            ("isSystemDarkMode", f"{PACKAGE}.isSystemDarkMode", "isSystemDarkMode()"),
+            ("isSystemReducedMotion", f"{PACKAGE}.isSystemReducedMotion", "isSystemReducedMotion()"),
+            ("SecretToolProxyStore", f"{PACKAGE}.data.SecretToolProxyStore", "SecretToolProxyStore()"),
+            ("JvmProxyConfigurationService", f"{PACKAGE}.data.JvmProxyConfigurationService", "JvmProxyConfigurationService()"),
+            ("createTerminalLauncher", f"{PACKAGE}.data.createTerminalLauncher", "createTerminalLauncher()"),
+            ("createBrowserLauncher", f"{PACKAGE}.data.createBrowserLauncher", "createBrowserLauncher()"),
+            ("createDesktopNotificationService", f"{PACKAGE}.data.createDesktopNotificationService", "createDesktopNotificationService()"),
+            ("createProxyConfigurationService", f"{PACKAGE}.data.createProxyConfigurationService", "createProxyConfigurationService()"),
+            ("createDesktopProxyConfigurationService", f"{PACKAGE}.data.createDesktopProxyConfigurationService", "createDesktopProxyConfigurationService()"),
+        )
+        for symbol, fqn, call in forbidden_adapters:
+            with self.subTest(symbol=symbol, form="direct_import_and_call"):
+                violations = self.check_sdkman(f"import {fqn}\nval x = {call}\n")
+                self.assertEqual([1, 2], [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+            with self.subTest(symbol=symbol, form="qualified_reference"):
+                violations = self.check_sdkman(f"val x = {fqn}\n")
+                self.assertEqual([1], [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+            with self.subTest(symbol=symbol, form="member_import_and_call"):
+                violations = self.check_sdkman(f"import {fqn}.Companion\nval x = Companion\n")
+                self.assertEqual([1, 2], [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+            with self.subTest(symbol=symbol, form="aliased_import_and_call"):
+                violations = self.check_sdkman(f"import {fqn} as ForbiddenHelper\nval x = ForbiddenHelper\n")
+                self.assertEqual([1, 2], [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+            with self.subTest(symbol=symbol, form="aliased_member_import_and_call"):
+                violations = self.check_sdkman(f"import {fqn}.Companion as ForbiddenComp\nval x = ForbiddenComp\n")
+                self.assertEqual([1, 2], [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+
+        desktop_cases = (
+            ("direct_import", "import java.awt.Desktop\nval d = Desktop.getDesktop()\n", [1, 2]),
+            ("aliased_import", "import java.awt.Desktop as AwtDesktop\nval d = AwtDesktop.getDesktop()\n", [1, 2]),
+            ("member_import", "import java.awt.Desktop.getDesktop\nval d = getDesktop()\n", [1, 2]),
+            ("aliased_member_import", "import java.awt.Desktop.getDesktop as desk\nval d = desk()\n", [1, 2]),
+            ("qualified_reference", "val d = java.awt.Desktop.getDesktop()\n", [1]),
+            ("wildcard_awt_import", "import java.awt.*\nval d = Desktop.getDesktop()\n", [2]),
+        )
+        for label, source, expected_lines in desktop_cases:
+            with self.subTest(desktop_case=label):
+                violations = self.check_sdkman(source)
+                self.assertEqual(expected_lines, [item.line for item in violations])
+                self.assertEqual({"SDKMAN_CORE_NATIVE"}, {item.rule for item in violations})
+
+        # Passing counterpart: native HTTP/filesystem code without desktop/process helpers.
+        self.assertEqual(
+            [],
+            check_source(
+                SDKMAN_CORE / "CleanNative.kt",
+                f"package {PACKAGE}.sdkman\nimport java.net.URI\nval uri = URI.create(\"https://api.sdkman.io/2\")\n",
+            ),
+        )
+
+    def test_nonvisual_and_core_layers_forbid_generated_resources_and_androidx_ui_lifecycle_prefixes(self):
+        forbidden_targets = (
+            "zephyr.shared.generated.resources.Res",
+            "androidx.lifecycle.ViewModel",
+            "androidx.savedstate.SavedState",
+            "androidx.navigationevent.NavigationEvent",
+        )
+        isolated_suffixes = (
+            "domain/Plan.kt",
+            "application/Execute.kt",
+            "actions/Contract.kt",
+            "logging/Logger.kt",
+            "data/Port.kt",
+            "settings/Model.kt",
+            "features/settings/SettingsPresenter.kt",
+            "features/maintenance/CleanupPresentation.kt",
+            "runtime/Policy.kt",
+            "viewmodel/Facade.kt",
+        )
+        for suffix in isolated_suffixes:
+            for target in forbidden_targets:
+                with self.subTest(suffix=suffix, target=target, form="import"):
+                    self.assertIn("CORE_DEPENDENCY", self.rules(f"import {target}\n", suffix))
+                with self.subTest(suffix=suffix, target=target, form="qualified"):
+                    self.assertIn("CORE_DEPENDENCY", self.rules(f"val leaked = {target}\n", suffix))
+
+        # Passing counterparts: Compose screens and root UI files remain allowed to use these prefixes.
+        for ui_suffix, pkg in (
+            ("ZephyrUiPrimitives.kt", PACKAGE),
+            ("features/settings/SettingsScreen.kt", f"{PACKAGE}.features.settings"),
+        ):
+            with self.subTest(ui_suffix=ui_suffix):
+                source = f"package {pkg}\n" + "\n".join(f"import {target}" for target in forbidden_targets) + "\n"
+                self.assertEqual([], self.check(source, ui_suffix, layout=True))
+
+    def test_jvm_main_enforces_package_directory_for_all_kotlin_files(self):
+        # Single-file check_source enforces PACKAGE_DIRECTORY on non-sdkman jvmMain files.
+        for rel_suffix, expected_pkg, wrong_pkg in (
+            ("com/worxbend/zephyr/Platform.jvm.kt", PACKAGE, f"{PACKAGE}.data"),
+            ("com/worxbend/zephyr/data/JvmAdapter.kt", f"{PACKAGE}.data", f"{PACKAGE}.settings"),
+            ("com/worxbend/zephyr/storage/Store.kt", f"{PACKAGE}.storage", PACKAGE),
+            ("com/worxbend/zephyr/logging/Redactor.kt", f"{PACKAGE}.logging", f"{PACKAGE}.data"),
+            ("com/worxbend/zephyr/settings/Codec.kt", f"{PACKAGE}.settings", f"{PACKAGE}.domain"),
+        ):
+            target = JVM_MAIN / rel_suffix
+            with self.subTest(path=rel_suffix, case="wrong_package"):
+                violations = check_source(target, f"package {wrong_pkg}\nval ok = 1\n")
+                self.assertEqual([(1, LAYOUT)], [(item.line, item.rule) for item in violations])
+                self.assertIn(f"declare {expected_pkg}", violations[0].detail)
+            with self.subTest(path=rel_suffix, case="missing_package"):
+                violations = check_source(target, "val ok = 1\n")
+                self.assertEqual([(1, LAYOUT)], [(item.line, item.rule) for item in violations])
+                self.assertIn(f"declare {expected_pkg}", violations[0].detail)
+            with self.subTest(path=rel_suffix, case="matching_package"):
+                self.assertEqual([], check_source(target, f"package {expected_pkg}\nimport java.nio.file.Files\nval ok = 1\n"))
+
+        # Repository check_repository enforces PACKAGE_DIRECTORY across non-sdkman jvmMain files (failing -> passing).
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
+            root = Path(temporary)
+            common_dir = root / COMMON / "com/worxbend/zephyr/domain"
+            common_dir.mkdir(parents=True)
+            (common_dir / "Plan.kt").write_text(f"package {PACKAGE}.domain\nval ok = 1\n", encoding="utf-8")
+            self.write_sdkman_fixture(root)
+            jvm_storage = root / JVM_MAIN / "com/worxbend/zephyr/storage"
+            jvm_storage.mkdir(parents=True)
+            storage_file = jvm_storage / "Store.kt"
+            storage_file.write_text(f"package {PACKAGE}.data\nval ok = 1\n", encoding="utf-8")
+
+            violations, _, _ = check_repository(root)
+            self.assertEqual(
+                [("shared/src/jvmMain/kotlin/com/worxbend/zephyr/storage/Store.kt", 1, LAYOUT)],
+                [(item.path, item.line, item.rule) for item in violations],
+            )
+
+            storage_file.write_text(f"package {PACKAGE}.storage\nval ok = 1\n", encoding="utf-8")
+            violations, _, _ = check_repository(root)
+            self.assertEqual([], violations)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,6 +71,32 @@ class StoreListingTest(unittest.TestCase):
             self.assertTrue(entry["alt"].strip())
         self.assertTrue((ROOT / self.recipe["icon"]).is_file())
 
+    def test_snap_docs_use_canonical_links_and_native_core_architecture(self):
+        docs = sorted((ROOT / "snap").glob("*.md"))
+        self.assertTrue(docs, "Expected Snap documentation markdown files under snap/")
+        forbidden = (
+            "w0rxbend/",
+            "sdkman-init.sh",
+            "shell function",
+            "executes sdkman's shell",
+            "execute sdkman commands",
+        )
+        for doc in docs:
+            lowered = doc.read_text().lower()
+            with self.subTest(doc=doc.name):
+                for phrase in forbidden:
+                    self.assertNotIn(phrase, lowered, f"{doc.name} contains stale reference {phrase!r}")
+
+        classic_request = (ROOT / "snap/CLASSIC_CONFINEMENT_REQUEST.md").read_text()
+        self.assertIn("https://github.com/worxbend/Zephyr", classic_request)
+        self.assertIn("https://github.com/worxbend/Zephyr/blob/main/snap/snapcraft.yaml", classic_request)
+        self.assertIn("pure Kotlin", classic_request)
+        self.assertIn("host terminal", classic_request)
+
+        store_review = (ROOT / "snap/STORE_REVIEW.md").read_text()
+        self.assertIn("pure Kotlin", store_review)
+        self.assertIn("host terminal", store_review)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -92,6 +92,8 @@ import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.painterResource
@@ -305,20 +307,34 @@ internal fun LinkText(
     val linkColor = MaterialTheme.colorScheme.primary
     val browserLauncher = LocalAppServices.current.browserLauncher
     val coroutineScope = rememberCoroutineScope()
+    val inFlightUrls = remember(browserLauncher, coroutineScope) { MutableStateFlow(emptySet<String>()) }
     val onOpenUrl: (String) -> Unit =
-        remember(browserLauncher, coroutineScope) {
+        remember(browserLauncher, coroutineScope, inFlightUrls) {
             { url ->
-                if (isValidHttpsUrl(url)) {
-                    coroutineScope.launch {
+                if (isValidHttpsUrl(url) && inFlightUrls.tryAdmitUrl(url)) {
+                    val launchJob =
                         try {
-                            withContext(Dispatchers.Default) {
-                                browserLauncher.openHttpsAsync(url)
+                            coroutineScope.launch {
+                                try {
+                                    val opened =
+                                        withContext(Dispatchers.Default) {
+                                            browserLauncher.openHttpsAsync(url)
+                                        }
+                                    if (!opened) {
+                                        ZephyrLogger.warn(redactedLinkLaunchFailureMessage(url))
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (failure: Exception) {
+                                    ZephyrLogger.warn(redactedLinkLaunchFailureMessage(url), failure)
+                                }
                             }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            ZephyrLogger.warn("Unable to open validated link URL.", failure)
+                        } catch (failure: Throwable) {
+                            inFlightUrls.update { it - url }
+                            throw failure
                         }
+                    launchJob.invokeOnCompletion {
+                        inFlightUrls.update { it - url }
                     }
                 }
             }
@@ -331,6 +347,29 @@ internal fun LinkText(
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
     )
+}
+
+private fun MutableStateFlow<Set<String>>.tryAdmitUrl(url: String): Boolean {
+    while (true) {
+        val current = value
+        if (url in current) return false
+        if (compareAndSet(current, current + url)) return true
+    }
+}
+
+internal fun redactedLinkLaunchFailureMessage(url: String): String {
+    val host =
+        url
+            .removePrefix("https://")
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .takeIf { it.isNotBlank() && '@' !in it }
+    return if (host != null) {
+        "Unable to open validated link URL for host $host."
+    } else {
+        "Unable to open validated link URL."
+    }
 }
 
 internal data class ContextAction(

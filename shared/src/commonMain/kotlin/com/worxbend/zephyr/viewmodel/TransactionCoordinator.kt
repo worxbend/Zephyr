@@ -38,7 +38,6 @@ internal class TransactionCoordinator(
     private val state: MutableStateFlow<ZephyrUiState>,
     private val workScope: CoroutineScope,
     private val nextBusyToken: () -> Long,
-    private val releaseBusyToken: (Long) -> Unit,
     private val launchQueuedOperation: (CoroutineStart, suspend ((() -> Unit) -> Unit) -> Unit) -> Job,
     private val checkOnline: suspend () -> Boolean,
     private val onCancelLocalOnlyAuditUpTo: (Long) -> Unit,
@@ -53,6 +52,8 @@ internal class TransactionCoordinator(
     private val ledgerRetrySlot = GenerationJobSlot()
     private val postOperationRefreshSlot = GenerationJobSlot()
     private val pendingCompletedEntry = MutableStateFlow<OperationJournalEntry?>(null)
+    private val activeBusyTokens = MutableStateFlow<Set<Long>>(emptySet())
+    private val admittedOperationTokens = MutableStateFlow<Map<Long, Long>>(emptyMap())
     private val scheduledMetadataRefreshTracker = ScheduledMetadataRefreshTracker()
     private val operations = OperationCoordinator(repository, operationStore, dispatcher, clock, ::operationCompleted)
 
@@ -65,10 +66,50 @@ internal class TransactionCoordinator(
     val currentPreviewGeneration: Long
         get() = transactionPreviewSlot.currentGeneration
 
+    fun activeBusyTokensSnapshot(): Set<Long> = activeBusyTokens.value
+
     fun peekPendingCompletedEntry(): OperationJournalEntry? = pendingCompletedEntry.value
 
     fun clearPendingCompletedEntry(entry: OperationJournalEntry) {
         pendingCompletedEntry.compareAndSet(entry, null)
+    }
+
+    fun clearPendingCompletedEntry() {
+        pendingCompletedEntry.value = null
+    }
+
+    fun reconcileHydratedBusyTokens(hydratedTokens: Set<Long>) {
+        var addedTokens: Set<Long> = emptySet()
+        state.updateReady { ready ->
+            val active = activeBusyTokens.value
+            val stale = hydratedTokens.filterTo(mutableSetOf()) { it !in active && it in ready.viewModelBusyTokens }
+            val missing = active.filterTo(mutableSetOf()) { it !in ready.viewModelBusyTokens }
+            addedTokens = missing
+            if (stale.isEmpty() && missing.isEmpty()) {
+                ready
+            } else {
+                ready.withDerivedRefreshing(
+                    busyTokens = (ready.viewModelBusyTokens - stale) + missing,
+                    liveOperationIds = liveOperationIds,
+                )
+            }
+        }
+        if (addedTokens.isNotEmpty()) {
+            val nowReleased = addedTokens.filterTo(mutableSetOf()) { it !in activeBusyTokens.value }
+            if (nowReleased.isNotEmpty()) {
+                state.updateReady { ready ->
+                    val toRemove = nowReleased.filterTo(mutableSetOf()) { it in ready.viewModelBusyTokens }
+                    if (toRemove.isEmpty()) {
+                        ready
+                    } else {
+                        ready.withDerivedRefreshing(
+                            busyTokens = ready.viewModelBusyTokens - toRemove,
+                            liveOperationIds = liveOperationIds,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun startStateProjection() {
@@ -121,6 +162,7 @@ internal class TransactionCoordinator(
     }
 
     suspend fun initialize() {
+        if (operations.state.value.initialized) return
         operations.initialize()
     }
 
@@ -211,13 +253,14 @@ internal class TransactionCoordinator(
         }
         val previewGeneration =
             state.tryUpdateReady(default = null) { ready ->
+                val activeLedgerError = ready.operationLedgerError ?: currentState.ledgerFailure
                 when {
                     !canProceed() -> {
                         ready to null
                     }
 
-                    ready.operationLedgerError != null -> {
-                        ready.copy(errorMessage = ready.operationLedgerError) to null
+                    activeLedgerError != null -> {
+                        ready.withErrorMessage(activeLedgerError, ledgerFailure = activeLedgerError) to null
                     }
 
                     ready.hasActiveOrLiveOperation(liveOperationIds) || ready.pendingTransaction != null -> {
@@ -410,12 +453,13 @@ internal class TransactionCoordinator(
         val decision =
             state.tryUpdateReady<ConfirmationDecision?>(default = null) { ready ->
                 val pending = ready.pendingTransaction ?: return@tryUpdateReady ready to null
+                val activeLedgerError = ready.operationLedgerError ?: currentState.ledgerFailure
                 when {
-                    ready.operationLedgerError != null -> {
+                    activeLedgerError != null -> {
                         val nextGeneration = ready.transactionPreviewGeneration + 1L
                         ready
                             .clearPendingReview(nextGeneration)
-                            .withErrorMessage(ready.operationLedgerError) to
+                            .withErrorMessage(activeLedgerError, ledgerFailure = activeLedgerError) to
                             ConfirmationDecision.Rejected(nextGeneration)
                     }
 
@@ -461,8 +505,9 @@ internal class TransactionCoordinator(
     fun refreshMetadataIfIdle() {
         if (!workScope.isActive) return
         val ready = state.value as? ZephyrUiState.Ready ?: return
+        val activeLedgerError = ready.operationLedgerError ?: currentState.ledgerFailure
         if (
-            ready.operationLedgerError != null ||
+            activeLedgerError != null ||
             ready.hasActiveOrLiveOperation(liveOperationIds) ||
             ready.pendingTransaction != null
         ) {
@@ -538,12 +583,13 @@ internal class TransactionCoordinator(
         val submissionToken = nextBusyToken()
         val claim =
             state.tryUpdateReady<SubmissionClaim?>(default = null) { ready ->
+                val activeLedgerError = ready.operationLedgerError ?: currentState.ledgerFailure
                 when {
-                    ready.operationLedgerError != null -> {
+                    activeLedgerError != null -> {
                         if (mode.requireIdle) {
                             ready to null
                         } else {
-                            ready.withErrorMessage(ready.operationLedgerError) to null
+                            ready.withErrorMessage(activeLedgerError, ledgerFailure = activeLedgerError) to null
                         }
                     }
 
@@ -604,15 +650,28 @@ internal class TransactionCoordinator(
         submissionToken: Long,
         claim: SubmissionClaim,
     ): Deferred<OperationAdmission> {
+        activeBusyTokens.update { it + submissionToken }
+        state.updateReady { ready ->
+            if (submissionToken in activeBusyTokens.value && submissionToken !in ready.viewModelBusyTokens) {
+                ready.withDerivedRefreshing(
+                    busyTokens = ready.viewModelBusyTokens + submissionToken,
+                    liveOperationIds = liveOperationIds,
+                )
+            } else {
+                ready
+            }
+        }
         cancelPendingReviewWork(claim.previewGeneration)
         onCancelLocalOnlyAuditUpTo(claim.auditGeneration)
+        val admitted = MutableStateFlow(false)
         val admission =
             try {
                 operations.submit(transaction) { operationId ->
                     if (mode.trackScheduledMetadataRefresh) {
                         scheduledMetadataRefreshTracker.recordAdmitted(operationId)
                     }
-                    releaseBusyToken(submissionToken)
+                    admitted.value = true
+                    admittedOperationTokens.update { it + (operationId to submissionToken) }
                 }
             } catch (failure: Throwable) {
                 releaseSubmissionClaim(submissionToken, claim.previewGeneration)
@@ -622,16 +681,26 @@ internal class TransactionCoordinator(
             workScope.launch(start = CoroutineStart.LAZY) {
                 when (val result = admission.await()) {
                     is OperationAdmission.Accepted -> {
-                        releaseSubmissionClaim(submissionToken, claim.previewGeneration)
+                        // Retained across admission and released atomically in operationCompleted().
                     }
 
                     is OperationAdmission.Rejected -> {
-                        releaseSubmissionClaim(submissionToken, claim.previewGeneration, errorMessage = result.reason)
+                        val rejectionError =
+                            if (mode == SubmissionMode.ScheduledMetadataRefresh) {
+                                currentState.ledgerFailure
+                            } else {
+                                result.reason
+                            }
+                        releaseSubmissionClaim(
+                            submissionToken = submissionToken,
+                            previewGeneration = claim.previewGeneration,
+                            errorMessage = rejectionError,
+                        )
                     }
                 }
             }
         watcher.invokeOnCompletion { cause ->
-            if (cause != null) {
+            if (cause != null && !admitted.value) {
                 releaseSubmissionClaim(submissionToken, claim.previewGeneration)
             }
         }
@@ -644,6 +713,7 @@ internal class TransactionCoordinator(
         previewGeneration: Long,
         errorMessage: String? = null,
     ) {
+        activeBusyTokens.update { it - submissionToken }
         state.updateReady { ready ->
             val updated =
                 ready.withDerivedRefreshing(
@@ -668,26 +738,47 @@ internal class TransactionCoordinator(
         }
     }
 
+    private fun takeAdmittedOperationToken(operationId: Long): Long? {
+        while (true) {
+            val current = admittedOperationTokens.value
+            val token = current[operationId] ?: return null
+            if (admittedOperationTokens.compareAndSet(current, current - operationId)) {
+                return token
+            }
+        }
+    }
+
     private fun operationCompleted(entry: OperationJournalEntry) {
         onClearLocalOnlyBaseline()
         val message = entry.outcome.orEmpty()
         val shouldRefreshEntry = shouldRunPostOperationRefresh(entry)
+        val completionToken = takeAdmittedOperationToken(entry.id)
+        if (completionToken != null) {
+            activeBusyTokens.update { it - completionToken }
+        }
         val refreshToken = nextBusyToken()
         val completionUpdate =
             state.tryUpdateReady<CompletionUpdate?>(default = null) { ready ->
                 val operationState = operations.state.value
                 val claimRefresh = operationState.accepting && workScope.isActive && shouldRefreshEntry
-                val nextBusyTokens =
-                    if (claimRefresh) {
-                        ready.viewModelBusyTokens + refreshToken
+                val tokensWithoutCompletion =
+                    if (completionToken != null) {
+                        ready.viewModelBusyTokens - completionToken
                     } else {
                         ready.viewModelBusyTokens
                     }
+                val nextBusyTokens =
+                    if (claimRefresh) {
+                        tokensWithoutCompletion + refreshToken
+                    } else {
+                        tokensWithoutCompletion
+                    }
                 val nextPreviewGeneration = ready.transactionPreviewGeneration + 1L
                 val invalidated = ready.invalidateStorageInventory().invalidateLocalOnlyAudit()
+                val progressEntry = operationState.entries.firstOrNull() ?: entry
                 invalidated
                     .withOperationReceiptStatus(entry)
-                    .withBatchProgress(entry)
+                    .withBatchProgress(progressEntry)
                     .withDerivedRefreshing(
                         busyTokens = nextBusyTokens,
                         liveOperationIds = operationState.liveOperationIds,

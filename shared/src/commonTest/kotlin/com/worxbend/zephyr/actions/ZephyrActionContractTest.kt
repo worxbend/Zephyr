@@ -171,6 +171,65 @@ class ZephyrActionContractTest {
     }
 
     @Test
+    fun descriptorTightensActionSuffixAndAllowedParameterKebabCaseSyntax() {
+        val validDescriptor =
+            ZephyrActionDescriptor(
+                id = "zephyr.read.custom-check-2",
+                title = "Custom check",
+                description = "Runs a custom read check.",
+                requiresReview = false,
+                allowedParameters = setOf("candidate", "target-version", "v2"),
+            )
+        assertEquals(setOf("candidate", "target-version", "v2"), validDescriptor.allowedParameters)
+
+        val invalidTokens =
+            listOf(
+                "refresh installed",
+                " leading-space",
+                "trailing-space ",
+                "Refresh-Installed",
+                "camelCase",
+                "UPPER",
+                "snake_case",
+                "dot.separated",
+                "path/segment",
+                "../escape",
+                "back\\slash",
+                "semi;colon",
+                "-leading-hyphen",
+                "trailing-hyphen-",
+                "double--hyphen",
+            )
+        for (invalidToken in invalidTokens) {
+            assertFailsWith<IllegalArgumentException>("read suffix=$invalidToken") {
+                ZephyrActionDescriptor(
+                    id = "zephyr.read.$invalidToken",
+                    title = "Title",
+                    description = "Description",
+                    requiresReview = false,
+                )
+            }
+            assertFailsWith<IllegalArgumentException>("review suffix=$invalidToken") {
+                ZephyrActionDescriptor(
+                    id = "zephyr.review.$invalidToken",
+                    title = "Title",
+                    description = "Description",
+                    requiresReview = true,
+                )
+            }
+            assertFailsWith<IllegalArgumentException>("allowedParameter=$invalidToken") {
+                ZephyrActionDescriptor(
+                    id = "zephyr.read.custom-check",
+                    title = "Title",
+                    description = "Description",
+                    requiresReview = false,
+                    allowedParameters = setOf(invalidToken),
+                )
+            }
+        }
+    }
+
+    @Test
     fun validationErrorChecksSchemaVersionBoundedIdsControlCharactersAndParameterValues() {
         for (badVersion in listOf(0, -1, 2)) {
             val request = ZephyrActionRequest(ZephyrActionIds.REFRESH_INSTALLED, contractVersion = badVersion)

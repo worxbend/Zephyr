@@ -74,6 +74,12 @@ packaging/snap/build-snap.sh
 
 Generated release files are written to `dist/`.
 
+Gradle also exposes `:desktopApp:packageDeb` and `:desktopApp:packageRpm` as
+local-only `jpackage` convenience targets (requiring a JDK with `jpackage` and
+the matching host `dpkg`/`rpmbuild` packager). They are not part of CI or
+published artifacts; the automated signed Linux release matrix remains
+AppImage, Flatpak, and Snap (`amd64`, `arm64`).
+
 For a version bump, update `zephyrVersion` in `gradle.properties`,
 `ZEPHYR_VERSION` in `shared/src/commonMain/kotlin/com/worxbend/zephyr/domain/ZephyrVersion.kt`,
 and the latest AppStream release in `packaging/linux/com.worxbend.zephyr.metainfo.xml`

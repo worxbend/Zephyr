@@ -101,7 +101,11 @@ internal fun stableCandidateTargets(
                 catalogByName[candidate.name]?.stableVersion?.takeIf(::isValidSdkmanVersion)
                     ?: return@mapNotNull null
             val installedState = installedByName[candidate.name]
-            val installed = installedState?.installedVersions.orEmpty()
+            val installed =
+                installedState
+                    ?.installedVersions
+                    .orEmpty()
+                    .filterTo(linkedSetOf(), ::isValidSdkmanVersion)
             if (installed.isEmpty()) return@mapNotNull null
             val state =
                 when {
@@ -113,7 +117,7 @@ internal fun stableCandidateTargets(
                 candidate = candidate.name,
                 displayName = candidate.displayName,
                 kind = candidate.kind,
-                currentVersion = installedState?.defaultVersion,
+                currentVersion = installedState?.defaultVersion?.takeIf(::isValidSdkmanVersion),
                 targetVersion = target,
                 state = state,
             )

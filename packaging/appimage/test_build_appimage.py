@@ -30,6 +30,12 @@ class AppImageBuildTest(unittest.TestCase):
         shutil.copy2(SCRIPT, self.script)
         shutil.copy2(APP_RUN, self.root / "packaging/appimage/AppRun")
         shutil.copytree(LINUX_ASSETS, self.root / "packaging/linux")
+        self.metainfo = self.root / "packaging/linux/com.worxbend.zephyr.metainfo.xml"
+        self.metainfo.write_text(
+            '<component><id>com.worxbend.zephyr</id>'
+            '<releases><release version="1.1.0" date="2026-10-07"/></releases>'
+            '</component>\n'
+        )
         (self.root / "gradle.properties").write_text("zephyrVersion=1.1.0\n")
 
         self.tools = Path(self.temp.name) / "tools"
@@ -242,6 +248,34 @@ FAKE_TOOL
                 self.binary(target, 183)
                 self.reject("architecture does not match")
                 self.binary(target, 62)
+
+    def test_rejects_extra_foreign_skiko_library(self):
+        foreign_skiko = self.image / "lib/app/libskiko-linux-arm64.so"
+        self.binary(foreign_skiko, 183)
+        self.reject("Expected exact native Skiko library")
+        foreign_skiko.unlink()
+
+    def test_rejects_missing_invalid_or_mismatched_appstream_metainfo(self):
+        self.metainfo.unlink()
+        self.reject("AppStream metadata is missing")
+
+        self.metainfo.write_text("<not-closed")
+        self.reject("AppStream metadata is invalid")
+
+        self.metainfo.write_text(
+            '<component><id>com.example.other</id>'
+            '<releases><release version="1.1.0"/></releases></component>\n'
+        )
+        self.reject("AppStream metadata is invalid")
+
+        self.metainfo.write_text('<component><id>com.worxbend.zephyr</id><releases/></component>\n')
+        self.reject("AppStream metadata is invalid")
+
+        self.metainfo.write_text(
+            '<component><id>com.worxbend.zephyr</id>'
+            '<releases><release version="1.0.9"/><release version="1.1.0"/></releases></component>\n'
+        )
+        self.reject("AppStream latest release version '1.0.9' does not match requested '1.1.0'")
 
     def test_rejects_missing_configuration(self):
         self.config.unlink()

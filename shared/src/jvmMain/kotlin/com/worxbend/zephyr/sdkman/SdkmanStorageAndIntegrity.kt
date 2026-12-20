@@ -10,6 +10,7 @@ import com.worxbend.zephyr.domain.IntegrityCheckId
 import com.worxbend.zephyr.domain.IntegrityStatus
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageInventory
 import com.worxbend.zephyr.domain.StorageMeasurement
@@ -36,6 +37,57 @@ internal class SdkmanStorageAndIntegrity(
         sdkmanHome: Path,
         inspectCurrentLink: (Path, Path, Path) -> DefaultVersionLookup,
     ): List<IntegrityCheck> {
+        when (val homeInspection = inspectSdkmanHome(sdkmanHome)) {
+            FilesystemInspection.Safe -> {}
+
+            FilesystemInspection.Missing,
+            FilesystemInspection.NotDirectory,
+            FilesystemInspection.UnsafeSymlink,
+            is FilesystemInspection.IoError,
+            -> {
+                val homeFailureDetail =
+                    when (homeInspection) {
+                        FilesystemInspection.Missing -> {
+                            "The SDKMAN home directory does not exist."
+                        }
+
+                        FilesystemInspection.NotDirectory -> {
+                            "The SDKMAN home path is not a directory."
+                        }
+
+                        FilesystemInspection.UnsafeSymlink -> {
+                            "The SDKMAN home path is or traverses a symbolic link."
+                        }
+
+                        is FilesystemInspection.IoError -> {
+                            ZephyrLogger.warn("Unable to inspect SDKMAN home directory during integrity check.", homeInspection.cause)
+                            "Unable to inspect the SDKMAN home directory."
+                        }
+
+                        FilesystemInspection.Safe -> {
+                            error("unreachable")
+                        }
+                    }
+                return listOf(
+                    IntegrityCheck(
+                        id = IntegrityCheckId.RequiredScripts,
+                        title = "Core layout",
+                        status = IntegrityStatus.Failed,
+                        detail = homeFailureDetail,
+                    ),
+                    IntegrityCheck(
+                        id = IntegrityCheckId.CandidatesDirectory,
+                        title = "Candidates directory",
+                        status = IntegrityStatus.Failed,
+                        detail = "The SDKMAN candidates directory is missing or unreadable.",
+                    ),
+                    buildCandidateEntriesCheck(false, 0, emptyList(), emptyList()),
+                    buildVersionEntriesCheck(false, emptyList(), emptyList(), emptyList()),
+                    buildDefaultLinksCheck(false, emptyList()),
+                )
+            }
+        }
+
         val candidatesPath = sdkmanHome / "candidates"
         val unsafeLayoutDirs = mutableListOf<String>()
         for (dir in SDKMAN_OPTIONAL_CORE_DIRS) {
@@ -384,32 +436,61 @@ internal class SdkmanStorageAndIntegrity(
         versionPathState: (Path, Path) -> PathPostcondition,
         checkActive: () -> Unit,
     ): StorageInventory {
-        val entries =
-            candidates
-                .flatMap { candidate ->
-                    require(isValidSdkmanCandidateName(candidate.name)) { "Invalid SDKMAN candidate name." }
-                    candidate.installedVersions
-                        .asSequence()
-                        .filter(CandidateVersion::isInstalled)
-                        .map { version ->
-                            checkActive()
-                            require(isValidSdkmanVersion(version.version)) { "Invalid SDKMAN version identifier." }
-                            val path = sdkmanHome / "candidates" / candidate.name / version.version
-                            VersionStorage(
+        val deduplicated = linkedMapOf<Pair<String, String>, PendingVersionStorage>()
+        candidates.forEach { candidate ->
+            require(isValidSdkmanCandidateName(candidate.name)) { "Invalid SDKMAN candidate name." }
+            candidate.installedVersions
+                .asSequence()
+                .filter(CandidateVersion::isInstalled)
+                .forEach { version ->
+                    checkActive()
+                    require(isValidSdkmanVersion(version.version)) { "Invalid SDKMAN version identifier." }
+                    val key = candidate.name to version.version
+                    val incomingDefault = candidate.defaultVersion == version.version || version.isDefault
+                    val incomingProtected = ProtectedVersion(candidate.name, version.version) in protected
+                    val existing = deduplicated[key]
+                    deduplicated[key] =
+                        if (existing == null) {
+                            PendingVersionStorage(
                                 candidate = candidate.name,
                                 candidateDisplayName = candidate.displayName,
                                 version = version.version,
-                                measurement =
-                                    if (versionPathState(sdkmanHome, path) == PathPostcondition.Satisfied) {
-                                        measureStorageDirectory(fileSystem, path, checkActive = checkActive)
-                                    } else {
-                                        StorageMeasurement.Unknown(StorageUnknownReason.Unreadable)
-                                    },
-                                isDefault = candidate.defaultVersion == version.version,
-                                isProtected = ProtectedVersion(candidate.name, version.version) in protected,
+                                isDefault = incomingDefault,
+                                isProtected = incomingProtected,
                                 remoteAvailability = version.remoteAvailability,
                             )
-                        }.toList()
+                        } else {
+                            existing.copy(
+                                isDefault = existing.isDefault || incomingDefault,
+                                isProtected = existing.isProtected || incomingProtected,
+                                remoteAvailability =
+                                    mergeRemoteAvailabilityFailClosed(
+                                        existing.remoteAvailability,
+                                        version.remoteAvailability,
+                                    ),
+                            )
+                        }
+                }
+        }
+        val entries =
+            deduplicated.values
+                .map { pending ->
+                    checkActive()
+                    val path = sdkmanHome / "candidates" / pending.candidate / pending.version
+                    VersionStorage(
+                        candidate = pending.candidate,
+                        candidateDisplayName = pending.candidateDisplayName,
+                        version = pending.version,
+                        measurement =
+                            if (versionPathState(sdkmanHome, path) == PathPostcondition.Satisfied) {
+                                measureStorageDirectory(fileSystem, path, checkActive = checkActive)
+                            } else {
+                                StorageMeasurement.Unknown(StorageUnknownReason.Unreadable)
+                            },
+                        isDefault = pending.isDefault,
+                        isProtected = pending.isProtected,
+                        remoteAvailability = pending.remoteAvailability,
+                    )
                 }.sortedWith(storageSizeComparator)
         return StorageInventory(
             versions = entries,
@@ -474,7 +555,7 @@ internal class SdkmanStorageAndIntegrity(
             }
         }
 
-    private fun reclaimableEstimate(
+    internal fun reclaimableEstimate(
         sdkmanHome: Path,
         candidate: String,
         versions: List<String>,
@@ -638,6 +719,54 @@ internal class SdkmanStorageAndIntegrity(
                     },
             )
         }
+
+    private fun inspectSdkmanHome(sdkmanHome: Path): FilesystemInspection {
+        val metadata =
+            try {
+                fileSystem.metadataOrNull(sdkmanHome)
+            } catch (exception: IOException) {
+                return if (exception.isMissingFileError()) {
+                    FilesystemInspection.Missing
+                } else {
+                    FilesystemInspection.IoError(exception)
+                }
+            } ?: return FilesystemInspection.Missing
+        if (metadata.symlinkTarget != null) {
+            return FilesystemInspection.UnsafeSymlink
+        }
+        if (!metadata.isDirectory) {
+            return FilesystemInspection.NotDirectory
+        }
+        val canonicalHome =
+            try {
+                fileSystem.canonicalize(sdkmanHome)
+            } catch (exception: IOException) {
+                return if (exception.isMissingFileError()) {
+                    FilesystemInspection.Missing
+                } else {
+                    FilesystemInspection.IoError(exception)
+                }
+            }
+        return if (canonicalHome != sdkmanHome) {
+            FilesystemInspection.UnsafeSymlink
+        } else {
+            FilesystemInspection.Safe
+        }
+    }
+
+    private fun mergeRemoteAvailabilityFailClosed(
+        existing: RemoteAvailability,
+        incoming: RemoteAvailability,
+    ): RemoteAvailability = if (existing == incoming) existing else RemoteAvailability.Unknown
+
+    private data class PendingVersionStorage(
+        val candidate: String,
+        val candidateDisplayName: String,
+        val version: String,
+        val isDefault: Boolean,
+        val isProtected: Boolean,
+        val remoteAvailability: RemoteAvailability,
+    )
 
     private data class SiblingSizeEstimate(
         val medianBytes: Long?,

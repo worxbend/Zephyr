@@ -33,9 +33,12 @@ import com.worxbend.zephyr.settings.AppSettingsRepository
 import com.worxbend.zephyr.settings.AppSettingsStore
 import com.worxbend.zephyr.settings.OperationNotificationPolicy
 import com.worxbend.zephyr.settings.SettingsCloseResult
+import com.worxbend.zephyr.settings.SettingsFailureReason
+import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.ThemePreference
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
 import com.worxbend.zephyr.viewmodel.ZephyrViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
@@ -56,6 +59,8 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TestTimeSource
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppRuntimeTest {
@@ -574,6 +579,442 @@ class AppRuntimeTest {
                 activitySaveGate.complete(Unit)
                 settingsSaveGate.complete(Unit)
                 runtime.closeBestEffort()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun shutdownHookRetriesFailedSaveSettingsAndUnpersistedOperationsWithoutRetryingFailedLoad() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+
+            // 1. Previously failed SettingsFailureReason.Save and unpersisted operation receipt are retried on shutdown hook.
+            var failSettingsSave = true
+            var savedSettings = AppSettings()
+            var settingsSaveCalls = 0
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings = savedSettings
+
+                        override suspend fun save(settings: AppSettings) {
+                            settingsSaveCalls++
+                            if (failSettingsSave) error("transient disk full")
+                            savedSettings = settings
+                        }
+                    },
+                    dispatcher,
+                )
+            val installStarted = CompletableDeferred<Unit>()
+            var opSaveAttempt = 0
+            val savedOpSnapshots = mutableListOf<List<OperationJournalEntry>>()
+            val operationStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        opSaveAttempt++
+                        if (opSaveAttempt == 3) {
+                            error("transient interrupt receipt save failure")
+                        }
+                        savedOpSnapshots += entries
+                    }
+                }
+            val repository =
+                object : StartupOnlySdkmanRepository(installed = true) {
+                    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
+                        DiskImpactEstimate(
+                            kind = DiskImpactKind.Unknown,
+                            confidence = EstimateConfidence.Unknown,
+                            explanation = "Test estimate",
+                        )
+
+                    override suspend fun install(
+                        candidate: String,
+                        version: String,
+                    ): CommandOutcome {
+                        installStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            val viewModel = ZephyrViewModel(repository = repository, dispatcher = dispatcher, operationStore = operationStore)
+            val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
+            val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies, testTimeSource)
+            runCurrent()
+
+            settings.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+            val failedSaveStatus = assertIs<SettingsSaveStatus.Failed>(settings.saveStatus.value)
+            assertEquals(SettingsFailureReason.Save, failedSaveStatus.reason)
+            assertEquals(1, settingsSaveCalls)
+
+            viewModel.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            viewModel.confirmTransaction()
+            runCurrent()
+            installStarted.await()
+
+            failSettingsSave = false
+            assertIs<SettingsCloseResult.Saved>(runtime.requestCloseForShutdownHook(timeoutMillis = 5_000L))
+            assertTrue(runtime.isClosed)
+            assertEquals(2, settingsSaveCalls)
+            assertEquals(ThemePreference.Dark, savedSettings.themePreference)
+            assertEquals(4, opSaveAttempt)
+            assertFalse(viewModel.hasPendingOperationPersistence())
+            assertTrue(savedOpSnapshots.last().isNotEmpty())
+
+            // 2. SettingsFailureReason.Load is NEVER retried by requestCloseForShutdownHook.
+            var loadCalls = 0
+            var loadFailureSaveCalls = 0
+            val failedLoadSettings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings {
+                            loadCalls++
+                            error("corrupt settings file")
+                        }
+
+                        override suspend fun save(settings: AppSettings) {
+                            loadFailureSaveCalls++
+                        }
+                    },
+                    dispatcher,
+                )
+            val missingRepo = missingRepository()
+            val loadFailViewModel = ZephyrViewModel(missingRepo, dispatcher)
+            val loadFailPolicies = AppPolicyCoordinator(loadFailViewModel.state, failedLoadSettings, silentNotifications, {}, dispatcher)
+            val loadFailRuntime =
+                AppRuntime(loadFailViewModel, failedLoadSettings, MemoryRouteServices().services, loadFailPolicies, testTimeSource)
+            try {
+                runCurrent()
+                val loadFailedStatus = assertIs<SettingsSaveStatus.Failed>(failedLoadSettings.saveStatus.value)
+                assertEquals(SettingsFailureReason.Load, loadFailedStatus.reason)
+                assertEquals(1, loadCalls)
+
+                val hookResult = assertIs<SettingsCloseResult.Failed>(loadFailRuntime.requestCloseForShutdownHook(timeoutMillis = 5_000L))
+                assertEquals(SettingsFailureReason.Load, hookResult.status.reason)
+                assertEquals(1, loadCalls, "shutdown hook must not retry a failed settings load")
+                assertEquals(0, loadFailureSaveCalls)
+                assertFalse(loadFailRuntime.isClosed)
+            } finally {
+                loadFailRuntime.closeBestEffort()
+                runCurrent()
+            }
+        }
+
+    @Test
+    fun shutdownBudgetRespectsOneMillisecondBoundaryAndRetryExhaustion() =
+        runTest {
+            assertEquals(1L, AppRuntime.settingsReserveMillis(1L))
+            assertEquals(1L, AppRuntime.quiesceBudgetMillis(1L))
+            assertEquals(1L, AppRuntime.policyQuiesceMillis(1L))
+            assertEquals(1L, AppRuntime.settingsReserveMillis(2L))
+            assertEquals(1L, AppRuntime.quiesceBudgetMillis(2L))
+            assertEquals(2_000L, AppRuntime.settingsReserveMillis(5_000L))
+            assertEquals(3_000L, AppRuntime.quiesceBudgetMillis(5_000L))
+            assertEquals(1_000L, AppRuntime.policyQuiesceMillis(3_000L))
+            assertEquals(3_000L, AppRuntime.OPERATION_PERSISTENCE_RETRY_TIMEOUT_MILLIS)
+
+            val dispatcher = StandardTestDispatcher(testScheduler)
+
+            // 1. Clean runtime closes cleanly with totalTimeoutMillis = 1L (quiesce and policies receive >= 1ms slice).
+            var cleanSaved = AppSettings()
+            val cleanSettings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load() = cleanSaved
+
+                        override suspend fun save(settings: AppSettings) {
+                            cleanSaved = settings
+                        }
+                    },
+                    dispatcher,
+                )
+            val cleanViewModel = ZephyrViewModel(missingRepository(), dispatcher)
+            val cleanPolicies = AppPolicyCoordinator(cleanViewModel.state, cleanSettings, silentNotifications, {}, dispatcher)
+            val cleanRuntime = AppRuntime(cleanViewModel, cleanSettings, MemoryRouteServices().services, cleanPolicies, testTimeSource)
+            runCurrent()
+            cleanSettings.update { it.copy(themePreference = ThemePreference.Dark) }
+            runCurrent()
+
+            assertIs<SettingsCloseResult.Saved>(cleanRuntime.requestCloseForShutdownHook(timeoutMillis = 1L))
+            assertTrue(cleanRuntime.isClosed)
+            assertEquals(ThemePreference.Dark, cleanSaved.themePreference)
+
+            // 2. Retry exhaustion on totalTimeoutMillis = 1L bounds the stalled operation retry and still flushes dirty settings.
+            var exhaustedSaved = AppSettings()
+            val exhaustedSettings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load() = exhaustedSaved
+
+                        override suspend fun save(settings: AppSettings) {
+                            exhaustedSaved = settings
+                        }
+                    },
+                    dispatcher,
+                )
+            val installStarted = CompletableDeferred<Unit>()
+            var saveAttempt = 0
+            val stallingOpStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        saveAttempt++
+                        when (saveAttempt) {
+                            3 -> error("interrupt receipt write failed")
+                            4 -> awaitCancellation()
+                            else -> Unit
+                        }
+                    }
+                }
+            val stallingRepo =
+                object : StartupOnlySdkmanRepository(installed = true) {
+                    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
+                        DiskImpactEstimate(
+                            kind = DiskImpactKind.Unknown,
+                            confidence = EstimateConfidence.Unknown,
+                            explanation = "Test estimate",
+                        )
+
+                    override suspend fun install(
+                        candidate: String,
+                        version: String,
+                    ): CommandOutcome {
+                        installStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            val exhaustedViewModel =
+                ZephyrViewModel(repository = stallingRepo, dispatcher = dispatcher, operationStore = stallingOpStore)
+            val exhaustedPolicies = AppPolicyCoordinator(exhaustedViewModel.state, exhaustedSettings, silentNotifications, {}, dispatcher)
+            val exhaustedRuntime =
+                AppRuntime(exhaustedViewModel, exhaustedSettings, MemoryRouteServices().services, exhaustedPolicies, testTimeSource)
+            try {
+                runCurrent()
+                exhaustedViewModel.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
+                runCurrent()
+                exhaustedViewModel.confirmTransaction()
+                runCurrent()
+                installStarted.await()
+
+                exhaustedSettings.update { it.copy(themePreference = ThemePreference.Dark) }
+                runCurrent()
+
+                val output =
+                    captureStderr {
+                        val hookClose = async { exhaustedRuntime.requestCloseForShutdownHook(timeoutMillis = 1L) }
+                        runCurrent()
+                        advanceTimeBy(2L)
+                        runCurrent()
+                        assertIs<SettingsCloseResult.Saved>(hookClose.await())
+                    }
+                assertEquals(4, saveAttempt)
+                assertTrue(output.contains("timed out after 1ms"), output)
+                assertEquals(ThemePreference.Dark, exhaustedSaved.themePreference)
+                assertFalse(exhaustedRuntime.isClosed)
+            } finally {
+                exhaustedRuntime.closeBestEffort()
+                runCurrent()
+            }
+
+            // 3. When operation persistence retry succeeds right as the quiesce budget hits 0ms,
+            //    shutdown succeeds cleanly without forcing a starved 1ms viewModel.shutdownAndJoin(1L) re-run.
+            val manualClock = TestTimeSource()
+            val boundarySettings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load() = AppSettings()
+
+                        override suspend fun save(settings: AppSettings) = Unit
+                    },
+                    dispatcher,
+                )
+            val boundaryInstallStarted = CompletableDeferred<Unit>()
+            var boundarySaveAttempt = 0
+            val boundaryOpStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        boundarySaveAttempt++
+                        when (boundarySaveAttempt) {
+                            3 -> error("interrupt receipt write failed")
+                            4 -> manualClock += 3_000.milliseconds
+                        }
+                    }
+                }
+            val boundaryRepo =
+                object : StartupOnlySdkmanRepository(installed = true) {
+                    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
+                        DiskImpactEstimate(
+                            kind = DiskImpactKind.Unknown,
+                            confidence = EstimateConfidence.Unknown,
+                            explanation = "Test estimate",
+                        )
+
+                    override suspend fun install(
+                        candidate: String,
+                        version: String,
+                    ): CommandOutcome {
+                        boundaryInstallStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            val boundaryViewModel =
+                ZephyrViewModel(repository = boundaryRepo, dispatcher = dispatcher, operationStore = boundaryOpStore)
+            val boundaryPolicies = AppPolicyCoordinator(boundaryViewModel.state, boundarySettings, silentNotifications, {}, dispatcher)
+            val boundaryRuntime =
+                AppRuntime(boundaryViewModel, boundarySettings, MemoryRouteServices().services, boundaryPolicies, manualClock)
+            runCurrent()
+            boundaryViewModel.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            boundaryViewModel.confirmTransaction()
+            runCurrent()
+            boundaryInstallStarted.await()
+
+            assertIs<SettingsCloseResult.Saved>(boundaryRuntime.requestClose(retry = true, settingsTimeoutMillis = 5_000L))
+            assertTrue(boundaryRuntime.isClosed)
+            assertEquals(4, boundarySaveAttempt)
+            assertFalse(boundaryViewModel.hasPendingOperationPersistence())
+        }
+
+    @Test
+    fun concurrentUiCloseAndShutdownHookSerializeWithoutAbortingReceiptOrActivityPersistence() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            var savedSettings = AppSettings()
+            val settings =
+                AppSettingsStore(
+                    object : AppSettingsRepository {
+                        override suspend fun load(): AppSettings = savedSettings
+
+                        override suspend fun save(settings: AppSettings) {
+                            savedSettings = settings
+                        }
+                    },
+                    dispatcher,
+                )
+            val installStarted = CompletableDeferred<Unit>()
+            val interruptReceiptSaveStarted = CompletableDeferred<Unit>()
+            val allowInterruptReceiptSave = CompletableDeferred<Unit>()
+            var receiptPersisted = false
+            var receiptSaveCancelled = false
+            var operationSaveCount = 0
+            val operationStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        operationSaveCount++
+                        if (operationSaveCount == 3) {
+                            interruptReceiptSaveStarted.complete(Unit)
+                            try {
+                                allowInterruptReceiptSave.await()
+                                receiptPersisted = true
+                            } catch (cancelled: CancellationException) {
+                                receiptSaveCancelled = true
+                                throw cancelled
+                            }
+                        }
+                    }
+                }
+            var activityPersisted = false
+            var activitySaveCancelled = false
+            val activitySaveStarted = CompletableDeferred<Unit>()
+            val allowActivitySave = CompletableDeferred<Unit>()
+            val activityStore =
+                object : ActivityStore {
+                    override suspend fun load(): List<ActivityEvent> = emptyList()
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        activitySaveStarted.complete(Unit)
+                        try {
+                            allowActivitySave.await()
+                            activityPersisted = true
+                        } catch (cancelled: CancellationException) {
+                            activitySaveCancelled = true
+                            throw cancelled
+                        }
+                    }
+                }
+            val repository =
+                object : StartupOnlySdkmanRepository(installed = true) {
+                    override suspend fun estimateDiskImpact(transaction: SdkmanTransaction): DiskImpactEstimate =
+                        DiskImpactEstimate(
+                            kind = DiskImpactKind.Unknown,
+                            confidence = EstimateConfidence.Unknown,
+                            explanation = "Test estimate",
+                        )
+
+                    override suspend fun install(
+                        candidate: String,
+                        version: String,
+                    ): CommandOutcome {
+                        installStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            val viewModel =
+                ZephyrViewModel(
+                    repository = repository,
+                    dispatcher = dispatcher,
+                    operationStore = operationStore,
+                    activityStore = activityStore,
+                )
+            val policies = AppPolicyCoordinator(viewModel.state, settings, silentNotifications, {}, dispatcher)
+            val runtime = AppRuntime(viewModel, settings, MemoryRouteServices().services, policies, testTimeSource)
+            try {
+                runCurrent()
+                assertIs<ZephyrUiState.Ready>(viewModel.state.value)
+
+                viewModel.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
+                runCurrent()
+                viewModel.confirmTransaction()
+                runCurrent()
+                installStarted.await()
+
+                settings.update { it.copy(themePreference = ThemePreference.Dark) }
+                runCurrent()
+
+                // Start UI close and wait until interrupt receipt persistence is actively draining.
+                val uiClose = async { runtime.requestClose() }
+                runCurrent()
+                interruptReceiptSaveStarted.await()
+
+                // Launch concurrent process-exit shutdown hook while UI drain is active.
+                val hookClose = async { runtime.requestCloseForShutdownHook(timeoutMillis = 5_000L) }
+                runCurrent()
+                advanceTimeBy(100L)
+                runCurrent()
+
+                assertFalse(hookClose.isCompleted, "Shutdown hook must serialize behind active UI drain")
+                assertFalse(receiptSaveCancelled)
+                assertFalse(activitySaveCancelled)
+
+                allowInterruptReceiptSave.complete(Unit)
+                runCurrent()
+                activitySaveStarted.await()
+                advanceTimeBy(50L)
+                runCurrent()
+
+                assertFalse(activitySaveCancelled, "Shutdown hook must not cancel activity persistence out from under UI drain")
+                assertFalse(hookClose.isCompleted)
+
+                allowActivitySave.complete(Unit)
+                runCurrent()
+
+                assertIs<SettingsCloseResult.Saved>(uiClose.await())
+                assertIs<SettingsCloseResult.Saved>(hookClose.await())
+                assertTrue(receiptPersisted)
+                assertTrue(activityPersisted)
+                assertEquals(ThemePreference.Dark, savedSettings.themePreference)
+                assertTrue(runtime.isClosed)
+            } finally {
+                allowInterruptReceiptSave.complete(Unit)
+                allowActivitySave.complete(Unit)
+                if (!runtime.isClosed) runtime.closeBestEffort()
                 runCurrent()
             }
         }

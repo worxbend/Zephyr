@@ -4,6 +4,7 @@ import com.worxbend.zephyr.domain.ActivityAction
 import com.worxbend.zephyr.domain.ActivityEvent
 import com.worxbend.zephyr.domain.ActivitySeverity
 import com.worxbend.zephyr.storage.AtomicDocumentStore
+import com.worxbend.zephyr.testScratchDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
@@ -31,7 +32,7 @@ class JvmActivityStoreTest {
     @Test
     fun roundTripsAcknowledgementSeverityAndAllowlistedAction() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-activity-store-")
+            val directory = testScratchDirectory("zephyr-activity-store-")
             try {
                 val destination = directory.resolve("activity.ledger")
                 val events =
@@ -58,7 +59,7 @@ class JvmActivityStoreTest {
     @Test
     fun redactsPathsAndBoundsDurableRetention() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-activity-store-")
+            val directory = testScratchDirectory("zephyr-activity-store-")
             try {
                 val destination = directory.resolve("activity.ledger")
                 val secretHome = "/private/example/sdkman"
@@ -92,7 +93,7 @@ class JvmActivityStoreTest {
     @Test
     fun persistedMessagesUseTheSamePathRedactionAsSupportExports() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-activity-redaction-")
+            val directory = testScratchDirectory("zephyr-activity-redaction-")
             try {
                 val destination = directory.resolve("activity.ledger")
                 val store = JvmActivityStore(destination, sensitivePaths = { emptyList() })
@@ -120,7 +121,7 @@ class JvmActivityStoreTest {
     @Test
     fun loadRejectsLeafSymlinksRatherThanReadingExternalHistory() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-activity-link-")
+            val directory = testScratchDirectory("zephyr-activity-link-")
             try {
                 val external = directory.resolve("external")
                 val content = renderActivityLedger(emptyList())
@@ -138,7 +139,7 @@ class JvmActivityStoreTest {
     @Test
     fun loadRejectsOversizedHistoryBeforeParsing() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-activity-size-")
+            val directory = testScratchDirectory("zephyr-activity-size-")
             try {
                 val destination = directory.resolve("activity.ledger")
                 Files.writeString(destination, renderActivityLedger(emptyList()) + "\n".repeat(8 * 1_024 * 1_024))
@@ -152,7 +153,7 @@ class JvmActivityStoreTest {
     @Test
     fun saveRejectsLinkedDirectoryWithoutWritingExternalFiles() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-activity-parent-")
+            val directory = testScratchDirectory("zephyr-activity-parent-")
             try {
                 val external = Files.createDirectory(directory.resolve("external"))
                 val alias = directory.resolve("alias")
@@ -274,7 +275,7 @@ class JvmActivityStoreTest {
     @Test
     fun rejectsMalformedRowsInsteadOfSilentlyDroppingThemAndPreservesOriginalOnSave() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-activity-corrupt-")
+            val directory = testScratchDirectory("zephyr-activity-corrupt-")
             try {
                 val destination = directory.resolve("activity.ledger")
                 val valid =
@@ -296,7 +297,7 @@ class JvmActivityStoreTest {
     @Test
     fun unsupportedAndUnreadableLedgersBlockFreshSaveAndStayPoisoned() =
         runBlocking {
-            val directory = Files.createTempDirectory("zephyr-activity-preserve-")
+            val directory = testScratchDirectory("zephyr-activity-preserve-")
             try {
                 val futurePath = directory.resolve("future.ledger")
                 val futureContent = "ZEPHYR_ACTIVITY_CENTER\t99\n"
@@ -394,6 +395,9 @@ class JvmActivityStoreTest {
         val fallback = Path.of("/home/tester", ".local", "state", "zephyr", "activity-center-v1.ledger")
         assertEquals(fallback, defaultActivityStorePath(xdgStateHome = "relative/state", userHome = "/home/tester"))
         assertEquals(fallback, defaultActivityStorePath(xdgStateHome = "bad\u0000state", userHome = "/home/tester"))
+        assertEquals(fallback, defaultActivityStorePath(xdgStateHome = "/var/tmp/state\nnext", userHome = "/home/tester"))
+        assertEquals(fallback, defaultActivityStorePath(xdgStateHome = "/var/tmp/state\rnext", userHome = "/home/tester"))
+        assertEquals(fallback, defaultActivityStorePath(xdgStateHome = "/var/tmp/state\u007Fnext", userHome = "/home/tester"))
         assertEquals(fallback, defaultActivityStorePath(xdgStateHome = "   ", userHome = "/home/tester"))
         assertEquals(
             Path.of("/var/tmp/xdg-state/zephyr/activity-center-v1.ledger"),

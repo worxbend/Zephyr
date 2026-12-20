@@ -3,12 +3,9 @@ package com.worxbend.zephyr.sdkman
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.storage.AtomicDocumentStore
 import java.io.IOException
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
-import java.nio.file.NoSuchFileException
 import java.nio.file.Path
-import java.nio.file.attribute.BasicFileAttributes
 
 enum class SdkmanPlatform(
     val apiCode: String,
@@ -126,29 +123,16 @@ enum class SdkmanPlatform(
             }
             val platformFile = varDir.resolve("platform")
             return try {
-                val attrs =
-                    try {
-                        Files.readAttributes(platformFile, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                    } catch (_: NoSuchFileException) {
-                        return null
-                    }
-                if (attrs.isSymbolicLink || !attrs.isRegularFile) {
-                    ZephyrLogger.warn("Ignoring unsafe SDKMAN platform file.")
-                    return null
-                }
-                if (attrs.size() <= 0L || attrs.size() > MAX_PLATFORM_FILE_BYTES) {
-                    ZephyrLogger.warn("Ignoring empty or oversized SDKMAN var/platform file.")
-                    return null
-                }
-                val raw = AtomicDocumentStore(platformFile).read() ?: return null
-                val rawBytes = raw.toByteArray(StandardCharsets.UTF_8).size
-                if (rawBytes <= 0 || rawBytes > MAX_PLATFORM_FILE_BYTES) {
-                    ZephyrLogger.warn("Ignoring empty or oversized SDKMAN var/platform file.")
+                val raw =
+                    AtomicDocumentStore(platformFile, maxBytes = MAX_PLATFORM_FILE_BYTES).read()
+                        ?: return null
+                if (raw.isEmpty()) {
+                    ZephyrLogger.warn("Ignoring empty SDKMAN var/platform file.")
                     return null
                 }
                 fromCodeOrNull(raw)
             } catch (exception: IllegalStateException) {
-                ZephyrLogger.warn("Ignoring unsafe SDKMAN var/platform override (${exception.message}).")
+                ZephyrLogger.warn("Ignoring unsafe or oversized SDKMAN var/platform override (${exception.message}).")
                 null
             } catch (exception: IOException) {
                 ZephyrLogger.warn("Unable to read SDKMAN var/platform override.", exception)
@@ -156,6 +140,6 @@ enum class SdkmanPlatform(
             }
         }
 
-        private const val MAX_PLATFORM_FILE_BYTES = 128L
+        internal const val MAX_PLATFORM_FILE_BYTES = 128L
     }
 }

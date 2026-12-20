@@ -19,6 +19,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +42,7 @@ import com.worxbend.zephyr.PageTitle
 import com.worxbend.zephyr.SearchField
 import com.worxbend.zephyr.TerminalLaunchButton
 import com.worxbend.zephyr.VersionTerminalLaunchController
+import com.worxbend.zephyr.VersionTerminalLaunchState
 import com.worxbend.zephyr.ZephyrDestructiveButton
 import com.worxbend.zephyr.ZephyrLazyScrollPane
 import com.worxbend.zephyr.ZephyrPanel
@@ -82,6 +84,7 @@ internal fun CandidateDetailScreen(
             candidate?.let { trustedCleanupVersions(state, it).toSet() }.orEmpty()
         }
     val terminalLaunchController = rememberVersionTerminalLaunchController(key = candidateName)
+    val terminalLaunchState by terminalLaunchController.state.collectAsState()
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         PageTitle(
             candidate?.displayName ?: displayNameFor(candidateName),
@@ -140,6 +143,7 @@ internal fun CandidateDetailScreen(
                     onClean = onClean,
                     onUninstall = onUninstall,
                     cleanupVersions = cleanupVersions,
+                    terminalLaunchState = terminalLaunchState,
                     terminalLaunchController = terminalLaunchController,
                 )
             }
@@ -153,6 +157,7 @@ internal fun CandidateDetailScreen(
                     onClean = onClean,
                     onUninstall = onUninstall,
                     cleanupVersions = cleanupVersions,
+                    terminalLaunchState = terminalLaunchState,
                     terminalLaunchController = terminalLaunchController,
                 )
             }
@@ -169,6 +174,7 @@ private fun JdkDetailVersions(
     onClean: (String, List<String>) -> Unit,
     onUninstall: (String, String) -> Unit,
     cleanupVersions: Set<String>,
+    terminalLaunchState: VersionTerminalLaunchState,
     terminalLaunchController: VersionTerminalLaunchController,
 ) {
     // Keyed so that navigating directly to another candidate starts from a clean search and grouping.
@@ -221,8 +227,8 @@ private fun JdkDetailVersions(
                     cleanupEligible = java.identifier in cleanupVersions,
                     onClean = onClean,
                     onUninstall = onUninstall,
-                    terminalLaunching = terminalLaunchController.isLaunching(candidate.name, java.identifier),
-                    terminalResult = terminalLaunchController.resultFor(candidate.name, java.identifier),
+                    terminalLaunching = terminalLaunchState.isLaunching(candidate.name, java.identifier),
+                    terminalResult = terminalLaunchState.resultFor(candidate.name, java.identifier),
                     onOpenTerminal = { terminalLaunchController.launch(sdkmanHome, candidate.name, java.identifier) },
                 )
             }
@@ -239,6 +245,7 @@ private fun VersionList(
     onClean: (String, List<String>) -> Unit,
     onUninstall: (String, String) -> Unit,
     cleanupVersions: Set<String>,
+    terminalLaunchState: VersionTerminalLaunchState,
     terminalLaunchController: VersionTerminalLaunchController,
 ) {
     var query by remember(candidate.name) { mutableStateOf("") }
@@ -278,8 +285,8 @@ private fun VersionList(
                 onClean = onClean,
                 onUninstall = onUninstall,
                 cleanupEligible = version.version in cleanupVersions,
-                terminalLaunching = terminalLaunchController.isLaunching(candidate.name, version.version),
-                terminalResult = terminalLaunchController.resultFor(candidate.name, version.version),
+                terminalLaunching = terminalLaunchState.isLaunching(candidate.name, version.version),
+                terminalResult = terminalLaunchState.resultFor(candidate.name, version.version),
                 onOpenTerminal = { terminalLaunchController.launch(sdkmanHome, candidate.name, version.version) },
             )
         }
@@ -322,25 +329,12 @@ internal fun VersionRow(
     onClean: (String, List<String>) -> Unit,
     onUninstall: (String, String) -> Unit,
     cleanupEligible: Boolean,
-    terminalLaunching: Boolean = false,
-    terminalResult: TerminalLaunchResult? = null,
-    onOpenTerminal: (() -> Unit)? = null,
+    terminalLaunching: Boolean,
+    terminalResult: TerminalLaunchResult?,
+    onOpenTerminal: () -> Unit,
 ) {
     var updateMenuOpen by remember { mutableStateOf(false) }
     val clipboard = LocalAppServices.current.clipboardService
-    val fallbackController = if (onOpenTerminal == null) rememberVersionTerminalLaunchController(key = candidateName) else null
-    val effectiveLaunching =
-        terminalLaunching || fallbackController?.isLaunching(candidateName, version.version) == true
-    val effectiveResult =
-        terminalResult ?: fallbackController?.resultFor(candidateName, version.version)
-    val openTerminal: () -> Unit =
-        remember(onOpenTerminal, fallbackController, sdkmanHome, candidateName, version.version) {
-            onOpenTerminal
-                ?: fallbackController?.let { controller ->
-                    { controller.launch(sdkmanHome, candidateName, version.version) }
-                }
-                ?: {}
-        }
     val policy =
         remember(version, updateTargets, sdkmanHome, isProtected, cleanupEligible) {
             versionActionPolicy(version, updateTargets, sdkmanHome, isProtected, cleanupEligible)
@@ -350,13 +344,13 @@ internal fun VersionRow(
             candidateName,
             version.version,
             policy,
-            effectiveLaunching,
+            terminalLaunching,
             isProtected,
             clipboard,
             actions,
             onClean,
             onUninstall,
-            openTerminal,
+            onOpenTerminal,
         ) {
             buildList {
                 add(ContextAction("Copy version") { clipboard.copy(version.version) })
@@ -381,8 +375,8 @@ internal fun VersionRow(
                     add(
                         ContextAction(
                             label = "Open activated terminal",
-                            enabled = policy.terminalEnabled && !effectiveLaunching,
-                            onClick = openTerminal,
+                            enabled = policy.terminalEnabled && !terminalLaunching,
+                            onClick = onOpenTerminal,
                         ),
                     )
                 }
@@ -425,7 +419,7 @@ internal fun VersionRow(
                             }
                             if (isProtected) Badge("Protected", BadgeTone.Primary)
                         }
-                        effectiveResult?.let { result ->
+                        terminalResult?.let { result ->
                             InlineFeedbackText(
                                 message = result.message,
                                 isError = !result.launched,
@@ -437,9 +431,9 @@ internal fun VersionRow(
                 CopyTextButton(version.version, "Copy version")
                 if (policy.canOpenTerminal) {
                     TerminalLaunchButton(
-                        launching = effectiveLaunching,
-                        enabled = policy.terminalEnabled && !effectiveLaunching,
-                        onClick = openTerminal,
+                        launching = terminalLaunching,
+                        enabled = policy.terminalEnabled && !terminalLaunching,
+                        onClick = onOpenTerminal,
                     )
                 }
                 if (policy.canInstall) {

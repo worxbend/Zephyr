@@ -1,5 +1,17 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.domain.ActivityEvent
+import com.worxbend.zephyr.domain.ActivitySeverity
+import com.worxbend.zephyr.domain.ConnectivityState
+import com.worxbend.zephyr.domain.ConnectivityStatus
+import com.worxbend.zephyr.domain.DiagnosticsSnapshot
+import com.worxbend.zephyr.domain.IntegrityCheck
+import com.worxbend.zephyr.domain.IntegrityCheckId
+import com.worxbend.zephyr.domain.IntegrityStatus
+import com.worxbend.zephyr.domain.OperationJournalEntry
+import com.worxbend.zephyr.domain.OperationStatus
+import com.worxbend.zephyr.domain.SdkmanStatus
+import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.logging.createLogRedactor
 import com.worxbend.zephyr.logging.currentLogRedactor
 import com.worxbend.zephyr.logging.emitLog
@@ -265,6 +277,121 @@ class JvmExportRedactionTest {
                 createOperationStore(resolver)
                 createActivityStore(resolver)
                 Unit
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+
+    @Test
+    fun repositoryFactoryNormalizesPinnedHomeAndRedactsInjectedResolverCustomPathInExportsAndStores() =
+        runBlocking {
+            val directory = operationTestDirectory("zephyr-factory-norm-redaction-")
+            try {
+                val sdkmanHome = Files.createDirectories(directory.resolve("sdkman"))
+                Files.createDirectories(sdkmanHome.resolve("bin"))
+                Files.writeString(sdkmanHome.resolve("bin/sdkman-init.sh"), "# fixture")
+                Files.createDirectories(sdkmanHome.resolve("candidates"))
+
+                val unnormalizedHome = directory.resolve("nested").resolve("..").resolve("sdkman")
+                val repo =
+                    createSdkmanRepository(
+                        proxyEnvironmentProvider = ProxyEnvironmentProvider { emptyMap() },
+                        sdkmanHomePathResolver = SdkmanHomePathResolver { unnormalizedHome },
+                    )
+                val status = repo.detect()
+                assertTrue(status.isInstalled)
+                assertEquals(sdkmanHome.toAbsolutePath().normalize().toString(), status.home)
+
+                // Use a non-slash-prefixed custom home token so redaction proves the injected resolver's path is wired.
+                val customHomeToken = "custom-resolver-sdkman-home"
+                val customResolver = SdkmanHomePathResolver { Path.of(customHomeToken) }
+                val messageWithCustomPath = "Failure in $customHomeToken/candidates/java/21-tem"
+                assertEquals(messageWithCustomPath, SensitiveTextRedactor(emptyList()).redact(messageWithCustomPath))
+
+                // Public 1-arg factory overloads construct cleanly with the injected resolver.
+                createOperationJournalExporter(customResolver)
+                createDiagnosticsExporter(customResolver)
+                createOperationStore(customResolver)
+                createActivityStore(customResolver)
+
+                val exportDir = Files.createDirectory(directory.resolve("exports"))
+                val journalEntry =
+                    OperationJournalEntry(
+                        id = 1L,
+                        transaction = SdkmanTransaction.Install("java", "21-tem"),
+                        startedAtEpochMillis = 1_000L,
+                        completedAtEpochMillis = 2_000L,
+                        status = OperationStatus.Failed,
+                        outcome = messageWithCustomPath,
+                    )
+
+                val journalExporter = createOperationJournalExporter(customResolver, outputDirectory = { exportDir })
+                val journalExport = journalExporter.export(listOf(journalEntry))
+                val journalCsv = Files.readString(Path.of(journalExport.path), StandardCharsets.UTF_8)
+                assertFalse(journalCsv.contains(customHomeToken), journalCsv)
+                assertTrue(journalCsv.contains("<redacted-path>"), journalCsv)
+
+                val diagnosticsExporter = createDiagnosticsExporter(customResolver, outputDirectory = { exportDir })
+                val snapshot =
+                    DiagnosticsSnapshot(
+                        generatedAtEpochMillis = 2_000L,
+                        sdkmanStatus = SdkmanStatus(isInstalled = true, home = null, cliVersion = "5.20.0"),
+                        connectivityStatus = ConnectivityStatus(ConnectivityState.Unknown),
+                        installedCandidates = 1,
+                        installedVersions = 1,
+                        localOnlyVersions = 0,
+                        protectedVersions = 0,
+                        integrityChecks =
+                            listOf(
+                                IntegrityCheck(
+                                    id = IntegrityCheckId.CandidatesDirectory,
+                                    title = "Home check",
+                                    status = IntegrityStatus.Warning,
+                                    detail = messageWithCustomPath,
+                                ),
+                            ),
+                        journal = listOf(journalEntry),
+                    )
+                val diagnosticsExport = diagnosticsExporter.export(snapshot)
+                val diagnosticsText = Files.readString(Path.of(diagnosticsExport.path), StandardCharsets.UTF_8)
+                assertFalse(diagnosticsText.contains(customHomeToken), diagnosticsText)
+                assertTrue(diagnosticsText.contains("<redacted-path>"), diagnosticsText)
+
+                val operationLedgerPath = directory.resolve("ops.ledger")
+                val operationStore = createOperationStore(customResolver, destination = operationLedgerPath)
+                operationStore.save(listOf(journalEntry))
+                val persistedOps = Files.readString(operationLedgerPath, StandardCharsets.UTF_8)
+                assertFalse(persistedOps.contains(customHomeToken), persistedOps)
+                assertTrue(
+                    operationStore
+                        .load()
+                        .single()
+                        .outcome
+                        .orEmpty()
+                        .contains("<redacted-path>"),
+                )
+
+                val activityLedgerPath = directory.resolve("activity.ledger")
+                val activityStore = createActivityStore(customResolver, destination = activityLedgerPath)
+                activityStore.save(
+                    listOf(
+                        ActivityEvent(
+                            id = 1L,
+                            timestampEpochMillis = 1_000L,
+                            severity = ActivitySeverity.Error,
+                            message = messageWithCustomPath,
+                        ),
+                    ),
+                )
+                val persistedActivity = Files.readString(activityLedgerPath, StandardCharsets.UTF_8)
+                assertFalse(persistedActivity.contains(customHomeToken), persistedActivity)
+                assertTrue(
+                    activityStore
+                        .load()
+                        .single()
+                        .message
+                        .contains("<redacted-path>"),
+                )
             } finally {
                 directory.toFile().deleteRecursively()
             }

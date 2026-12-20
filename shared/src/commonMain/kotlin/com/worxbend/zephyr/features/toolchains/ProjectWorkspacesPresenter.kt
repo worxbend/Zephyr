@@ -53,10 +53,21 @@ class ProjectWorkspacesPresenter(
         if (!scope.isActive) return
         val request = refreshSlot.nextGeneration()
         val activeKeys = references.mapTo(hashSetOf(), ProjectWorkspaceReference::sdkmanRcPath)
+        val currentPin = pendingPin.value
         // The pin's own settings change: its document was read moments ago, so do not read it again.
-        val reusedPin = pendingPin.value?.takeIf { it.landedIn(references, activeKeys) }
+        val reusedPin = currentPin?.takeIf { it.landedIn(references, activeKeys) }
+        if (reusedPin != null) {
+            pendingPin.compareAndSet(reusedPin, null)
+        }
+        val entryCarriedPin =
+            if (reusedPin == null) {
+                currentPin?.takeIf { it.supersedes(request, references, activeKeys) }
+            } else {
+                null
+            }
+        val effectiveEntryKeys = entryCarriedPin?.let { activeKeys + it.key } ?: activeKeys
         activeWorkspaces.update { current ->
-            if (request >= current.generation) ActiveWorkspaces(request, activeKeys, references) else current
+            if (request >= current.generation) ActiveWorkspaces(request, effectiveEntryKeys, references) else current
         }
         mutableState.update { current ->
             if (refreshSlot.isCurrent(request)) current.copy(loading = true) else current
@@ -85,6 +96,7 @@ class ProjectWorkspacesPresenter(
                 currentCoroutineContext().ensureActive()
                 val pin = pendingPin.value
                 val carriedPin = pin?.takeIf { it.supersedes(request, references, activeKeys) }
+                val retainedKeys = carriedPin?.let { activeKeys + it.key } ?: activeKeys
                 var published = false
                 mutableState.update { current ->
                     published = refreshSlot.isCurrent(request)
@@ -93,11 +105,11 @@ class ProjectWorkspacesPresenter(
                     } else {
                         val retainedMessages =
                             current.launchMessages.filterKeys { key ->
-                                key == PIN_WORKSPACE_MESSAGE_KEY || key in activeKeys
+                                key == PIN_WORKSPACE_MESSAGE_KEY || key in retainedKeys
                             }
                         val retainedFailures =
                             current.failedLaunchKeys.filterTo(linkedSetOf()) { key ->
-                                key == PIN_WORKSPACE_MESSAGE_KEY || key in activeKeys
+                                key == PIN_WORKSPACE_MESSAGE_KEY || key in retainedKeys
                             }
                         current.copy(
                             documents = carriedPin?.let { documents + (it.key to it.document) } ?: documents.toMap(),
@@ -105,6 +117,15 @@ class ProjectWorkspacesPresenter(
                             launchMessages = retainedMessages,
                             failedLaunchKeys = retainedFailures,
                         )
+                    }
+                }
+                if (published && carriedPin != null) {
+                    activeWorkspaces.update { current ->
+                        if (current.generation == request) {
+                            current.copy(keys = current.keys?.let { it + carriedPin.key } ?: retainedKeys)
+                        } else {
+                            current
+                        }
                     }
                 }
                 // Settings have caught up with (or moved past) the pin, so later refreshes read from disk.
@@ -182,6 +203,22 @@ class ProjectWorkspacesPresenter(
                 errors = it.errors - key,
                 launchMessages = it.launchMessages - PIN_WORKSPACE_MESSAGE_KEY,
                 failedLaunchKeys = it.failedLaunchKeys - PIN_WORKSPACE_MESSAGE_KEY,
+            )
+        }
+    }
+
+    fun remove(
+        sdkmanRcPath: String,
+        onSettingsChange: ((AppSettings) -> AppSettings) -> Unit,
+    ) {
+        if (!scope.isActive || mutableState.value.pinning) return
+        pendingPin.update { current -> if (current?.key == sdkmanRcPath) null else current }
+        onSettingsChange {
+            it.copy(
+                projectWorkspaces =
+                    it.projectWorkspaces.filterNot { workspace ->
+                        workspace.sdkmanRcPath == sdkmanRcPath
+                    },
             )
         }
     }

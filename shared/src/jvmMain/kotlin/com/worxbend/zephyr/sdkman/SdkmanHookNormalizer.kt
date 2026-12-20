@@ -2,6 +2,7 @@ package com.worxbend.zephyr.sdkman
 
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermission
@@ -32,47 +33,60 @@ internal object SdkmanHookNormalizer {
         version: String,
         platform: SdkmanPlatform,
         extractedRoot: Path,
-    ): Path {
-        val canonicalRoot =
-            try {
-                extractedRoot.toRealPath()
-            } catch (exception: IOException) {
-                throw SdkmanArchiveException(
-                    "Unable to canonicalize extraction root for $candidate $version.",
-                    exception,
-                )
+    ): Path =
+        try {
+            val canonicalRoot =
+                try {
+                    extractedRoot.toRealPath()
+                } catch (exception: IOException) {
+                    throw SdkmanArchiveException(
+                        "Unable to canonicalize extraction root for $candidate $version.",
+                        exception,
+                    )
+                }
+            if (!Files.isDirectory(canonicalRoot)) {
+                throw SdkmanArchiveException("Extraction root for $candidate $version is not a directory.")
             }
-        if (!Files.isDirectory(canonicalRoot)) {
-            throw SdkmanArchiveException("Extraction root for $candidate $version is not a directory.")
-        }
-        val topEntries = listEntries(canonicalRoot)
-        if (topEntries.isEmpty()) {
-            throw SdkmanArchiveException("Extracted archive for $candidate $version is empty.")
-        }
-
-        val unwrapped =
-            if (candidate == "jmc") {
-                unwrapJmcTopDirectory(canonicalRoot, topEntries, version, platform)
-            } else {
-                unwrapSingleTopDirectory(canonicalRoot, topEntries)
-            }
-        val normalized =
-            when {
-                candidate == "java" && platform.isMacOs -> normalizeMacOsJdkBundle(canonicalRoot, unwrapped)
-                candidate == "jmc" -> normalizeJmcLayout(canonicalRoot, unwrapped, version, platform)
-                else -> unwrapped
+            val topEntries = listEntries(canonicalRoot)
+            if (topEntries.isEmpty()) {
+                throw SdkmanArchiveException("Extracted archive for $candidate $version is empty.")
             }
 
-        val verified = verifyContainedNoSymlinkPath(canonicalRoot, normalized)
-        if (!Files.isDirectory(verified, LinkOption.NOFOLLOW_LINKS)) {
-            throw SdkmanArchiveException("Normalized candidate root is not a directory for $candidate $version.")
+            val unwrapped =
+                if (candidate == "jmc") {
+                    unwrapJmcTopDirectory(canonicalRoot, topEntries, version, platform)
+                } else {
+                    unwrapSingleTopDirectory(canonicalRoot, topEntries)
+                }
+            val normalized =
+                when {
+                    candidate == "java" && platform.isMacOs -> normalizeMacOsJdkBundle(canonicalRoot, unwrapped)
+                    candidate == "jmc" -> normalizeJmcLayout(canonicalRoot, unwrapped, version, platform)
+                    else -> unwrapped
+                }
+
+            val verified = verifyContainedNoSymlinkPath(canonicalRoot, normalized)
+            if (!Files.isDirectory(verified, LinkOption.NOFOLLOW_LINKS)) {
+                throw SdkmanArchiveException("Normalized candidate root is not a directory for $candidate $version.")
+            }
+            if (listEntries(verified).isEmpty()) {
+                throw SdkmanArchiveException("Normalized candidate directory for $candidate $version is empty.")
+            }
+            verifySymlinkTreeContained(verified)
+            verified
+        } catch (exception: SdkmanArchiveException) {
+            throw exception
+        } catch (exception: InvalidPathException) {
+            throw SdkmanArchiveException(
+                "Invalid path while normalizing $candidate $version: ${exception.message ?: "invalid path"}",
+                exception,
+            )
+        } catch (exception: IOException) {
+            throw SdkmanArchiveException(
+                "Filesystem I/O error while normalizing $candidate $version: ${exception.message ?: "I/O error"}",
+                exception,
+            )
         }
-        if (listEntries(verified).isEmpty()) {
-            throw SdkmanArchiveException("Normalized candidate directory for $candidate $version is empty.")
-        }
-        verifySymlinkTreeContained(verified)
-        return verified
-    }
 
     private fun meaningfulTopEntries(topEntries: List<Path>): List<Path> =
         topEntries.filterNot { entry ->
@@ -200,12 +214,31 @@ internal object SdkmanHookNormalizer {
                 throw SdkmanArchiveException("JMC archive contains a non-directory entry at 'bin'.")
             }
         } else {
-            Files.createDirectory(binDir)
+            try {
+                Files.createDirectory(binDir)
+            } catch (exception: IOException) {
+                throw SdkmanArchiveException(
+                    "Unable to create JMC bin directory for $version: ${exception.message ?: "I/O error"}",
+                    exception,
+                )
+            }
         }
         val jmcLink = binDir.resolve("jmc")
         if (!Files.exists(jmcLink, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(jmcLink)) {
-            val relativeTarget = Path.of("..").resolve(executableRelativePath)
-            Files.createSymbolicLink(jmcLink, relativeTarget)
+            try {
+                val relativeTarget = Path.of("..").resolve(executableRelativePath)
+                Files.createSymbolicLink(jmcLink, relativeTarget)
+            } catch (exception: InvalidPathException) {
+                throw SdkmanArchiveException(
+                    "Invalid JMC executable symlink target '$executableRelativePath' for $version: ${exception.message ?: "invalid path"}",
+                    exception,
+                )
+            } catch (exception: IOException) {
+                throw SdkmanArchiveException(
+                    "Unable to create JMC executable symlink for $version: ${exception.message ?: "I/O error"}",
+                    exception,
+                )
+            }
         }
         return verifiedCandidateRoot
     }
@@ -268,7 +301,14 @@ internal object SdkmanHookNormalizer {
     }
 
     private fun listEntries(directory: Path): List<Path> =
-        Files.list(directory).use { stream ->
-            stream.toList().sortedBy { it.fileName?.toString().orEmpty() }
+        try {
+            Files.list(directory).use { stream ->
+                stream.toList().sortedBy { it.fileName?.toString().orEmpty() }
+            }
+        } catch (exception: IOException) {
+            throw SdkmanArchiveException(
+                "Unable to inspect extracted directory '$directory': ${exception.message ?: "I/O error"}",
+                exception,
+            )
         }
 }

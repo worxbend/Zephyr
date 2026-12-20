@@ -201,14 +201,7 @@ internal fun ProjectWorkspacesScreen(
                                 // A removal while the chooser is open would race the pin's own settings change.
                                 enabled = !pinning,
                                 onClick = {
-                                    onSettingsChange {
-                                        it.copy(
-                                            projectWorkspaces =
-                                                it.projectWorkspaces.filterNot { workspace ->
-                                                    workspace.sdkmanRcPath == reference.sdkmanRcPath
-                                                },
-                                        )
-                                    }
+                                    presenter.remove(reference.sdkmanRcPath, onSettingsChange)
                                 },
                             )
                         }

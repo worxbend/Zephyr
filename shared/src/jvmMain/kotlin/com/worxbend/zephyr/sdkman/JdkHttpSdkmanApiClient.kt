@@ -6,6 +6,7 @@ import com.worxbend.zephyr.domain.ConnectivityOutcome
 import com.worxbend.zephyr.domain.ConnectivityRouteKind
 import com.worxbend.zephyr.domain.boundedConnectivityLatencyMillis
 import com.worxbend.zephyr.domain.containsControlCharacters
+import com.worxbend.zephyr.domain.isControlCharacter
 import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
@@ -111,7 +112,17 @@ class JdkHttpSdkmanApiClient internal constructor(
                         } else {
                             ConnectivityRouteKind.Direct
                         }
-                    val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
+                    val response =
+                        executeTextRequest(
+                            initialUri = uri,
+                            config = config,
+                            timeout = timeout,
+                            resolvedProxy = resolvedProxy,
+                            followRedirects = true,
+                            onHopRoute = { usingProxy ->
+                                route = if (usingProxy) ConnectivityRouteKind.Proxy else ConnectivityRouteKind.Direct
+                            },
+                        )
                     classifyHealthResponse(response)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -214,6 +225,13 @@ class JdkHttpSdkmanApiClient internal constructor(
             val resolvedProxy = resolveConfiguredProxy()
             val response = executeTextRequest(uri, config, timeout, resolvedProxy, followRedirects = true)
             ensureSuccessText(response, "validate $candidate $version")
+            if (isHtmlResponse(response)) {
+                throw SdkmanApiException(
+                    "SDKMAN candidates/validate returned an unexpected HTML response.",
+                    response.statusCode,
+                    cause = ServiceRejectionCause(ServiceRejectionCause.Reason.CaptivePortal, "Unexpected HTML validation response."),
+                )
+            }
             when (response.body.trim().lowercase()) {
                 "valid" -> true
                 "invalid" -> false
@@ -314,61 +332,67 @@ class JdkHttpSdkmanApiClient internal constructor(
                                 .header("User-Agent", userAgent)
                                 .header("Accept", "*/*")
                                 .build()
-                        val response = sendRequest(client, request, HttpResponse.BodyHandlers.discarding(), operation, usingProxy)
-                        val status = response.statusCode()
-                        if (canRetry && status in RETRYABLE_HTTP_STATUS_CODES) {
-                            throw RetryableRequestFailure(
-                                SdkmanApiException(
-                                    "SDKMAN broker returned transient HTTP $status for $candidate $version.",
-                                    statusCode = status,
-                                ),
-                            )
-                        }
-                        if (status !in REDIRECT_STATUS_CODES) {
-                            throw SdkmanApiException(
-                                "SDKMAN broker did not return a download redirect for $candidate $version (HTTP $status).",
-                                statusCode = status,
-                            )
-                        }
-                        val rawLocation =
-                            response
-                                .headers()
-                                .firstValue("Location")
-                                .orElse(null)
-                                ?.trim()
-                                ?.takeIf(String::isNotEmpty)
-                                ?: throw SdkmanApiException(
-                                    "SDKMAN broker redirect for $candidate $version is missing a Location header.",
+                        val response = sendRequest(client, request, HttpResponse.BodyHandlers.ofInputStream(), operation, usingProxy)
+                        val responseBody: InputStream? = response.body()
+                        try {
+                            val status = response.statusCode()
+                            if (canRetry && status in RETRYABLE_HTTP_STATUS_CODES) {
+                                throw RetryableRequestFailure(
+                                    SdkmanApiException(
+                                        "SDKMAN broker returned transient HTTP $status for $candidate $version.",
+                                        statusCode = status,
+                                    ),
+                                )
+                            }
+                            if (status !in REDIRECT_STATUS_CODES) {
+                                throw SdkmanApiException(
+                                    "SDKMAN broker did not return a download redirect for $candidate $version (HTTP $status).",
                                     statusCode = status,
                                 )
-                        val resolvedTarget =
-                            resolveRedirectUri(
-                                baseUri = brokerUri,
-                                rawLocation = rawLocation,
-                                statusCode = status,
-                                context = "resolving broker download for $candidate $version",
-                            )
-                        validateTargetUri(resolvedTarget, redirectStatusCode = status)
+                            }
+                            val rawLocation =
+                                response
+                                    .headers()
+                                    .firstValue("Location")
+                                    .orElse(null)
+                                    ?.trim()
+                                    ?.takeIf(String::isNotEmpty)
+                                    ?: throw SdkmanApiException(
+                                        "SDKMAN broker redirect for $candidate $version is missing a Location header.",
+                                        statusCode = status,
+                                    )
+                            val resolvedTarget =
+                                resolveRedirectUri(
+                                    baseUri = brokerUri,
+                                    rawLocation = rawLocation,
+                                    statusCode = status,
+                                    context = "resolving broker download for $candidate $version",
+                                )
+                            validateTargetUri(resolvedTarget, redirectStatusCode = status)
 
-                        val headersMap = response.headers().map()
-                        val rawSdkmanHeaders = extractSdkmanHeaders(headersMap)
-                        val archiveTypeHeader = response.headers().firstValue("X-Sdkman-ArchiveType").orElse(null)
-                        val contentDisposition = response.headers().firstValue("Content-Disposition").orElse(null)
-                        val archiveType =
-                            SdkmanArchiveType.fromHeaderOrUrl(
-                                headerValue = archiveTypeHeader,
-                                url = sanitizeUri(resolvedTarget),
-                                contentDisposition = contentDisposition,
+                            val headersMap = response.headers().map()
+                            val rawSdkmanHeaders = extractSdkmanHeaders(headersMap)
+                            val archiveTypeHeaders = response.headers().allValues("X-Sdkman-ArchiveType")
+                            val contentDisposition = response.headers().firstValue("Content-Disposition").orElse(null)
+                            val (archiveType, hasExplicitArchiveTypeHeader) =
+                                resolveBrokerArchiveType(
+                                    headerValues = archiveTypeHeaders,
+                                    resolvedTargetUrl = sanitizeUri(resolvedTarget),
+                                    contentDisposition = contentDisposition,
+                                )
+                            BrokerDownloadSpec(
+                                candidate = candidate,
+                                version = version,
+                                platform = platform,
+                                downloadUrl = resolvedTarget.toString(),
+                                archiveType = archiveType,
+                                checksums = SdkmanChecksumVerifier.extractChecksumHeaders(headersMap),
+                                rawSdkmanHeaders = rawSdkmanHeaders,
+                                hasExplicitArchiveTypeHeader = hasExplicitArchiveTypeHeader,
                             )
-                        BrokerDownloadSpec(
-                            candidate = candidate,
-                            version = version,
-                            platform = platform,
-                            downloadUrl = resolvedTarget.toString(),
-                            archiveType = archiveType,
-                            checksums = SdkmanChecksumVerifier.extractChecksumHeaders(headersMap),
-                            rawSdkmanHeaders = rawSdkmanHeaders,
-                        )
+                        } finally {
+                            responseBody.closeQuietly()
+                        }
                     }
                 }
             }
@@ -402,141 +426,95 @@ class JdkHttpSdkmanApiClient internal constructor(
                         }
                     },
                 ) { attemptDeadline, canRetry ->
-                    withRequestDeadline(attemptDeadline, operation) {
-                        val attemptStart = TimeSource.Monotonic.markNow()
-                        var currentUri = initialUri
-                        var hops = 0
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            validateTargetUri(currentUri)
-                            val usingProxy = resolvedProxy != null && !resolvedProxy.bypasses(currentUri.host.orEmpty())
-                            val hopTimeout = remainingHopTimeout(attemptStart, attemptDeadline, operation)
-                            val request =
-                                HttpRequest
-                                    .newBuilder(currentUri)
-                                    .GET()
-                                    .timeout(hopTimeout.toJavaDuration())
-                                    .header("User-Agent", userAgent)
-                                    .header("Accept", "*/*")
-                                    .build()
-                            val response =
-                                sendRequest(
-                                    client = client,
-                                    request = request,
-                                    bodyHandler = HttpResponse.BodyHandlers.ofInputStream(),
-                                    operation = operation,
-                                    usingProxy = usingProxy,
+                    executeStreamingGetWithRedirects(
+                        client = client,
+                        initialUri = initialUri,
+                        attemptDeadline = attemptDeadline,
+                        resolvedProxy = resolvedProxy,
+                        acceptHeader = "*/*",
+                        followRedirects = true,
+                        redirectContext = "downloading ${spec.candidate} ${spec.version}",
+                        deadlineOperation = operation,
+                        hopOperation = { operation },
+                    ) { hop ->
+                        val status = hop.response.statusCode()
+                        if (status !in HTTP_OK_RANGE) {
+                            val error =
+                                SdkmanApiException(
+                                    "Artifact download failed for ${spec.candidate} ${spec.version} (HTTP $status).",
+                                    statusCode = status,
                                 )
-                            val responseBody: InputStream? = response.body()
-                            var bodyHandled = false
-                            try {
-                                val status = response.statusCode()
-                                if (status in REDIRECT_STATUS_CODES) {
-                                    responseBody.closeQuietly()
-                                    bodyHandled = true
-                                    hops += 1
-                                    if (hops > MAX_REDIRECT_HOPS) {
-                                        throw SdkmanApiException(
-                                            "Too many redirects while downloading ${spec.candidate} ${spec.version}.",
-                                            statusCode = status,
-                                        )
-                                    }
-                                    val nextLocation =
-                                        response
-                                            .headers()
-                                            .firstValue("Location")
-                                            .orElse(null)
-                                            ?.trim()
-                                            ?.takeIf(String::isNotEmpty)
-                                            ?: throw SdkmanApiException(
-                                                "Redirect response missing Location header while downloading " +
-                                                    "${spec.candidate} ${spec.version}.",
-                                                statusCode = status,
-                                            )
-                                    currentUri =
-                                        resolveRedirectUri(
-                                            baseUri = currentUri,
-                                            rawLocation = nextLocation,
-                                            statusCode = status,
-                                            context = "downloading ${spec.candidate} ${spec.version}",
-                                        )
-                                    validateTargetUri(currentUri, redirectStatusCode = status)
-                                    continue
+                            if (canRetry && status in RETRYABLE_HTTP_STATUS_CODES) {
+                                throw RetryableRequestFailure(error)
+                            }
+                            throw error
+                        }
+                        val advertisedLength =
+                            hop.response
+                                .headers()
+                                .firstValueAsLong("Content-Length")
+                                .orElse(-1L)
+                        if (advertisedLength > maxBytes) {
+                            throw SdkmanApiException(
+                                "Artifact for ${spec.candidate} ${spec.version} exceeds maximum allowed " +
+                                    "download size ($maxBytes bytes).",
+                                statusCode = status,
+                                cause =
+                                    ServiceRejectionCause(
+                                        ServiceRejectionCause.Reason.OversizedResponse,
+                                        "Advertised artifact size exceeded limit.",
+                                    ),
+                            )
+                        }
+                        val contentDisposition =
+                            hop.response
+                                .headers()
+                                .firstValue("Content-Disposition")
+                                .orElse(null)
+                        val safeFinalUrl = sanitizeUri(hop.uri)
+                        val explicitBrokerArchiveHeader =
+                            spec.rawSdkmanHeaders.entries
+                                .firstOrNull { it.key.equals("X-Sdkman-ArchiveType", ignoreCase = true) }
+                                ?.value
+                        val resolvedType =
+                            when {
+                                spec.archiveType != SdkmanArchiveType.Unknown -> {
+                                    spec.archiveType
                                 }
-                                if (status !in HTTP_OK_RANGE) {
-                                    responseBody.closeQuietly()
-                                    bodyHandled = true
-                                    val error =
-                                        SdkmanApiException(
-                                            "Artifact download failed for ${spec.candidate} ${spec.version} (HTTP $status).",
-                                            statusCode = status,
-                                        )
-                                    if (canRetry && status in RETRYABLE_HTTP_STATUS_CODES) {
-                                        throw RetryableRequestFailure(error)
-                                    }
-                                    throw error
+
+                                spec.hasExplicitArchiveTypeHeader -> {
+                                    SdkmanArchiveType.Unknown
                                 }
-                                val advertisedLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L)
-                                if (advertisedLength > maxBytes) {
-                                    responseBody.closeQuietly()
-                                    bodyHandled = true
-                                    throw SdkmanApiException(
-                                        "Artifact for ${spec.candidate} ${spec.version} exceeds maximum allowed " +
-                                            "download size ($maxBytes bytes).",
-                                        statusCode = status,
-                                        cause =
-                                            ServiceRejectionCause(
-                                                ServiceRejectionCause.Reason.OversizedResponse,
-                                                "Advertised artifact size exceeded limit.",
-                                            ),
+
+                                else -> {
+                                    SdkmanArchiveType.fromHeaderOrUrl(
+                                        headerValue = explicitBrokerArchiveHeader,
+                                        url = safeFinalUrl,
+                                        contentDisposition = contentDisposition,
                                     )
-                                }
-                                val contentDisposition = response.headers().firstValue("Content-Disposition").orElse(null)
-                                val safeFinalUrl = sanitizeUri(currentUri)
-                                val explicitBrokerArchiveHeader =
-                                    spec.rawSdkmanHeaders.entries
-                                        .firstOrNull { it.key.equals("X-Sdkman-ArchiveType", ignoreCase = true) }
-                                        ?.value
-                                val resolvedType =
-                                    if (spec.archiveType != SdkmanArchiveType.Unknown) {
-                                        spec.archiveType
-                                    } else {
-                                        SdkmanArchiveType.fromHeaderOrUrl(
-                                            headerValue = explicitBrokerArchiveHeader,
-                                            url = safeFinalUrl,
-                                            contentDisposition = contentDisposition,
-                                        )
-                                    }
-                                val stream =
-                                    responseBody
-                                        ?: throw SdkmanApiException(
-                                            "Artifact download returned an empty response body for ${spec.candidate} ${spec.version}.",
-                                            statusCode = status,
-                                        )
-                                bodyHandled = true
-                                val bytesWritten =
-                                    streamToFile(
-                                        stream = stream,
-                                        destination = destination,
-                                        maxBytes = maxBytes,
-                                        operation = operation,
-                                        usingProxy = usingProxy,
-                                        onDestinationOpened = { destinationOpened = true },
-                                    )
-                                return@withRequestDeadline DownloadedArtifact(
-                                    file = destination,
-                                    bytesWritten = bytesWritten,
-                                    resolvedArchiveType = resolvedType,
-                                    finalUrl = safeFinalUrl,
-                                )
-                            } finally {
-                                if (!bodyHandled) {
-                                    responseBody.closeQuietly()
                                 }
                             }
-                        }
-                        @Suppress("UNREACHABLE_CODE")
-                        error("Unreachable download loop exit.")
+                        val stream =
+                            hop.response.body()
+                                ?: throw SdkmanApiException(
+                                    "Artifact download returned an empty response body for ${spec.candidate} ${spec.version}.",
+                                    statusCode = status,
+                                )
+                        val bytesWritten =
+                            streamToFile(
+                                stream = stream,
+                                destination = destination,
+                                maxBytes = maxBytes,
+                                operation = operation,
+                                usingProxy = hop.usingProxy,
+                                onDestinationOpened = { destinationOpened = true },
+                            )
+                        DownloadedArtifact(
+                            file = destination,
+                            bytesWritten = bytesWritten,
+                            resolvedArchiveType = resolvedType,
+                            finalUrl = safeFinalUrl,
+                        )
                     }
                 }
             }
@@ -548,122 +526,166 @@ class JdkHttpSdkmanApiClient internal constructor(
         timeout: Duration,
         resolvedProxy: ResolvedProxy?,
         followRedirects: Boolean,
+        onHopRoute: (usingProxy: Boolean) -> Unit = {},
     ): TextHttpResponse {
         val requestTimeout = effectiveTimeout(timeout, config, isArtifactDownload = false)
         val initialOperation = "query ${sanitizeUri(initialUri)}"
         return withHttpClient(config, resolvedProxy) { client ->
             validateTargetUri(initialUri)
             executeWithRetries(config = config, attemptTimeout = requestTimeout) { attemptDeadline, canRetry ->
-                withRequestDeadline(attemptDeadline, initialOperation) {
-                    val attemptStart = TimeSource.Monotonic.markNow()
-                    var currentUri = initialUri
-                    var hops = 0
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        validateTargetUri(currentUri)
-                        val usingProxy = resolvedProxy != null && !resolvedProxy.bypasses(currentUri.host.orEmpty())
-                        val operation = "query ${sanitizeUri(currentUri)}"
-                        val hopTimeout = remainingHopTimeout(attemptStart, attemptDeadline, operation)
-                        val request =
-                            HttpRequest
-                                .newBuilder(currentUri)
-                                .GET()
-                                .timeout(hopTimeout.toJavaDuration())
-                                .header("User-Agent", userAgent)
-                                .header("Accept", "text/plain, */*;q=0.5")
-                                .build()
-                        val response = sendRequest(client, request, HttpResponse.BodyHandlers.ofInputStream(), operation, usingProxy)
-                        val responseBody: InputStream? = response.body()
-                        var bodyHandled = false
-                        try {
-                            val status = response.statusCode()
-                            if (followRedirects && status in REDIRECT_STATUS_CODES) {
-                                responseBody.closeQuietly()
-                                bodyHandled = true
-                                hops += 1
-                                if (hops > MAX_REDIRECT_HOPS) {
-                                    throw SdkmanApiException("Too many redirects while querying SDKMAN API.", statusCode = status)
-                                }
-                                val location =
-                                    response
-                                        .headers()
-                                        .firstValue("Location")
-                                        .orElse(null)
-                                        ?.trim()
-                                        ?.takeIf(String::isNotEmpty)
-                                        ?: throw SdkmanApiException("Redirect response missing Location header.", statusCode = status)
-                                currentUri =
-                                    resolveRedirectUri(
-                                        baseUri = currentUri,
-                                        rawLocation = location,
-                                        statusCode = status,
-                                        context = "querying SDKMAN API",
-                                    )
-                                validateTargetUri(currentUri, redirectStatusCode = status)
-                                continue
-                            }
-                            if (canRetry && status in RETRYABLE_HTTP_STATUS_CODES) {
-                                responseBody.closeQuietly()
-                                bodyHandled = true
-                                throw RetryableRequestFailure(
-                                    SdkmanApiException(
-                                        "SDKMAN API returned transient HTTP $status while attempting to $operation.",
-                                        statusCode = status,
-                                    ),
-                                )
-                            }
-                            if (status !in HTTP_OK_RANGE) {
-                                responseBody.closeQuietly()
-                                bodyHandled = true
-                                return@withRequestDeadline TextHttpResponse(
-                                    statusCode = status,
-                                    headers = response.headers(),
-                                    body = "",
-                                )
-                            }
-                            val advertisedLength = response.headers().firstValueAsLong("Content-Length").orElse(-1L)
-                            if (advertisedLength > SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES) {
-                                responseBody.closeQuietly()
-                                bodyHandled = true
-                                throw SdkmanApiException(
-                                    "SDKMAN response exceeded safety limit (${SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES} bytes).",
-                                    statusCode = status,
-                                    cause =
-                                        ServiceRejectionCause(
-                                            ServiceRejectionCause.Reason.OversizedResponse,
-                                            "Advertised response size exceeded limit.",
-                                        ),
-                                )
-                            }
-                            bodyHandled = true
-                            val bodyBytes =
-                                if (responseBody != null) {
-                                    readBoundedStream(
-                                        stream = responseBody,
-                                        maxBytes = SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES,
-                                        operation = operation,
-                                        usingProxy = usingProxy,
-                                    )
-                                } else {
-                                    ByteArray(0)
-                                }
-                            return@withRequestDeadline TextHttpResponse(
+                executeStreamingGetWithRedirects(
+                    client = client,
+                    initialUri = initialUri,
+                    attemptDeadline = attemptDeadline,
+                    resolvedProxy = resolvedProxy,
+                    acceptHeader = "text/plain, */*;q=0.5",
+                    followRedirects = followRedirects,
+                    redirectContext = "querying SDKMAN API",
+                    deadlineOperation = initialOperation,
+                    hopOperation = { uri -> "query ${sanitizeUri(uri)}" },
+                    onHopRoute = onHopRoute,
+                ) { hop ->
+                    val status = hop.response.statusCode()
+                    if (canRetry && status in RETRYABLE_HTTP_STATUS_CODES) {
+                        throw RetryableRequestFailure(
+                            SdkmanApiException(
+                                "SDKMAN API returned transient HTTP $status while attempting to ${hop.operation}.",
                                 statusCode = status,
-                                headers = response.headers(),
-                                body = bodyBytes.toString(StandardCharsets.UTF_8),
-                            )
-                        } finally {
-                            if (!bodyHandled) {
-                                responseBody.closeQuietly()
-                            }
-                        }
+                            ),
+                        )
                     }
-                    @Suppress("UNREACHABLE_CODE")
-                    error("Unreachable text request loop exit.")
+                    if (status !in HTTP_OK_RANGE) {
+                        return@executeStreamingGetWithRedirects TextHttpResponse(
+                            statusCode = status,
+                            headers = hop.response.headers(),
+                            body = "",
+                        )
+                    }
+                    val advertisedLength =
+                        hop.response
+                            .headers()
+                            .firstValueAsLong("Content-Length")
+                            .orElse(-1L)
+                    if (advertisedLength > SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES) {
+                        throw SdkmanApiException(
+                            "SDKMAN response exceeded safety limit (${SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES} bytes).",
+                            statusCode = status,
+                            cause =
+                                ServiceRejectionCause(
+                                    ServiceRejectionCause.Reason.OversizedResponse,
+                                    "Advertised response size exceeded limit.",
+                                ),
+                        )
+                    }
+                    val responseBody: InputStream? = hop.response.body()
+                    val bodyBytes =
+                        if (responseBody != null) {
+                            readBoundedStream(
+                                stream = responseBody,
+                                maxBytes = SdkmanApiClient.DEFAULT_MAX_METADATA_BYTES,
+                                operation = hop.operation,
+                                usingProxy = hop.usingProxy,
+                            )
+                        } else {
+                            ByteArray(0)
+                        }
+                    TextHttpResponse(
+                        statusCode = status,
+                        headers = hop.response.headers(),
+                        body = bodyBytes.toString(StandardCharsets.UTF_8),
+                    )
                 }
             }
         }
     }
+
+    private suspend fun <T> executeStreamingGetWithRedirects(
+        client: HttpClient,
+        initialUri: URI,
+        attemptDeadline: Duration,
+        resolvedProxy: ResolvedProxy?,
+        acceptHeader: String,
+        followRedirects: Boolean,
+        redirectContext: String,
+        deadlineOperation: String,
+        hopOperation: (URI) -> String,
+        onHopRoute: (usingProxy: Boolean) -> Unit = {},
+        onResponse: suspend (StreamingHopContext) -> T,
+    ): T =
+        withRequestDeadline(attemptDeadline, deadlineOperation) {
+            val attemptStart = TimeSource.Monotonic.markNow()
+            var currentUri = initialUri
+            var hops = 0
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                validateTargetUri(currentUri)
+                val usingProxy = resolvedProxy != null && !resolvedProxy.bypasses(currentUri.host.orEmpty())
+                onHopRoute(usingProxy)
+                val operation = hopOperation(currentUri)
+                val hopTimeout = remainingHopTimeout(attemptStart, attemptDeadline, operation)
+                val request =
+                    HttpRequest
+                        .newBuilder(currentUri)
+                        .GET()
+                        .timeout(hopTimeout.toJavaDuration())
+                        .header("User-Agent", userAgent)
+                        .header("Accept", acceptHeader)
+                        .build()
+                val response =
+                    sendRequest(
+                        client = client,
+                        request = request,
+                        bodyHandler = HttpResponse.BodyHandlers.ofInputStream(),
+                        operation = operation,
+                        usingProxy = usingProxy,
+                    )
+                val responseBody: InputStream? = response.body()
+                try {
+                    val status = response.statusCode()
+                    if (followRedirects && status in REDIRECT_STATUS_CODES) {
+                        hops += 1
+                        if (hops > MAX_REDIRECT_HOPS) {
+                            throw SdkmanApiException(
+                                "Too many redirects while $redirectContext.",
+                                statusCode = status,
+                            )
+                        }
+                        val nextLocation =
+                            response
+                                .headers()
+                                .firstValue("Location")
+                                .orElse(null)
+                                ?.trim()
+                                ?.takeIf(String::isNotEmpty)
+                                ?: throw SdkmanApiException(
+                                    "Redirect response missing Location header while $redirectContext.",
+                                    statusCode = status,
+                                )
+                        currentUri =
+                            resolveRedirectUri(
+                                baseUri = currentUri,
+                                rawLocation = nextLocation,
+                                statusCode = status,
+                                context = redirectContext,
+                            )
+                        validateTargetUri(currentUri, redirectStatusCode = status)
+                        continue
+                    }
+                    return@withRequestDeadline onResponse(
+                        StreamingHopContext(
+                            uri = currentUri,
+                            response = response,
+                            usingProxy = usingProxy,
+                            operation = operation,
+                        ),
+                    )
+                } finally {
+                    responseBody.closeQuietly()
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("Unreachable redirect loop exit.")
+        }
 
     internal suspend fun <T> withHttpClient(
         config: SdkmanConfig,
@@ -856,51 +878,56 @@ class JdkHttpSdkmanApiClient internal constructor(
         }
     }
 
-    private suspend fun readBoundedStream(
+    internal suspend fun readBoundedStream(
         stream: InputStream,
         maxBytes: Long,
         operation: String,
         usingProxy: Boolean,
-    ): ByteArray {
-        val cancelJob = Job(parent = currentCoroutineContext()[Job])
-        val cancelHandle =
-            cancelJob.invokeOnCompletion { cause ->
-                if (cause != null) {
-                    stream.closeQuietly()
-                }
-            }
-        return try {
-            currentCoroutineContext().ensureActive()
+    ): ByteArray =
+        try {
             stream.use { input ->
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                var total = 0L
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val read =
-                        try {
-                            input.read(buffer)
-                        } catch (io: IOException) {
-                            currentCoroutineContext().ensureActive()
-                            throw wrapStreamIoException(io, operation, retryable = true, usingProxy = usingProxy)
+                val cancelJob = Job(parent = currentCoroutineContext()[Job])
+                val cancelHandle =
+                    cancelJob.invokeOnCompletion { cause ->
+                        if (cause != null) {
+                            input.closeQuietly()
                         }
-                    if (read < 0) break
-                    total += read
-                    if (total > maxBytes) {
-                        throw SdkmanApiException(
-                            "SDKMAN response exceeded safety limit ($maxBytes bytes).",
-                            cause =
-                                ServiceRejectionCause(
-                                    ServiceRejectionCause.Reason.OversizedResponse,
-                                    "Response exceeded safety limit.",
-                                ),
-                        )
                     }
-                    output.write(buffer, 0, read)
-                    onStreamReadProgress()
+                try {
+                    currentCoroutineContext().ensureActive()
+                    val output = ByteArrayOutputStream()
+                    val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                    var total = 0L
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read =
+                            try {
+                                input.read(buffer)
+                            } catch (io: IOException) {
+                                currentCoroutineContext().ensureActive()
+                                throw wrapStreamIoException(io, operation, retryable = true, usingProxy = usingProxy)
+                            }
+                        if (read < 0) break
+                        total += read
+                        if (total > maxBytes) {
+                            throw SdkmanApiException(
+                                "SDKMAN response exceeded safety limit ($maxBytes bytes).",
+                                cause =
+                                    ServiceRejectionCause(
+                                        ServiceRejectionCause.Reason.OversizedResponse,
+                                        "Response exceeded safety limit.",
+                                    ),
+                            )
+                        }
+                        output.write(buffer, 0, read)
+                        onStreamReadProgress()
+                    }
+                    currentCoroutineContext().ensureActive()
+                    output.toByteArray()
+                } finally {
+                    cancelHandle.dispose()
+                    cancelJob.complete()
                 }
-                currentCoroutineContext().ensureActive()
-                output.toByteArray()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -911,13 +938,9 @@ class JdkHttpSdkmanApiClient internal constructor(
         } catch (io: IOException) {
             currentCoroutineContext().ensureActive()
             throw wrapStreamIoException(io, operation, retryable = true, usingProxy = usingProxy)
-        } finally {
-            cancelHandle.dispose()
-            cancelJob.complete()
         }
-    }
 
-    private suspend fun streamToFile(
+    internal suspend fun streamToFile(
         stream: InputStream,
         destination: Path,
         maxBytes: Long,
@@ -925,58 +948,63 @@ class JdkHttpSdkmanApiClient internal constructor(
         usingProxy: Boolean,
         onDestinationOpened: () -> Unit = {},
     ): Long {
-        validateDownloadDestination(destination)
         var total = 0L
         var destinationOpened = false
-        val cancelJob = Job(parent = currentCoroutineContext()[Job])
-        val cancelHandle =
-            cancelJob.invokeOnCompletion { cause ->
-                if (cause != null) {
-                    stream.closeQuietly()
+        return try {
+            stream.use { input ->
+                validateDownloadDestination(destination)
+                val cancelJob = Job(parent = currentCoroutineContext()[Job])
+                val cancelHandle =
+                    cancelJob.invokeOnCompletion { cause ->
+                        if (cause != null) {
+                            input.closeQuietly()
+                        }
+                    }
+                try {
+                    currentCoroutineContext().ensureActive()
+                    Files
+                        .newOutputStream(
+                            destination,
+                            StandardOpenOption.CREATE,
+                            StandardOpenOption.TRUNCATE_EXISTING,
+                            StandardOpenOption.WRITE,
+                            LinkOption.NOFOLLOW_LINKS,
+                        ).use { output ->
+                            destinationOpened = true
+                            onDestinationOpened()
+                            val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read =
+                                    try {
+                                        input.read(buffer)
+                                    } catch (io: IOException) {
+                                        currentCoroutineContext().ensureActive()
+                                        throw wrapStreamIoException(io, operation, retryable = true, usingProxy = usingProxy)
+                                    }
+                                if (read < 0) break
+                                total += read
+                                if (total > maxBytes) {
+                                    throw SdkmanApiException(
+                                        "Downloaded archive exceeded safety limit ($maxBytes bytes).",
+                                        cause =
+                                            ServiceRejectionCause(
+                                                ServiceRejectionCause.Reason.OversizedResponse,
+                                                "Download exceeded safety limit.",
+                                            ),
+                                    )
+                                }
+                                output.write(buffer, 0, read)
+                            }
+                            currentCoroutineContext().ensureActive()
+                            output.flush()
+                        }
+                    total
+                } finally {
+                    cancelHandle.dispose()
+                    cancelJob.complete()
                 }
             }
-        return try {
-            currentCoroutineContext().ensureActive()
-            stream.use { input ->
-                Files
-                    .newOutputStream(
-                        destination,
-                        StandardOpenOption.CREATE,
-                        StandardOpenOption.TRUNCATE_EXISTING,
-                        StandardOpenOption.WRITE,
-                        LinkOption.NOFOLLOW_LINKS,
-                    ).use { output ->
-                        destinationOpened = true
-                        onDestinationOpened()
-                        val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val read =
-                                try {
-                                    input.read(buffer)
-                                } catch (io: IOException) {
-                                    currentCoroutineContext().ensureActive()
-                                    throw wrapStreamIoException(io, operation, retryable = true, usingProxy = usingProxy)
-                                }
-                            if (read < 0) break
-                            total += read
-                            if (total > maxBytes) {
-                                throw SdkmanApiException(
-                                    "Downloaded archive exceeded safety limit ($maxBytes bytes).",
-                                    cause =
-                                        ServiceRejectionCause(
-                                            ServiceRejectionCause.Reason.OversizedResponse,
-                                            "Download exceeded safety limit.",
-                                        ),
-                                )
-                            }
-                            output.write(buffer, 0, read)
-                        }
-                        currentCoroutineContext().ensureActive()
-                        output.flush()
-                    }
-            }
-            total
         } catch (failure: Throwable) {
             if (destinationOpened) {
                 runCatching { Files.deleteIfExists(destination) }
@@ -998,9 +1026,6 @@ class JdkHttpSdkmanApiClient internal constructor(
                     throw failure
                 }
             }
-        } finally {
-            cancelHandle.dispose()
-            cancelJob.complete()
         }
     }
 
@@ -1233,6 +1258,13 @@ class JdkHttpSdkmanApiClient internal constructor(
         }
     }
 
+    private data class StreamingHopContext(
+        val uri: URI,
+        val response: HttpResponse<InputStream>,
+        val usingProxy: Boolean,
+        val operation: String,
+    )
+
     private data class TextHttpResponse(
         val statusCode: Int,
         val headers: HttpHeaders,
@@ -1395,15 +1427,16 @@ class JdkHttpSdkmanApiClient internal constructor(
         }
 
         internal fun resolveProxy(environment: Map<String, String>): ResolvedProxy? {
-            val (envKey, rawUrl) =
+            val (envKey, untrimmedUrl) =
                 sequenceOf("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
                     .mapNotNull { key ->
-                        environment[key]?.trim()?.takeIf(String::isNotEmpty)?.let { value -> key to value }
+                        environment[key]?.takeIf(String::isNotBlank)?.let { value -> key to value }
                     }.firstOrNull()
                     ?: return null
-            if (rawUrl.containsControlCharacters()) {
+            if (untrimmedUrl.containsControlCharacters()) {
                 throw SdkmanApiException("Configured proxy in $envKey is not a valid URI.")
             }
+            val rawUrl = untrimmedUrl.trim()
             val uri =
                 try {
                     URI.create(rawUrl)
@@ -1421,23 +1454,33 @@ class JdkHttpSdkmanApiClient internal constructor(
                     ?: throw SdkmanApiException("Configured proxy in $envKey does not specify a valid host.")
             val port = parseProxyPort(uri, envKey)
             val rawUserInfo = uri.rawUserInfo
-            val (username, password) =
+            var password: CharArray? = null
+            val username =
                 try {
                     if (!rawUserInfo.isNullOrEmpty()) {
                         val colon = rawUserInfo.indexOf(':')
                         if (colon >= 0) {
                             val user = decodeUrlComponent(rawUserInfo.substring(0, colon))
-                            val pass = decodeUrlComponent(rawUserInfo.substring(colon + 1))
-                            user to pass.toCharArray()
+                            password = decodeUrlComponent(rawUserInfo.substring(colon + 1)).toCharArray()
+                            user
                         } else {
-                            decodeUrlComponent(rawUserInfo) to null
+                            decodeUrlComponent(rawUserInfo)
                         }
                     } else {
-                        null to null
+                        null
                     }
                 } catch (_: IllegalArgumentException) {
+                    password?.fill('\u0000')
                     throw SdkmanApiException("Configured proxy in $envKey contains invalid percent-encoded userinfo.")
                 }
+            if (username != null && (':' in username || username.containsControlCharacters())) {
+                password?.fill('\u0000')
+                throw SdkmanApiException("Configured proxy in $envKey contains invalid characters in proxy username.")
+            }
+            if (password != null && password.any(Char::isControlCharacter)) {
+                password.fill('\u0000')
+                throw SdkmanApiException("Configured proxy in $envKey contains invalid characters in proxy password.")
+            }
             val noProxy =
                 sequenceOf("NO_PROXY", "no_proxy")
                     .mapNotNull { key -> environment[key] }
@@ -1480,14 +1523,55 @@ class JdkHttpSdkmanApiClient internal constructor(
             return if (uri.port in 1..65535) uri.port else 80
         }
 
+        internal fun resolveBrokerArchiveType(
+            headerValues: List<String>,
+            resolvedTargetUrl: String,
+            contentDisposition: String?,
+        ): Pair<SdkmanArchiveType, Boolean> {
+            if (headerValues.isEmpty()) {
+                return SdkmanArchiveType.fromHeaderOrUrl(
+                    headerValue = null,
+                    url = resolvedTargetUrl,
+                    contentDisposition = contentDisposition,
+                ) to false
+            }
+            if (headerValues.any(String::containsControlCharacters)) {
+                return SdkmanArchiveType.Unknown to true
+            }
+            val normalized = headerValues.map { it.trim().lowercase() }
+            val hasBlank = normalized.any(String::isEmpty)
+            val distinctValues = normalized.filterTo(linkedSetOf(), String::isNotEmpty)
+            if (distinctValues.isEmpty()) {
+                return SdkmanArchiveType.fromHeaderOrUrl(
+                    headerValue = null,
+                    url = resolvedTargetUrl,
+                    contentDisposition = contentDisposition,
+                ) to false
+            }
+            if (hasBlank || distinctValues.size > 1) {
+                return SdkmanArchiveType.Unknown to true
+            }
+            val resolved =
+                SdkmanArchiveType.fromHeaderOrUrl(
+                    headerValue = distinctValues.single(),
+                    url = resolvedTargetUrl,
+                    contentDisposition = contentDisposition,
+                )
+            return resolved to true
+        }
+
         internal fun extractSdkmanHeaders(headers: Map<String, List<String>>): Map<String, String> {
             val result = linkedMapOf<String, String>()
             headers.forEach { (name, values) ->
-                if (name.startsWith("X-Sdkman", ignoreCase = true)) {
-                    val value = values.firstOrNull()?.trim().orEmpty()
-                    if (value.isNotEmpty()) {
-                        result[name] = value
-                    }
+                if (!name.startsWith("X-Sdkman", ignoreCase = true) || name.containsControlCharacters()) {
+                    return@forEach
+                }
+                if (values.any(String::containsControlCharacters)) {
+                    return@forEach
+                }
+                val value = values.firstOrNull()?.trim().orEmpty()
+                if (value.isNotEmpty()) {
+                    result[name] = value
                 }
             }
             return result

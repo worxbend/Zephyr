@@ -457,4 +457,65 @@ class OperationJournalTest {
             partialDefaultInterruption.resumeTransaction(),
         )
     }
+
+    @Test
+    fun withCommandsRejectsReorderedUpdateActivationInstallsAndPreservesExactCommandSequence() {
+        val installJava = PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem")
+        val installGradle = PlannedSdkmanCommand(SdkmanCommandAction.Install, "gradle", "8.14")
+        val setDefaultJava = PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem")
+        val setDefaultGradle = PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "gradle", "8.14")
+        val setDefaultKotlin = PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "kotlin", "2.2")
+        val uninstallJava = PlannedSdkmanCommand(SdkmanCommandAction.Uninstall, "java", "17-tem")
+        val uninstallJavaOld = PlannedSdkmanCommand(SdkmanCommandAction.Uninstall, "java", "11-tem")
+        val updateMetadata = PlannedSdkmanCommand(SdkmanCommandAction.UpdateMetadata)
+        val selfUpdate = PlannedSdkmanCommand(SdkmanCommandAction.SelfUpdate)
+
+        val update =
+            SdkmanTransaction.UpdateActivation(
+                listOf(
+                    UpdateActivationTarget("java", "21-tem", requiresInstall = true),
+                    UpdateActivationTarget("gradle", "8.14", requiresInstall = true),
+                ),
+            )
+
+        // Reordered installs relative to SetDefault order must be rejected instead of silently mutating order.
+        assertNull(update.withCommands(listOf(installGradle, installJava, setDefaultJava, setDefaultGradle)))
+        assertNull(
+            update.withCommands(
+                listOf(installGradle, installJava, setDefaultKotlin, setDefaultJava, setDefaultGradle),
+            ),
+        )
+
+        val acceptedCases: List<Pair<SdkmanTransaction, List<PlannedSdkmanCommand>>> =
+            listOf(
+                SdkmanTransaction.Install("java", "21-tem") to listOf(installGradle),
+                SdkmanTransaction.BatchInstall(listOf(InstallTarget("java", "21-tem"))) to
+                    listOf(installGradle, installJava),
+                SdkmanTransaction.SnapshotRestore(listOf(installJava, setDefaultJava)) to
+                    listOf(installGradle, installJava, setDefaultJava, setDefaultGradle),
+                SdkmanTransaction.ToolchainActivation("Team", listOf(installJava, setDefaultJava)) to
+                    listOf(installGradle, setDefaultJava),
+                update to listOf(installJava, installGradle, setDefaultJava, setDefaultGradle),
+                update to listOf(installJava, setDefaultKotlin, setDefaultJava, setDefaultGradle),
+                update to listOf(setDefaultJava, setDefaultGradle),
+                update to listOf(installJava),
+                update to listOf(installGradle, installJava),
+                SdkmanTransaction.Uninstall("java", "17-tem") to listOf(uninstallJava),
+                SdkmanTransaction.BatchUninstall(listOf(UninstallTarget("java", "17-tem"))) to
+                    listOf(uninstallJava, uninstallJavaOld),
+                SdkmanTransaction.SetDefault("java", "21-tem") to listOf(setDefaultGradle),
+                SdkmanTransaction.CleanLocalOnly("java", listOf("17-tem")) to listOf(uninstallJava, uninstallJavaOld),
+                SdkmanTransaction.RefreshMetadata to listOf(updateMetadata),
+                SdkmanTransaction.SelfUpdate to listOf(selfUpdate),
+            )
+
+        for ((transaction, commands) in acceptedCases) {
+            val rebuilt = transaction.withCommands(commands)
+            assertEquals(
+                commands,
+                rebuilt?.commands,
+                "Expected withCommands to preserve exact command sequence for ${transaction::class.simpleName}",
+            )
+        }
+    }
 }

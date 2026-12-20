@@ -3,6 +3,8 @@ package com.worxbend.zephyr.domain
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DesiredToolchainStateTest {
@@ -225,6 +227,167 @@ class DesiredToolchainStateTest {
                 sourceKind = DesiredStateSourceKind.Profile,
                 sourceLabel = "Team\nProfile",
                 candidates = candidates,
+            )
+        }
+    }
+
+    @Test
+    fun repairActivationOrNullReturnsNullWhenNoRemediationIsNeeded() {
+        val desired =
+            DesiredToolchainState(
+                sourceKind = DesiredStateSourceKind.Profile,
+                sourceLabel = "Aligned baseline",
+                candidates = listOf(DesiredCandidateState("java", "21-tem", listOf("21-tem"))),
+            )
+        val current =
+            listOf(
+                candidate(
+                    "java",
+                    default = "21-tem",
+                    versions =
+                        listOf(
+                            CandidateVersion("21-tem", isInstalled = true, isDefault = true, RemoteAvailability.LocalOnly),
+                            CandidateVersion("17-tem", isInstalled = true, isDefault = false, RemoteAvailability.Available),
+                        ),
+                ),
+            )
+
+        val drift = calculateDesiredStateDrift(desired, current)
+        assertTrue(drift.remediationCommands.isEmpty())
+        assertEquals(listOf(InstallTarget("java", "17-tem")), drift.extraInstalledVersions)
+        assertEquals(listOf(InstallTarget("java", "21-tem")), drift.localOnlyDesiredVersions)
+        assertNull(desired.repairActivationOrNull(drift))
+    }
+
+    @Test
+    fun repairActivationOrNullBoundsProfileNameAndTrimsTrailingWhitespaceAfterTruncation() {
+        val candidates = listOf(DesiredCandidateState("java", "21-tem", listOf("21-tem")))
+        val drift =
+            DesiredStateDrift(
+                missingVersions = listOf(InstallTarget("java", "21-tem")),
+                defaultChanges = listOf(InstallTarget("java", "21-tem")),
+                extraInstalledVersions = emptyList(),
+                localOnlyDesiredVersions = emptyList(),
+            )
+
+        val label104 = "a".repeat(104)
+        val activation104 =
+            assertNotNull(
+                DesiredToolchainState(
+                    sourceKind = DesiredStateSourceKind.Profile,
+                    sourceLabel = label104,
+                    candidates = candidates,
+                ).repairActivationOrNull(drift),
+            )
+        assertEquals("Desired state · $label104", activation104.profileName)
+        assertEquals(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH, activation104.profileName.length)
+        assertEquals(drift.remediationCommands, activation104.commands)
+
+        val label105 = "b".repeat(104) + "X"
+        assertEquals(105, label105.length)
+        val activation105 =
+            assertNotNull(
+                DesiredToolchainState(
+                    sourceKind = DesiredStateSourceKind.Profile,
+                    sourceLabel = label105,
+                    candidates = candidates,
+                ).repairActivationOrNull(drift),
+            )
+        assertEquals("Desired state · ${"b".repeat(104)}", activation105.profileName)
+        assertEquals(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH, activation105.profileName.length)
+
+        val label120 = "c".repeat(120)
+        val activation120 =
+            assertNotNull(
+                DesiredToolchainState(
+                    sourceKind = DesiredStateSourceKind.Snapshot,
+                    sourceLabel = label120,
+                    candidates = candidates,
+                ).repairActivationOrNull(drift),
+            )
+        assertEquals("Desired state · ${"c".repeat(104)}", activation120.profileName)
+        assertEquals(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH, activation120.profileName.length)
+
+        val boundaryWhitespace105 = "d".repeat(101) + "   z"
+        assertEquals(105, boundaryWhitespace105.length)
+        val trimmedBoundary =
+            assertNotNull(
+                DesiredToolchainState(
+                    sourceKind = DesiredStateSourceKind.Profile,
+                    sourceLabel = boundaryWhitespace105,
+                    candidates = candidates,
+                ).repairActivationOrNull(drift),
+            )
+        assertEquals("Desired state · ${"d".repeat(101)}", trimmedBoundary.profileName)
+        assertTrue(trimmedBoundary.profileName.isNotBlank())
+        assertTrue(trimmedBoundary.profileName.length <= MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+        assertTrue(!trimmedBoundary.profileName.last().isWhitespace())
+
+        val leadingWhitespace120 = " ".repeat(119) + "z"
+        assertEquals(120, leadingWhitespace120.length)
+        val trimmedPrefixOnly =
+            assertNotNull(
+                DesiredToolchainState(
+                    sourceKind = DesiredStateSourceKind.Profile,
+                    sourceLabel = leadingWhitespace120,
+                    candidates = candidates,
+                ).repairActivationOrNull(drift),
+            )
+        assertEquals("Desired state ·", trimmedPrefixOnly.profileName)
+        assertTrue(trimmedPrefixOnly.profileName.isNotBlank())
+        assertTrue(trimmedPrefixOnly.profileName.length <= MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+    }
+
+    @Test
+    fun planInstallThenDefaultByStateMatchesCandidatePlanningAndRejectsDuplicateCandidates() {
+        val desired =
+            listOf(
+                DesiredCandidateState("java", "21-tem", listOf("17-tem", "21-tem")),
+                DesiredCandidateState("gradle", "9.0", listOf("9.0")),
+                DesiredCandidateState("kotlin", "2.2", listOf("2.2")),
+            )
+        val current =
+            listOf(
+                candidate(
+                    "java",
+                    default = "17-tem",
+                    versions = listOf(CandidateVersion("17-tem", true, true, RemoteAvailability.Available)),
+                ),
+                candidate(
+                    "gradle",
+                    default = "8.14",
+                    versions =
+                        listOf(
+                            CandidateVersion("8.14", true, true, RemoteAvailability.Available),
+                            CandidateVersion("9.0", true, false, RemoteAvailability.Available),
+                        ),
+                ),
+                candidate(
+                    "kotlin",
+                    default = "2.2",
+                    versions = listOf(CandidateVersion("2.2", true, true, RemoteAvailability.Available)),
+                ),
+            )
+
+        val expected =
+            listOf(
+                PlannedSdkmanCommand(SdkmanCommandAction.Install, "java", "21-tem"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "gradle", "9.0"),
+                PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, "java", "21-tem"),
+            )
+        val fromList = planInstallThenDefault(desired, current)
+        val fromState = planInstallThenDefaultByState(desired, current.installedStateByName())
+
+        assertEquals(expected, fromList)
+        assertEquals(fromList, fromState)
+
+        assertFailsWith<IllegalArgumentException> {
+            planInstallThenDefaultByState(
+                listOf(
+                    DesiredCandidateState("java", "21-tem", listOf("21-tem")),
+                    DesiredCandidateState("java", "17-tem", listOf("17-tem")),
+                ),
+                current.installedStateByName(),
             )
         }
     }

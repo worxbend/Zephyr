@@ -48,6 +48,19 @@ data class DesiredToolchainState(
             "Desired-state candidates must be unique."
         }
     }
+
+    fun repairActivationOrNull(drift: DesiredStateDrift): SdkmanTransaction.ToolchainActivation? {
+        val commands = drift.remediationCommands
+        if (commands.isEmpty()) return null
+        val profileName =
+            "Desired state · $sourceLabel"
+                .take(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+                .trimEnd()
+        return SdkmanTransaction.ToolchainActivation(
+            profileName = profileName,
+            commands = commands,
+        )
+    }
 }
 
 data class DesiredStateDrift(
@@ -71,7 +84,7 @@ private data class InstallAndDefaultPlan(
     val defaultChanges: List<InstallTarget>,
 )
 
-private fun buildInstallThenDefaultCommands(
+internal fun buildInstallThenDefaultCommands(
     missingVersions: List<InstallTarget>,
     defaultChanges: List<InstallTarget>,
 ): List<PlannedSdkmanCommand> =
@@ -111,11 +124,16 @@ private fun planInstallAndDefaultTargets(
 internal fun planInstallThenDefault(
     desired: List<DesiredCandidateState>,
     currentCandidates: List<Candidate>,
+): List<PlannedSdkmanCommand> = planInstallThenDefaultByState(desired, currentCandidates.installedStateByName())
+
+internal fun planInstallThenDefaultByState(
+    desired: List<DesiredCandidateState>,
+    currentByName: Map<String, CandidateInstalledState>,
 ): List<PlannedSdkmanCommand> {
     require(desired.distinctBy(DesiredCandidateState::candidate).size == desired.size) {
         "Desired-state candidates must be unique."
     }
-    val plan = planInstallAndDefaultTargets(desired, currentCandidates.installedStateByName())
+    val plan = planInstallAndDefaultTargets(desired, currentByName)
     return buildInstallThenDefaultCommands(plan.missingVersions, plan.defaultChanges)
 }
 

@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
+import tempfile
 
 REPOSITORY = "https://github.com/worxbend/Zephyr"
 SITE_URL = "https://worxbend.github.io/Zephyr/"
@@ -101,11 +103,12 @@ def _validate_input_path(
 
 def _resolve_output_path(root: Path, output: Path) -> Path:
     resolved_root = root.resolve()
-    # Normalize without following aliases below root: resolving build/ first would
-    # authorize deleting external data when that directory is a symlink.
-    abs_output = Path(os.path.abspath(output))
+    # Resolve relative paths against the repository root (not caller cwd) and
+    # inspect raw segments below root before normalization so `..` cannot cross
+    # symlinked build children.
+    raw_output = output if output.is_absolute() else resolved_root / output
     matched_prefix: Path | None = None
-    for candidate in reversed(abs_output.parents):
+    for candidate in reversed(raw_output.parents):
         try:
             resolved_candidate = candidate.resolve()
         except (OSError, RuntimeError) as exc:
@@ -115,7 +118,9 @@ def _resolve_output_path(root: Path, output: Path) -> Path:
             break
     if matched_prefix is None:
         raise ValueError("Site output must be a subdirectory of the repository build directory")
-    relative = abs_output.relative_to(matched_prefix)
+    relative = raw_output.relative_to(matched_prefix)
+    if ".." in relative.parts:
+        raise ValueError("Site output path cannot contain '..' segments")
     if len(relative.parts) < 2 or relative.parts[0] != "build":
         raise ValueError("Site output must be a subdirectory of the repository build directory")
     current = resolved_root
@@ -123,6 +128,8 @@ def _resolve_output_path(root: Path, output: Path) -> Path:
         current = current / component
         if current.is_symlink():
             raise ValueError("Site output paths cannot contain symbolic links")
+        if current.exists() and not current.is_dir():
+            raise ValueError(f"Site output path must be a directory: {current}")
     return current
 
 
@@ -151,22 +158,58 @@ def build(root: Path, output: Path, release: object, source_sha: str = "local") 
         },
     }
     resolved_output = _resolve_output_path(resolved_root, output)
-    if resolved_output.exists():
-        shutil.rmtree(resolved_output)
-    resolved_output.mkdir(parents=True)
-    (resolved_output / "assets").mkdir()
-    (resolved_output / "index.html").write_text(rendered, encoding="utf-8")
-    for destination, path in copies.items():
-        shutil.copyfile(path, resolved_output / destination)
-    (resolved_output / ".nojekyll").touch()
-    (resolved_output / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n", encoding="utf-8")
-    (resolved_output / "sitemap.xml").write_text(
-        f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{SITE_URL}</loc></url></urlset>\n',
-        encoding="utf-8",
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(
+        tempfile.mkdtemp(
+            prefix=f".{resolved_output.name}.staging-",
+            dir=resolved_output.parent,
+        )
     )
-    release_tag = f"v{values['VERSION']}"
-    metadata = {"source_sha": source_sha, "release_tag": release_tag, "release_url": values["RELEASE_URL"]}
-    (resolved_output / "build-meta.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    backup_container: Path | None = None
+    backup_target: Path | None = None
+    try:
+        os.chmod(staging_dir, stat.S_IMODE(resolved_output.parent.stat().st_mode))
+        (staging_dir / "assets").mkdir()
+        (staging_dir / "index.html").write_text(rendered, encoding="utf-8")
+        for destination, path in copies.items():
+            shutil.copyfile(path, staging_dir / destination)
+        (staging_dir / ".nojekyll").touch()
+        (staging_dir / "robots.txt").write_text(
+            f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n",
+            encoding="utf-8",
+        )
+        (staging_dir / "sitemap.xml").write_text(
+            f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{SITE_URL}</loc></url></urlset>\n',
+            encoding="utf-8",
+        )
+        release_tag = f"v{values['VERSION']}"
+        metadata = {"source_sha": source_sha, "release_tag": release_tag, "release_url": values["RELEASE_URL"]}
+        (staging_dir / "build-meta.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+
+        if resolved_output.exists():
+            backup_container = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{resolved_output.name}.backup-",
+                    dir=resolved_output.parent,
+                )
+            )
+            backup_target = backup_container / resolved_output.name
+            os.replace(resolved_output, backup_target)
+        try:
+            os.replace(staging_dir, resolved_output)
+        except BaseException:
+            if backup_target is not None and backup_target.exists() and not resolved_output.exists():
+                os.replace(backup_target, resolved_output)
+            raise
+        if backup_container is not None and backup_container.exists():
+            shutil.rmtree(backup_container)
+    except BaseException:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if backup_container is not None and backup_container.exists():
+            if backup_target is None or not backup_target.exists():
+                shutil.rmtree(backup_container, ignore_errors=True)
+        raise
     print(f"Built {resolved_output}: published {release_tag}, source {source_sha}")
 
 

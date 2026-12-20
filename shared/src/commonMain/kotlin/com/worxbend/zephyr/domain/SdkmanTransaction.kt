@@ -183,12 +183,13 @@ sealed interface SdkmanTransaction {
             if (targets.any(UpdateActivationTarget::requiresInstall)) "Install and activate" else "Activate selected"
         override val destructive = false
         override val commands =
-            targets
-                .filter(UpdateActivationTarget::requiresInstall)
-                .map { PlannedSdkmanCommand(SdkmanCommandAction.Install, it.candidate, it.version) } +
-                targets.map {
-                    PlannedSdkmanCommand(SdkmanCommandAction.SetDefault, it.candidate, it.version)
-                }
+            buildInstallThenDefaultCommands(
+                missingVersions =
+                    targets
+                        .filter(UpdateActivationTarget::requiresInstall)
+                        .map { InstallTarget(it.candidate, it.version) },
+                defaultChanges = targets.map { InstallTarget(it.candidate, it.version) },
+            )
     }
 
     data class Uninstall(

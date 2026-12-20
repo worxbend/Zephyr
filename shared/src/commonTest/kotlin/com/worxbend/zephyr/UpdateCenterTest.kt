@@ -267,6 +267,57 @@ class UpdateCenterTest {
         )
     }
 
+    @Test
+    fun excludesCandidatesWithOnlyInvalidInstalledVersionsAndSanitizesInvalidDefaults() {
+        val onlyInvalidInstalled =
+            candidate(
+                name = "gradle",
+                defaultVersion = "current",
+                installedVersions = listOf("current", "../evil", "8.10;rm"),
+            )
+        val validWithInvalidDefault =
+            candidate(
+                name = "kotlin",
+                defaultVersion = "../evil",
+                installedVersions = listOf("../evil", "2.1.0"),
+            )
+        val validWithInvalidExtraAndActiveStable =
+            candidate(
+                name = "maven",
+                defaultVersion = "3.9.9",
+                installedVersions = listOf("current", "3.9.9"),
+            )
+        val catalog =
+            listOf(
+                catalog("gradle", "8.14"),
+                catalog("kotlin", "2.2.0"),
+                catalog("maven", "3.9.9"),
+            )
+
+        val targets =
+            stableCandidateTargets(
+                listOf(onlyInvalidInstalled, validWithInvalidDefault, validWithInvalidExtraAndActiveStable),
+                catalog,
+            )
+        assertEquals(listOf("kotlin", "maven"), targets.map(CandidateUpdate::candidate))
+
+        val kotlinTarget = targets.first { it.candidate == "kotlin" }
+        assertEquals(null, kotlinTarget.currentVersion)
+        assertEquals("2.2.0", kotlinTarget.targetVersion)
+        assertEquals(StableTargetState.Missing, kotlinTarget.state)
+
+        val mavenTarget = targets.first { it.candidate == "maven" }
+        assertEquals("3.9.9", mavenTarget.currentVersion)
+        assertEquals(StableTargetState.Active, mavenTarget.state)
+
+        val available =
+            availableCandidateUpdates(
+                listOf(onlyInvalidInstalled, validWithInvalidDefault, validWithInvalidExtraAndActiveStable),
+                catalog,
+            )
+        assertEquals(listOf(kotlinTarget), available)
+    }
+
     private fun candidate(
         name: String,
         defaultVersion: String?,

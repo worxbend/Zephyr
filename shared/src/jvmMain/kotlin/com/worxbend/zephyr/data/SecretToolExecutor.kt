@@ -13,6 +13,9 @@ import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -58,7 +61,7 @@ internal class SecretToolExecutor(
             currentCoroutineContext().ensureActive()
             if (!executable.canExecute()) return@withContext SecretToolResult.Unavailable
             if (input != null && input.toByteArray(StandardCharsets.UTF_8).size > outputLimit) return@withContext SecretToolResult.Failed
-            val deadline = System.nanoTime() + timeoutMillis * 1_000_000
+            val deadline = deadlineFromMillis(timeoutMillis)
             // An isolated session retains a killable group after a fast parent exit/orphaned pipe holder.
             val isolated = File("/usr/bin/setsid").canExecute() && File("/bin/kill").canExecute()
             // Refuse a weaker fallback that could abandon reparented children outside our ownership.
@@ -89,7 +92,7 @@ internal class SecretToolExecutor(
                 // Launch may block in the OS. Caller cancellation/deadline never waits on that worker.
                 while (!started.isDone) {
                     currentCoroutineContext().ensureActive()
-                    if (System.nanoTime() >= deadline) return@withContext SecretToolResult.Failed
+                    if (deadline - System.nanoTime() <= 0L) return@withContext SecretToolResult.Failed
                     delay(5)
                 }
                 if (started.isCompletedExceptionally) {
@@ -123,7 +126,7 @@ internal class SecretToolExecutor(
                     rethrowIfError(stdout)
                     rethrowIfError(stderr)
                     process.descendants().use { handles -> handles.forEach { descendants[it.pid()] = it } }
-                    if (overflow.get() || System.nanoTime() >= deadline) return@withContext SecretToolResult.Failed
+                    if (overflow.get() || deadline - System.nanoTime() <= 0L) return@withContext SecretToolResult.Failed
                     delay(10)
                 }
                 process.descendants().use { handles -> handles.forEach { descendants[it.pid()] = it } }
@@ -131,7 +134,7 @@ internal class SecretToolExecutor(
                 rethrowIfError(stdin)
                 rethrowIfError(stdout)
                 rethrowIfError(stderr)
-                val timedOut = System.nanoTime() >= deadline
+                val timedOut = deadline - System.nanoTime() <= 0L
                 cleanCompletion =
                     !timedOut &&
                     !process.isAlive &&
@@ -152,7 +155,12 @@ internal class SecretToolExecutor(
                         error.contains("could not connect", ignoreCase = true)
                 if (!stdin.get()) {
                     return@withContext if (unavailable) {
-                        val output = if (stdout.isCompletedExceptionally) "" else String(stdout.get(), StandardCharsets.UTF_8)
+                        val output =
+                            if (stdout.isCompletedExceptionally) {
+                                ""
+                            } else {
+                                decodeStrictUtf8(stdout.get()) ?: ""
+                            }
                         SecretToolResult.Completed(
                             process.exitValue(),
                             output,
@@ -166,9 +174,12 @@ internal class SecretToolExecutor(
                 if (stdout.isCompletedExceptionally) {
                     return@withContext SecretToolResult.Failed
                 }
+                val decodedStdout =
+                    decodeStrictUtf8(stdout.get())
+                        ?: return@withContext SecretToolResult.Failed
                 SecretToolResult.Completed(
                     process.exitValue(),
-                    String(stdout.get(), StandardCharsets.UTF_8),
+                    decodedStdout,
                     error.isNotEmpty(),
                     unavailable,
                 )
@@ -244,17 +255,19 @@ internal class SecretToolExecutor(
             closeStream("stderr", process.errorStream)
             return
         }
-        val deadline = System.nanoTime() + cleanupMillis * 1_000_000
-        val gracefulDeadline = System.nanoTime() + cleanupMillis * 500_000
+        val now = System.nanoTime()
+        val cleanupNanos = TimeUnit.MILLISECONDS.toNanos(cleanupMillis.coerceAtMost(MAX_DEADLINE_MILLIS))
+        val deadline = now + cleanupNanos
+        val gracefulDeadline = now + (cleanupNanos / 2L)
         if (isolated) signalGroup(process.pid(), "TERM", deadline)
         handles.asReversed().forEach { if (it.isAlive) it.destroy() }
         if (process.isAlive) process.destroy()
-        while ((process.isAlive || handles.any { it.isAlive }) && System.nanoTime() < gracefulDeadline) delay(5)
+        while ((process.isAlive || handles.any { it.isAlive }) && gracefulDeadline - System.nanoTime() > 0L) delay(5)
         // Signal the group even when the parent has already exited and descendants were reparented.
         if (isolated) signalGroup(process.pid(), "KILL", deadline)
         handles.asReversed().forEach { if (it.isAlive) it.destroyForcibly() }
         if (process.isAlive) process.destroyForcibly()
-        while ((process.isAlive || handles.any { it.isAlive }) && System.nanoTime() < deadline) delay(5)
+        while ((process.isAlive || handles.any { it.isAlive }) && deadline - System.nanoTime() > 0L) delay(5)
         // Closing Java pipe streams can contend with a reader lock: never join an unbounded reader/closer.
         daemon("zephyr-secret-close") {
             closeStream("stdin", process.outputStream)
@@ -291,7 +304,7 @@ internal class SecretToolExecutor(
                         .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                         .redirectError(ProcessBuilder.Redirect.DISCARD),
                 )
-            val remaining = ((deadline - System.nanoTime()) / 1_000_000).coerceIn(1, 25)
+            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceIn(1L, 25L)
             if (!killer.waitFor(remaining, TimeUnit.MILLISECONDS)) {
                 killer.destroyForcibly()
             }
@@ -363,6 +376,22 @@ internal class SecretToolExecutor(
         return pgrp == leaderPid || session == leaderPid
     }
 
+    private fun deadlineFromMillis(millis: Long): Long =
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis.coerceAtMost(MAX_DEADLINE_MILLIS))
+
+    private fun decodeStrictUtf8(bytes: ByteArray): String? =
+        try {
+            StandardCharsets.UTF_8
+                .newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+        } catch (failure: CharacterCodingException) {
+            logSecretFailure("stdout-decode", failure)
+            null
+        }
+
     private fun daemon(
         name: String,
         action: () -> Unit,
@@ -374,6 +403,7 @@ internal class SecretToolExecutor(
     }
 }
 
+private const val MAX_DEADLINE_MILLIS = Long.MAX_VALUE / 2 / 1_000_000L
 private val PROC_ROOT: Path = Path.of("/proc")
 
 internal class SecretToolProxyStore(

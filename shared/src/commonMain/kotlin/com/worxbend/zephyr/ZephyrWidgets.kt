@@ -61,6 +61,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
@@ -343,7 +344,7 @@ internal fun ZephyrMetricTile(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                StatusDot(tone)
+                StatusDot(tone, Modifier.clearAndSetSemantics {})
                 Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(
@@ -353,6 +354,65 @@ internal fun ZephyrMetricTile(
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+internal fun ZephyrMetricRow(
+    spacing: Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val contentScale = zephyrContentScale()
+    Layout(
+        modifier = modifier,
+        content = content,
+    ) { measurables, constraints ->
+        if (measurables.isEmpty()) {
+            return@Layout layout(constraints.constrainWidth(0), constraints.constrainHeight(0)) {}
+        }
+        val maxWidth = constraints.maxWidth
+        val breakpointPx = (840.dp * contentScale).roundToPx()
+        val gapPx = spacing.roundToPx()
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        if (!constraints.hasBoundedWidth || maxWidth < breakpointPx) {
+            val itemConstraints =
+                if (constraints.hasBoundedWidth) loose.copy(minWidth = maxWidth, maxWidth = maxWidth) else loose
+            val placeables = measurables.map { it.measure(itemConstraints) }
+            val width =
+                if (constraints.hasBoundedWidth) {
+                    maxWidth
+                } else {
+                    constraints.constrainWidth(placeables.maxOf { it.width })
+                }
+            val height = constraints.constrainHeight(placeables.sumOf { it.height } + gapPx * (placeables.size - 1))
+            layout(width, height) {
+                var y = 0
+                placeables.forEach { placeable ->
+                    placeable.placeRelative(0, y)
+                    y += placeable.height + gapPx
+                }
+            }
+        } else {
+            val totalGap = gapPx * (measurables.size - 1)
+            val availableWidth = (maxWidth - totalGap).coerceAtLeast(0)
+            val baseWidth = availableWidth / measurables.size
+            val remainder = availableWidth % measurables.size
+            // Divide the exact pixel budget across equal tiles so rounding never overflows the row.
+            val placeables =
+                measurables.mapIndexed { index, measurable ->
+                    val itemWidth = baseWidth + if (index < remainder) 1 else 0
+                    measurable.measure(loose.copy(minWidth = itemWidth, maxWidth = itemWidth))
+                }
+            val height = constraints.constrainHeight(placeables.maxOf { it.height })
+            layout(maxWidth, height) {
+                var x = 0
+                placeables.forEach { placeable ->
+                    placeable.placeRelative(x, 0)
+                    x += placeable.width + gapPx
+                }
+            }
         }
     }
 }

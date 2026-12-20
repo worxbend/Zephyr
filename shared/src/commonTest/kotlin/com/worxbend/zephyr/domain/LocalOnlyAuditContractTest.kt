@@ -304,6 +304,70 @@ class LocalOnlyAuditContractTest {
             assertEquals("Candidate read failed.", failuresByCandidate.getValue("gradle").message)
         }
 
+    @Test
+    fun scanWithEmptyTargetsPublishesTerminalProgressOnceWithoutReading() =
+        runTest {
+            val snapshot = listOf(candidate("java"), candidate("gradle"), candidate("kotlin"))
+            val completedJava = candidate("java").copy(remoteEvidence = RemoteEvidenceState.LiveComplete)
+            val gradleFailure = LocalOnlyScanFailure("gradle", "previous error")
+            val initial =
+                LocalOnlyScanProgress(
+                    candidates =
+                        listOf(
+                            LocalOnlyCandidateScanProgress(
+                                "java",
+                                LocalOnlyCandidateScanStatus.Completed,
+                                finding = completedJava,
+                            ),
+                            LocalOnlyCandidateScanProgress(
+                                "gradle",
+                                LocalOnlyCandidateScanStatus.Failed,
+                                failure = gradleFailure,
+                            ),
+                            LocalOnlyCandidateScanProgress("kotlin", LocalOnlyCandidateScanStatus.Active),
+                        ),
+                    running = true,
+                )
+            val publications = mutableListOf<LocalOnlyScanProgress>()
+            var readCount = 0
+
+            val result =
+                LocalOnlyAudit(concurrencyLimit = 2).scan(
+                    installedSnapshot = snapshot,
+                    initialProgress = initial,
+                    targetCandidates = emptySet(),
+                    readCandidate = {
+                        readCount++
+                        error("readCandidate should not be called when targetCandidates is empty")
+                    },
+                    publish = publications::add,
+                )
+
+            assertEquals(0, readCount)
+            assertEquals(1, publications.size)
+            assertEquals(result, publications.single())
+            assertFalse(result.running)
+            assertEquals(listOf("java"), result.trustedFindings.map(Candidate::name))
+            assertEquals(listOf(gradleFailure), result.failures)
+            assertEquals(
+                LocalOnlyCandidateScanStatus.Pending,
+                result.candidates.first { it.candidate == "kotlin" }.status,
+            )
+
+            val emptyPublications = mutableListOf<LocalOnlyScanProgress>()
+            val emptyResult =
+                LocalOnlyAudit(concurrencyLimit = 1).scan(
+                    installedSnapshot = emptyList(),
+                    targetCandidates = emptySet(),
+                    readCandidate = { error("readCandidate should not be called for empty snapshot") },
+                    publish = emptyPublications::add,
+                )
+            assertEquals(1, emptyPublications.size)
+            assertEquals(emptyResult, emptyPublications.single())
+            assertFalse(emptyResult.running)
+            assertTrue(emptyResult.candidates.isEmpty())
+        }
+
     private fun candidate(name: String) =
         Candidate(
             name = name,

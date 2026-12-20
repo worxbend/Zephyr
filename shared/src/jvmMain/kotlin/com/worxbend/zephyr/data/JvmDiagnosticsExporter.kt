@@ -3,6 +3,7 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.domain.DiagnosticsSnapshot
 import com.worxbend.zephyr.domain.SupportBundleExportResult
 import com.worxbend.zephyr.domain.ZEPHYR_VERSION
+import com.worxbend.zephyr.storage.runInterruptibleStorageIo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
@@ -19,20 +20,22 @@ internal class JvmDiagnosticsExporter(
 ) : DiagnosticsExporter {
     override suspend fun export(snapshot: DiagnosticsSnapshot): SupportBundleExportResult =
         withContext(Dispatchers.IO) {
-            val directory = outputDirectory().toAbsolutePath().normalize()
-            Files.createDirectories(directory)
             val timestamp = FILE_TIMESTAMP_FORMAT.format(Instant.ofEpochMilli(clock()).atZone(ZoneId.systemDefault()))
             val content =
                 SensitiveTextRedactor(sensitivePaths() + listOfNotNull(snapshot.sdkmanStatus.home))
                     .redact(snapshot.toSupportText())
             val destination =
-                writeUniqueExportFile(
-                    directory = directory,
-                    stem = "zephyr-support-$timestamp",
-                    extension = ".txt",
-                    content = content,
-                    writeFile = writeFile,
-                )
+                runInterruptibleStorageIo {
+                    val directory = outputDirectory().toAbsolutePath().normalize()
+                    Files.createDirectories(directory)
+                    writeUniqueExportFile(
+                        directory = directory,
+                        stem = "zephyr-support-$timestamp",
+                        extension = ".txt",
+                        content = content,
+                        writeFile = writeFile,
+                    )
+                }
             SupportBundleExportResult(destination.toString())
         }
 }

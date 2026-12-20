@@ -50,6 +50,7 @@ internal class ViewModelReadCoordinator(
     private val detailReadSlot = GenerationJobSlot()
     private val catalogReadSlot = GenerationJobSlot()
     private val storageReadSlot = GenerationJobSlot()
+    private val routeStorageReadSlot = GenerationJobSlot()
     private val storageLease = GenerationLease()
     private val connectivitySlot = GenerationJobSlot()
     private val busyRefreshSlot = GenerationJobSlot()
@@ -63,7 +64,12 @@ internal class ViewModelReadCoordinator(
         detailReadSlot.cancel()
     }
 
+    fun cancelRouteStorageRead() {
+        routeStorageReadSlot.cancel()
+    }
+
     fun cancelStorageReadUpTo(generation: Long) {
+        routeStorageReadSlot.cancel()
         storageReadSlot.cancelUpTo(generation)
         storageLease.cancelUpTo(generation)
     }
@@ -78,6 +84,7 @@ internal class ViewModelReadCoordinator(
         if (storageGenerationUpTo != null) {
             cancelStorageReadUpTo(storageGenerationUpTo)
         } else {
+            routeStorageReadSlot.cancel()
             val cancelledStorageGeneration = storageReadSlot.cancel()
             storageLease.cancelUpTo(cancelledStorageGeneration)
         }
@@ -243,9 +250,13 @@ internal class ViewModelReadCoordinator(
         )
     }
 
-    fun refreshStorage() {
+    fun refreshStorage(queueIfBusy: Boolean = false) {
         if (!workScope.isActive) return
         val requestedGeneration = (state.value as? ZephyrUiState.Ready)?.storageInventoryGeneration ?: return
+        if (queueIfBusy) {
+            launchQueuedRouteStorageRead(requestedGeneration)
+            return
+        }
         var claimedToken: Long? = null
         var claimedState = false
         val clearBusy: () -> Unit = {
@@ -266,37 +277,21 @@ internal class ViewModelReadCoordinator(
                     try {
                         val storageToken = storageLease.claim(requestedGeneration) ?: return@launch
                         claimedToken = storageToken
-                        val candidates = tryClaimStorageScan(requestedGeneration, storageToken) ?: return@launch
+                        val candidates =
+                            tryClaimStorageScan(
+                                generation = requestedGeneration,
+                                storageToken = storageToken,
+                                requireStorageRoute = false,
+                            ) ?: return@launch
                         claimedState = true
                         if (!storageReadSlot.installForGeneration(requestedGeneration, job)) {
                             return@launch
                         }
-                        runCatchingCancellable {
-                            repository.storageInventory(candidates)
-                        }.onSuccess { inventory ->
-                            state.updateReady { ready ->
-                                if (
-                                    ready.storageInventoryGeneration == requestedGeneration &&
-                                    storageLease.isActive(requestedGeneration, storageToken)
-                                ) {
-                                    ready.copy(
-                                        storageInventory = inventory,
-                                        lastOutcome = "Measured ${inventory.versions.size} installed version payload(s).",
-                                    )
-                                } else {
-                                    ready
-                                }
-                            }
-                        }.onFailure { failure ->
-                            onFail(
-                                "Storage inventory failed: ${failureDetail(failure)}",
-                                failure,
-                                {
-                                    it.storageInventoryGeneration == requestedGeneration &&
-                                        storageLease.isActive(requestedGeneration, storageToken)
-                                },
-                            )
-                        }
+                        executeStorageScan(
+                            candidates = candidates,
+                            requestedGeneration = requestedGeneration,
+                            storageToken = storageToken,
+                        )
                     } finally {
                         operationMutex.unlock()
                     }
@@ -312,15 +307,113 @@ internal class ViewModelReadCoordinator(
         job.start()
     }
 
+    private fun launchQueuedRouteStorageRead(requestedGeneration: Long) {
+        val routeGeneration = routeStorageReadSlot.nextGeneration()
+        var claimedToken: Long? = null
+        var claimedState = false
+        val clearBusy: () -> Unit = {
+            claimedToken?.let { token ->
+                if (claimedState) {
+                    clearStorageBusy(requestedGeneration, token)
+                } else {
+                    storageLease.release(requestedGeneration, token)
+                }
+            }
+        }
+        lateinit var job: Job
+        job =
+            launchQueuedOperation(CoroutineStart.LAZY) { onAfterUnlock ->
+                if (!routeStorageReadSlot.isCurrent(routeGeneration)) return@launchQueuedOperation
+                if (storageReadSlot.currentGeneration > requestedGeneration) return@launchQueuedOperation
+                onAfterUnlock(clearBusy)
+                val storageToken = storageLease.claim(requestedGeneration) ?: return@launchQueuedOperation
+                claimedToken = storageToken
+                val candidates =
+                    tryClaimStorageScan(
+                        generation = requestedGeneration,
+                        storageToken = storageToken,
+                        requireStorageRoute = true,
+                    ) ?: return@launchQueuedOperation
+                claimedState = true
+                if (
+                    !routeStorageReadSlot.isCurrent(routeGeneration) ||
+                    !storageReadSlot.installForGeneration(requestedGeneration, job)
+                ) {
+                    return@launchQueuedOperation
+                }
+                executeStorageScan(
+                    candidates = candidates,
+                    requestedGeneration = requestedGeneration,
+                    storageToken = storageToken,
+                    routeGeneration = routeGeneration,
+                )
+            }
+        job.invokeOnCompletion { cause ->
+            if (cause != null) {
+                clearBusy()
+            }
+        }
+        if (routeStorageReadSlot.install(routeGeneration, job)) {
+            job.start()
+        }
+    }
+
+    private suspend fun executeStorageScan(
+        candidates: List<Candidate>,
+        requestedGeneration: Long,
+        storageToken: Long,
+        routeGeneration: Long? = null,
+    ) {
+        val isStillValid: (ZephyrUiState.Ready) -> Boolean = { ready ->
+            ready.storageInventoryGeneration == requestedGeneration &&
+                storageLease.isActive(requestedGeneration, storageToken) &&
+                (routeGeneration == null || (routeStorageReadSlot.isCurrent(routeGeneration) && ready.route == ZephyrRoute.Storage))
+        }
+        runCatchingCancellable {
+            repository.storageInventory(candidates)
+        }.onSuccess { inventory ->
+            state.updateReady { ready ->
+                if (isStillValid(ready)) {
+                    ready.copy(
+                        storageInventory = inventory,
+                        lastOutcome = "Measured ${inventory.versions.size} installed version payload(s).",
+                    )
+                } else {
+                    ready
+                }
+            }
+        }.onFailure { failure ->
+            onFail(
+                "Storage inventory failed: ${failureDetail(failure)}",
+                failure,
+                isStillValid,
+            )
+        }
+    }
+
     private fun tryClaimStorageScan(
         generation: Long,
         storageToken: Long,
+        requireStorageRoute: Boolean,
     ): List<Candidate>? =
         state.tryUpdateReady(default = null) { ready ->
+            val liveOperationIds = currentOperationState().liveOperationIds
+            val blockedByBusy =
+                if (requireStorageRoute) {
+                    ready.liveOperationIds.isNotEmpty() ||
+                        liveOperationIds.isNotEmpty() ||
+                        ready.isRefreshing ||
+                        ready.journalExportInProgress ||
+                        ready.diagnosticsExportInProgress ||
+                        ready.transactionPreviewLoading
+                } else {
+                    ready.hasActiveOrLiveOperation(liveOperationIds)
+                }
             if (
                 ready.storageInventoryGeneration != generation ||
                 !storageLease.isActive(generation, storageToken) ||
-                ready.hasActiveOrLiveOperation(currentOperationState().liveOperationIds)
+                (requireStorageRoute && ready.route != ZephyrRoute.Storage) ||
+                blockedByBusy
             ) {
                 ready to null
             } else {
@@ -373,9 +466,7 @@ internal class ViewModelReadCoordinator(
                     if (current.catalogIsCached && current.catalog.isNotEmpty()) {
                         state.updateReady {
                             if (catalogReadSlot.isCurrent(generation)) {
-                                it
-                                    .withClearedError()
-                                    .copy(lastOutcome = "Showing cached candidate metadata while offline.")
+                                it.copy(lastOutcome = "Showing cached candidate metadata while offline.")
                             } else {
                                 it
                             }
@@ -409,21 +500,32 @@ internal class ViewModelReadCoordinator(
                 }
                 runCatchingCancellable {
                     var refreshPending = effectiveRefreshMetadata
+                    var lastAttemptRefreshedMetadata = false
                     val catalog =
                         retryRead(RetryableReadOperation.CandidateCatalog) {
                             val refreshMetadata = refreshPending
                             refreshPending = false
+                            lastAttemptRefreshedMetadata = refreshMetadata
                             repository.catalog(refreshMetadata = refreshMetadata)
                         }
+                    val hadWarmCache = current.catalogIsCached && current.catalog.isNotEmpty()
+                    val refreshedMetadata = effectiveRefreshMetadata && (lastAttemptRefreshedMetadata || !hadWarmCache)
                     state.updateReady {
                         if (!catalogReadSlot.isCurrent(generation)) {
                             it
-                        } else if (effectiveRefreshMetadata) {
+                        } else if (refreshedMetadata) {
                             it.copy(
                                 catalog = catalog.withInstalledCandidates(it.candidates),
                                 catalogCachedAtEpochMillis = null,
                                 catalogIsCached = false,
                                 lastOutcome = "Loaded ${catalog.size} SDKMAN packages.",
+                            )
+                        } else if (effectiveRefreshMetadata) {
+                            it.copy(
+                                catalog = catalog.withInstalledCandidates(it.candidates),
+                                catalogCachedAtEpochMillis = current.catalogCachedAtEpochMillis,
+                                catalogIsCached = true,
+                                lastOutcome = "Loaded ${catalog.size} cached SDKMAN packages; metadata refresh did not complete.",
                             )
                         } else {
                             it.copy(
@@ -566,6 +668,7 @@ internal class ViewModelReadCoordinator(
         runExport(
             ExportSpec(
                 slot = journalExportSlot,
+                isBusy = { it.journalExportInProgress },
                 claim = { ready ->
                     when {
                         ready.journalExportInProgress -> {
@@ -577,12 +680,13 @@ internal class ViewModelReadCoordinator(
                         }
 
                         else -> {
-                            ready.withClearedError().copy(journalExportInProgress = true) to ready.operationJournal
+                            ready
+                                .withClearedError(ledgerFailure = currentOperationState().ledgerFailure)
+                                .copy(journalExportInProgress = true) to ready.operationJournal
                         }
                     }
                 },
                 clearBusy = { if (it.journalExportInProgress) it.copy(journalExportInProgress = false) else it },
-                failureLogMessage = "Operation journal export failed.",
                 failurePrefix = "Operation journal export failed",
                 export = { entries -> journalExporter.export(entries) },
                 successOutcome = { result -> "Exported ${result.exportedEntries} journal entries to ${result.path}." },
@@ -594,15 +698,17 @@ internal class ViewModelReadCoordinator(
         runExport(
             ExportSpec(
                 slot = diagnosticsExportSlot,
+                isBusy = { it.diagnosticsExportInProgress },
                 claim = { current ->
                     if (current.diagnosticsExportInProgress) {
                         current to null
                     } else {
-                        current.withClearedError().copy(diagnosticsExportInProgress = true) to current
+                        current
+                            .withClearedError(ledgerFailure = currentOperationState().ledgerFailure)
+                            .copy(diagnosticsExportInProgress = true) to current
                     }
                 },
                 clearBusy = { if (it.diagnosticsExportInProgress) it.copy(diagnosticsExportInProgress = false) else it },
-                failureLogMessage = "Support bundle export failed.",
                 failurePrefix = "Support bundle export failed",
                 export = { ready -> diagnosticsExporter.export(ready.toDiagnosticsSnapshot(clock())) },
                 successOutcome = { result -> "Exported a redacted support bundle to ${result.path}." },
@@ -758,15 +864,24 @@ internal class ViewModelReadCoordinator(
 
     private fun <Payload, Result> runExport(spec: ExportSpec<Payload, Result>) {
         if (!workScope.isActive) return
-        val payload = state.tryUpdateReady(default = null, transform = spec.claim) ?: return
+        val current = state.value as? ZephyrUiState.Ready ?: return
+        if (spec.isBusy(current)) return
         val generation = spec.slot.nextGeneration()
+        var claimed = false
         val clearBusy: () -> Unit = {
-            state.updateReady { ready ->
-                if (spec.slot.isCurrent(generation)) spec.clearBusy(ready) else ready
+            if (claimed) {
+                state.updateReady { ready ->
+                    if (spec.slot.isCurrent(generation)) spec.clearBusy(ready) else ready
+                }
             }
         }
         val job =
             workScope.launch(start = CoroutineStart.LAZY) {
+                val payload =
+                    state.tryUpdateReady(default = null) { ready ->
+                        if (spec.slot.isCurrent(generation)) spec.claim(ready) else ready to null
+                    } ?: return@launch
+                claimed = true
                 try {
                     runCatchingCancellable {
                         spec.export(payload)
@@ -779,16 +894,12 @@ internal class ViewModelReadCoordinator(
                             }
                         }
                     }.onFailure { failure ->
-                        if (spec.slot.isCurrent(generation)) {
-                            ZephyrLogger.warn(spec.failureLogMessage, failure)
-                            state.updateReady { ready ->
-                                if (spec.slot.isCurrent(generation)) {
-                                    spec.clearBusy(ready).withErrorMessage("${spec.failurePrefix}: ${failureDetail(failure)}")
-                                } else {
-                                    ready
-                                }
-                            }
-                        }
+                        clearBusy()
+                        onFail(
+                            "${spec.failurePrefix}: ${failureDetail(failure)}",
+                            failure,
+                            { spec.slot.isCurrent(generation) },
+                        )
                     }
                 } finally {
                     clearBusy()
@@ -801,8 +912,6 @@ internal class ViewModelReadCoordinator(
         }
         if (spec.slot.install(generation, job)) {
             job.start()
-        } else {
-            clearBusy()
         }
     }
 
@@ -840,9 +949,9 @@ internal class ViewModelReadCoordinator(
 
 private data class ExportSpec<Payload, Result>(
     val slot: GenerationJobSlot,
+    val isBusy: (ZephyrUiState.Ready) -> Boolean,
     val claim: (ZephyrUiState.Ready) -> Pair<ZephyrUiState.Ready, Payload?>,
     val clearBusy: (ZephyrUiState.Ready) -> ZephyrUiState.Ready,
-    val failureLogMessage: String,
     val failurePrefix: String,
     val export: suspend (Payload) -> Result,
     val successOutcome: (Result) -> String,

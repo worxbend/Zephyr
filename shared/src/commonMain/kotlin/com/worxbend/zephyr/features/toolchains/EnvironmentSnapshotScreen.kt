@@ -35,6 +35,7 @@ import com.worxbend.zephyr.PageTitle
 import com.worxbend.zephyr.PanelHeading
 import com.worxbend.zephyr.StatusTone
 import com.worxbend.zephyr.ZephyrLazyScrollPane
+import com.worxbend.zephyr.ZephyrMetricRow
 import com.worxbend.zephyr.ZephyrMetricTile
 import com.worxbend.zephyr.ZephyrPanel
 import com.worxbend.zephyr.ZephyrRecordLayout
@@ -250,23 +251,21 @@ internal fun EnvironmentSnapshotScreen(
                 spacing = metrics.spacing,
             ) {
                 item(key = "snapshot-metrics") {
-                    Row(
+                    ZephyrMetricRow(
+                        spacing = metrics.spacing,
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(metrics.spacing),
                     ) {
                         ZephyrMetricTile(
                             label = "Candidates",
                             value = current.candidates.size.toString(),
                             detail = "with installed versions or defaults",
                             tone = StatusTone.Accent,
-                            modifier = Modifier.weight(1f),
                         )
                         ZephyrMetricTile(
                             label = "Installed versions",
                             value = versionCount.toString(),
                             detail = "included in export",
                             tone = StatusTone.Success,
-                            modifier = Modifier.weight(1f),
                         )
                         ZephyrMetricTile(
                             label = "Baseline diff",
@@ -278,7 +277,6 @@ internal fun EnvironmentSnapshotScreen(
                                     "stable candidate-level comparison"
                                 },
                             tone = if (changes.isEmpty()) StatusTone.Success else StatusTone.Warning,
-                            modifier = Modifier.weight(1f),
                         )
                     }
                 }

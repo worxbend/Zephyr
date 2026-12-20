@@ -5,6 +5,7 @@ import com.worxbend.zephyr.domain.containsControlCharacters
 const val ZEPHYR_ACTION_CONTRACT_VERSION = 1
 internal const val MAX_ACTION_ID_LENGTH = 128
 internal const val MAX_ACTION_PARAMETER_VALUE_LENGTH = 512
+private val ACTION_SEGMENT_PATTERN = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
 
 object ZephyrActionIds {
     const val REFRESH_INSTALLED = "zephyr.read.refresh-installed"
@@ -77,15 +78,15 @@ data class ZephyrActionDescriptor(
         }
         when {
             id.startsWith("zephyr.review.") -> {
-                require(id.removePrefix("zephyr.review.").isNotBlank()) {
-                    "Review action descriptor must include an action name: $id"
+                require(ACTION_SEGMENT_PATTERN.matches(id.removePrefix("zephyr.review."))) {
+                    "Review action descriptor must include a valid kebab-case action name: $id"
                 }
                 require(requiresReview) { "Review action descriptor must require review: $id" }
             }
 
             id.startsWith("zephyr.read.") -> {
-                require(id.removePrefix("zephyr.read.").isNotBlank()) {
-                    "Read action descriptor must include an action name: $id"
+                require(ACTION_SEGMENT_PATTERN.matches(id.removePrefix("zephyr.read."))) {
+                    "Read action descriptor must include a valid kebab-case action name: $id"
                 }
                 require(!requiresReview) { "Read action descriptor must not require review: $id" }
             }
@@ -98,10 +99,12 @@ data class ZephyrActionDescriptor(
         }
         require(
             allowedParameters.all {
-                it.isNotBlank() && it.length <= MAX_ACTION_ID_LENGTH && !it.containsControlCharacters()
+                it.length <= MAX_ACTION_ID_LENGTH &&
+                    !it.containsControlCharacters() &&
+                    ACTION_SEGMENT_PATTERN.matches(it)
             },
         ) {
-            "Allowed action parameter names must be non-blank, bounded, and free of control characters."
+            "Allowed action parameter names must be bounded kebab-case identifiers."
         }
     }
 }

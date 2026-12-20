@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicReference
 import java.util.prefs.Preferences
 import javax.swing.JFileChooser
@@ -31,11 +32,21 @@ internal class JvmSdkmanHomeConfigurationService(
 ) : DesktopSdkmanHomeConfigurationService {
     private val committedConfiguredHome = AtomicReference<Path?>(readConfiguredHome())
     private val startupConfiguredHome: Path? = committedConfiguredHome.get()
+    private val observedConfiguredHomes = CopyOnWriteArraySet<String>()
+
+    init {
+        recordObservedHome(startupConfiguredHome)
+    }
 
     override suspend fun configuredPath(): String? =
         withContext(Dispatchers.IO) {
             lock.withLock {
-                readConfiguredHome().also(committedConfiguredHome::set)?.toString()
+                val current = readConfiguredHome()
+                committedConfiguredHome.set(current)
+                if (recordObservedHome(current)) {
+                    invalidateLogRedactor()
+                }
+                current?.toString()
             }
         }
 
@@ -70,6 +81,7 @@ internal class JvmSdkmanHomeConfigurationService(
                     throw primaryFailure
                 }
                 committedConfiguredHome.set(selected)
+                recordObservedHome(selected)
                 invalidateLogRedactor()
                 SdkmanHomeSelectionResult(true, serialized, "Custom SDKMAN home saved. Restart Zephyr to apply it.")
             }
@@ -86,6 +98,7 @@ internal class JvmSdkmanHomeConfigurationService(
                     preferences.restoreKeyAfterFailure(HOME_KEY, previous, primaryFailure)
                     throw primaryFailure
                 }
+                previous?.takeIf(String::isNotBlank)?.let(::parseAbsolutePathOrNull)?.let(::recordObservedHome)
                 committedConfiguredHome.set(null)
                 invalidateLogRedactor()
                 SdkmanHomeSelectionResult(true, message = "Custom SDKMAN home cleared. Restart Zephyr to use automatic discovery.")
@@ -109,7 +122,25 @@ internal class JvmSdkmanHomeConfigurationService(
             ?: Path.of(userHome, ".sdkman")
 
     internal fun sensitiveConfiguredHomes(): List<String> =
-        listOfNotNull(startupConfiguredHome?.toString(), committedConfiguredHome.get()?.toString()).distinct()
+        (
+            observedConfiguredHomes.toList() +
+                listOfNotNull(startupConfiguredHome?.toString(), committedConfiguredHome.get()?.toString())
+        ).distinct()
+
+    private fun recordObservedHome(path: Path?): Boolean {
+        val serialized = path?.toString() ?: return false
+        if (serialized in observedConfiguredHomes) return false
+        synchronized(observedConfiguredHomes) {
+            if (serialized in observedConfiguredHomes) return false
+            if (observedConfiguredHomes.size >= MAX_OBSERVED_CONFIGURED_HOMES) {
+                val iterator = observedConfiguredHomes.iterator()
+                if (iterator.hasNext()) {
+                    observedConfiguredHomes.remove(iterator.next())
+                }
+            }
+            return observedConfiguredHomes.add(serialized)
+        }
+    }
 
     private fun readConfiguredHome(): Path? =
         preferences
@@ -119,6 +150,7 @@ internal class JvmSdkmanHomeConfigurationService(
 
     private companion object {
         const val HOME_KEY = "custom-sdkman-home"
+        const val MAX_OBSERVED_CONFIGURED_HOMES = 64
     }
 }
 

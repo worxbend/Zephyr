@@ -4,11 +4,14 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+import build_site
 from build_site import _validate_input_path, build, main, release_values, render
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -366,6 +369,148 @@ class SiteBuildTest(unittest.TestCase):
             self.assertIn("Site build failed:", stderr.getvalue())
             self.assertIn("subdirectory of the repository build directory", stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_output_rejects_regular_file_target_and_regular_file_ancestor(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            root = Path(tmp) / "repo"
+            self.make_source(root)
+            build_dir = root / "build"
+            build_dir.mkdir()
+            file_target = build_dir / "site"
+            file_target.write_text("regular-file-sentinel", encoding="utf-8")
+            with self.subTest(case="regular_file_target"), self.assertRaisesRegex(ValueError, "must be a directory"):
+                build(root, file_target, self.release)
+            self.assertEqual(file_target.read_text(encoding="utf-8"), "regular-file-sentinel")
+
+            with self.subTest(case="regular_file_ancestor"), self.assertRaisesRegex(ValueError, "must be a directory"):
+                build(root, file_target / "nested", self.release)
+            self.assertEqual(file_target.read_text(encoding="utf-8"), "regular-file-sentinel")
+
+            file_target.unlink()
+            build_dir.rmdir()
+            build_dir.write_text("build-file-sentinel", encoding="utf-8")
+            with self.subTest(case="regular_file_build_root"), self.assertRaisesRegex(ValueError, "must be a directory"):
+                build(root, build_dir / "site", self.release)
+            self.assertEqual(build_dir.read_text(encoding="utf-8"), "build-file-sentinel")
+
+    def test_relative_output_resolves_against_repo_root_from_non_repo_cwd(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            self.make_source(root)
+            elsewhere = base / "elsewhere"
+            elsewhere.mkdir()
+            release_file = base / "release.json"
+            release_file.write_text(json.dumps(self.release), encoding="utf-8")
+
+            original_cwd = os.getcwd()
+            os.chdir(elsewhere)
+            try:
+                build(root, Path("build/site-relative"), self.release, "rel-build-sha")
+                repo_output = root / "build/site-relative"
+                self.assertTrue((repo_output / "index.html").is_file())
+                self.assertFalse((elsewhere / "build").exists())
+
+                stdout = io.StringIO()
+                with (
+                    mock.patch.object(build_site, "ROOT", root),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    code = main(
+                        [
+                            "--release-json",
+                            str(release_file),
+                            "--output",
+                            "build/site-cli-relative",
+                            "--source-sha",
+                            "rel-cli-sha",
+                        ]
+                    )
+                self.assertEqual(code, 0)
+                cli_output = root / "build/site-cli-relative"
+                self.assertTrue((cli_output / "index.html").is_file())
+                self.assertEqual(
+                    json.loads((cli_output / "build-meta.json").read_text(encoding="utf-8"))["source_sha"],
+                    "rel-cli-sha",
+                )
+                self.assertFalse((elsewhere / "build").exists())
+            finally:
+                os.chdir(original_cwd)
+
+    def test_output_rejects_dotdot_traversal_across_symlinked_build_child(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            self.make_source(root)
+            external_parent = base / "external"
+            external_child = external_parent / "linked-target"
+            external_child.mkdir(parents=True)
+            external_sentinel = external_parent / "site/index.html"
+            external_sentinel.parent.mkdir(parents=True)
+            external_sentinel.write_text("external-sentinel", encoding="utf-8")
+
+            build_dir = root / "build"
+            build_dir.mkdir()
+            alias = build_dir / "alias"
+            alias.symlink_to(external_child, target_is_directory=True)
+            existing_site = build_dir / "site"
+            existing_site.mkdir()
+            (existing_site / "index.html").write_text("existing-site", encoding="utf-8")
+
+            for candidate in (
+                alias / "../site",
+                Path("build/alias/../site"),
+                build_dir / "other/../site",
+            ):
+                with self.subTest(candidate=str(candidate)), self.assertRaisesRegex(ValueError, r"\.\."):
+                    build(root, candidate, self.release)
+            self.assertEqual(external_sentinel.read_text(encoding="utf-8"), "external-sentinel")
+            self.assertEqual((existing_site / "index.html").read_text(encoding="utf-8"), "existing-site")
+
+    def test_existing_output_is_preserved_and_staging_cleaned_on_mid_build_failure(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            root = Path(tmp) / "repo"
+            self.make_source(root)
+            output = root / "build/site"
+            output.mkdir(parents=True)
+            (output / "index.html").write_text("previous-release", encoding="utf-8")
+
+            real_copyfile = shutil.copyfile
+            calls = {"count": 0}
+
+            def failing_copyfile(src, dst, *args, **kwargs):
+                calls["count"] += 1
+                if calls["count"] == 2:
+                    raise OSError("simulated disk full during staging")
+                return real_copyfile(src, dst, *args, **kwargs)
+
+            with (
+                mock.patch.object(build_site.shutil, "copyfile", side_effect=failing_copyfile),
+                self.assertRaisesRegex(OSError, "simulated disk full"),
+            ):
+                build(root, output, self.release, "failed-sha")
+
+            self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous-release")
+            self.assertEqual(sorted(p.name for p in output.parent.iterdir()), ["site"])
+
+            # Verify rollback also preserves existing output if swapping staging into place fails.
+            real_replace = os.replace
+            replace_calls = {"count": 0}
+
+            def failing_swap(src, dst):
+                replace_calls["count"] += 1
+                if replace_calls["count"] == 2:
+                    raise OSError("simulated swap failure")
+                return real_replace(src, dst)
+
+            with (
+                mock.patch.object(build_site.os, "replace", side_effect=failing_swap),
+                self.assertRaisesRegex(OSError, "simulated swap failure"),
+            ):
+                build(root, output, self.release, "failed-swap-sha")
+
+            self.assertEqual((output / "index.html").read_text(encoding="utf-8"), "previous-release")
+            self.assertEqual(sorted(p.name for p in output.parent.iterdir()), ["site"])
 
 
 if __name__ == "__main__":

@@ -197,6 +197,9 @@ class SnapInputsTest(unittest.TestCase):
         (root / "snap/snapcraft.yaml").write_text("name: zephyr\n")
         (root / "packaging/linux").mkdir(parents=True, exist_ok=True)
         (root / "packaging/linux/com.worxbend.zephyr.desktop").write_text("[Desktop Entry]\nName=Zephyr\n")
+        (root / "packaging/linux/com.worxbend.zephyr.metainfo.xml").write_text(
+            f'<component><id>com.worxbend.zephyr</id><releases><release version="{version}"/></releases></component>'
+        )
         image = root / snap_support.APP_PATH
         self._write_elf(image / "bin/com.worxbend.zephyr", machine, executable=True)
         self._write_elf(image / "lib/runtime/lib/server/libjvm.so", machine)
@@ -258,6 +261,36 @@ class SnapInputsTest(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "version mismatch"):
                 snap_support.prepare(root, Path(directory) / "stage-cfg-ver", "amd64")
+
+    def test_prepare_rejects_missing_or_mismatched_appstream_before_staging(self):
+        import snap_support
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            self._populate_prebuilt_project(root, "1.2.4", "amd64")
+            metainfo = root / "packaging/linux/com.worxbend.zephyr.metainfo.xml"
+
+            stage_missing = Path(directory) / "stage-missing-appstream"
+            metainfo.unlink()
+            with self.assertRaisesRegex(ValueError, "Snap content missing"):
+                snap_support.prepare(root, stage_missing, "amd64")
+            self.assertFalse(stage_missing.exists(), "Failed prepare must not stage files")
+
+            stage_bad_ver = Path(directory) / "stage-bad-appstream-ver"
+            metainfo.write_text(
+                '<component><id>com.worxbend.zephyr</id><releases><release version="1.2.3"/></releases></component>'
+            )
+            with self.assertRaisesRegex(ValueError, "AppStream release version mismatch"):
+                snap_support.prepare(root, stage_bad_ver, "amd64")
+            self.assertFalse(stage_bad_ver.exists(), "Failed prepare must not stage files")
+
+            stage_bad_id = Path(directory) / "stage-bad-appstream-id"
+            metainfo.write_text(
+                '<component><id>com.example.other</id><releases><release version="1.2.4"/></releases></component>'
+            )
+            with self.assertRaisesRegex(ValueError, "AppStream application ID mismatch"):
+                snap_support.prepare(root, stage_bad_id, "amd64")
+            self.assertFalse(stage_bad_id.exists(), "Failed prepare must not stage files")
 
     def test_validate_rejects_missing_http_module_missing_desktop_and_wrong_skiko_arch(self):
         import os
@@ -346,6 +379,30 @@ class SnapInputsTest(unittest.TestCase):
                 )
             with self.assertRaisesRegex(ValueError, "AppStream release version mismatch"):
                 run_with_mutation(wrong_appstream_version)
+
+            outside_lib = tmp / "host-libX11.so.6"
+            outside_lib.write_bytes(b"host so")
+
+            def escaping_bundled_library_symlink(unpacked: Path) -> None:
+                lib = unpacked / "usr/lib/x86_64-linux-gnu/libX11.so.6"
+                lib.unlink()
+                lib.symlink_to(outside_lib)
+            with self.assertRaisesRegex(ValueError, "Required bundled dependency is missing: libX11.so.6"):
+                run_with_mutation(escaping_bundled_library_symlink)
+
+            def symlink_loop_bundled_library(unpacked: Path) -> None:
+                lib = unpacked / "usr/lib/x86_64-linux-gnu/libX11.so.6"
+                lib.unlink()
+                lib.symlink_to("libX11.so.6")
+            with self.assertRaisesRegex(ValueError, "Required bundled dependency is missing: libX11.so.6"):
+                run_with_mutation(symlink_loop_bundled_library)
+
+            def internal_symlink_bundled_library(unpacked: Path) -> None:
+                lib = unpacked / "usr/lib/x86_64-linux-gnu/libX11.so.6"
+                target = unpacked / "usr/lib/x86_64-linux-gnu/libX11.so.6.4.0"
+                lib.rename(target)
+                lib.symlink_to("libX11.so.6.4.0")
+            run_with_mutation(internal_symlink_bundled_library)
 
     def test_main_catches_yaml_error_and_runtime_error_cleanly(self):
         import contextlib

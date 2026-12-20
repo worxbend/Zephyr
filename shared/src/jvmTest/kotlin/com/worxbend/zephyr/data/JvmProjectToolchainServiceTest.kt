@@ -2,6 +2,7 @@ package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.settings.ProjectWorkspaceReference
+import com.worxbend.zephyr.testScratchDirectory
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -14,7 +15,7 @@ class JvmProjectToolchainServiceTest {
     @Test
     fun reloadsPinnedSdkmanRcFromCanonicalProjectDirectory() =
         runBlocking {
-            val root = Files.createTempDirectory("zephyr-workspace-")
+            val root = testScratchDirectory("zephyr-workspace-")
             try {
                 val project = Files.createDirectory(root.resolve("backend"))
                 val sdkmanRc = project.resolve(".sdkmanrc")
@@ -37,7 +38,7 @@ class JvmProjectToolchainServiceTest {
     @Test
     fun rejectsSymlinkedOrMisnamedWorkspaceFiles() =
         runBlocking {
-            val root = Files.createTempDirectory("zephyr-workspace-unsafe-")
+            val root = testScratchDirectory("zephyr-workspace-unsafe-")
             try {
                 val project = Files.createDirectory(root.resolve("project"))
                 val real = project.resolve("toolchain")
@@ -107,7 +108,7 @@ class JvmProjectToolchainServiceTest {
     @Test
     fun chooseAndWriteCountsDeduplicatedExportedTargets() =
         runBlocking {
-            val root = Files.createTempDirectory("zephyr-sdkmanrc-dedup-")
+            val root = testScratchDirectory("zephyr-sdkmanrc-dedup-")
             try {
                 val destination = root.resolve(".sdkmanrc")
                 val dialogs =

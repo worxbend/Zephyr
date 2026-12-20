@@ -1,11 +1,16 @@
 package com.worxbend.zephyr.sdkman
 
+import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateVersion
 import com.worxbend.zephyr.domain.DiskImpactKind
 import com.worxbend.zephyr.domain.EstimateConfidence
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.IntegrityCheckId
 import com.worxbend.zephyr.domain.IntegrityStatus
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
+import com.worxbend.zephyr.domain.ProtectedVersion
+import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.SdkmanCommandAction
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.StorageMeasurement
@@ -353,6 +358,251 @@ class SdkmanDiskEstimateSafetyTest {
                 assertTrue("gradle" in listCandChecks[IntegrityCheckId.VersionEntries]?.detail.orEmpty())
             } finally {
                 FileSystem.SYSTEM.deleteRecursively(rootNio.toString().toPath())
+            }
+        }
+
+    @Test
+    fun integrityChecksFailClosedAndSkipChildProbesForMissingFileOrSymlinkedSdkmanHome() {
+        val rootNio = sdkmanTestDirectory("sdkman-integrity-home-guard-")
+        try {
+            val missingHome = rootNio.resolve("does-not-exist").toString().toPath()
+            val regularFileHome = rootNio.resolve("regular-home")
+            Files.writeString(regularFileHome, "not-a-dir")
+            val realTarget = rootNio.resolve("real-target")
+            Files.createDirectories(realTarget.resolve("candidates/gradle/8.0"))
+            Files.createDirectories(realTarget.resolve("bin"))
+            Files.writeString(realTarget.resolve("bin/sdkman-init.sh"), "# init\n")
+            val symlinkHome = rootNio.resolve("symlink-home")
+            Files.createSymbolicLink(symlinkHome, realTarget)
+
+            val aliasParent = rootNio.resolve("alias-parent")
+            val realParent = rootNio.resolve("real-parent")
+            Files.createDirectories(realParent.resolve("home/candidates"))
+            Files.createSymbolicLink(aliasParent, realParent)
+            val homeUnderSymlinkParent = aliasParent.resolve("home")
+
+            val cases =
+                listOf(
+                    "missing" to missingHome,
+                    "regular-file" to regularFileHome.toString().toPath(),
+                    "direct-symlink" to symlinkHome.toString().toPath(),
+                    "symlink-parent" to homeUnderSymlinkParent.toString().toPath(),
+                )
+            for ((label, badHome) in cases) {
+                val probedPaths = mutableListOf<Path>()
+                val recordingFs =
+                    object : ForwardingFileSystem(FileSystem.SYSTEM) {
+                        override fun metadataOrNull(path: Path): FileMetadata? {
+                            probedPaths += path
+                            return super.metadataOrNull(path)
+                        }
+
+                        override fun list(dir: Path): List<Path> {
+                            probedPaths += dir
+                            return super.list(dir)
+                        }
+                    }
+                val checks =
+                    SdkmanStorageAndIntegrity(recordingFs)
+                        .integrityChecks(badHome) { _, _, _ -> error("inspectCurrentLink must not run for invalid home ($label)") }
+                        .associateBy { it.id }
+
+                assertEquals(IntegrityStatus.Failed, checks[IntegrityCheckId.RequiredScripts]?.status, label)
+                assertEquals(IntegrityStatus.Failed, checks[IntegrityCheckId.CandidatesDirectory]?.status, label)
+                assertEquals(IntegrityStatus.Failed, checks[IntegrityCheckId.CandidateEntries]?.status, label)
+                assertEquals(IntegrityStatus.Failed, checks[IntegrityCheckId.VersionEntries]?.status, label)
+                assertEquals(IntegrityStatus.Failed, checks[IntegrityCheckId.DefaultLinks]?.status, label)
+                assertTrue(
+                    probedPaths.all { it == badHome },
+                    "Expected no child probes for $label sdkmanHome, but probed: $probedPaths",
+                )
+            }
+        } finally {
+            FileSystem.SYSTEM.deleteRecursively(rootNio.toString().toPath())
+        }
+    }
+
+    @Test
+    fun storageInventoryDeduplicatesDuplicateCandidateVersionRowsFailClosed() =
+        runBlocking {
+            withInstallations { home ->
+                val storage = SdkmanStorageAndIntegrity(FileSystem.SYSTEM)
+                val candidatesWithDuplicates =
+                    listOf(
+                        Candidate(
+                            name = "gradle",
+                            displayName = "Gradle",
+                            kind = CandidateKind.Sdk,
+                            installedVersions =
+                                listOf(
+                                    CandidateVersion(
+                                        version = "8.0",
+                                        isInstalled = true,
+                                        isDefault = false,
+                                        remoteAvailability = RemoteAvailability.LocalOnly,
+                                    ),
+                                    CandidateVersion(
+                                        version = "8.0",
+                                        isInstalled = true,
+                                        isDefault = false,
+                                        remoteAvailability = RemoteAvailability.Available,
+                                    ),
+                                    CandidateVersion(
+                                        version = "9.0",
+                                        isInstalled = true,
+                                        isDefault = false,
+                                        remoteAvailability = RemoteAvailability.LocalOnly,
+                                    ),
+                                ),
+                            defaultVersion = null,
+                            hasLocalOnlyVersions = true,
+                            localOnlyVersionCount = 2,
+                            localOnlyVersions = listOf("8.0", "9.0"),
+                        ),
+                        Candidate(
+                            name = "gradle",
+                            displayName = "Gradle",
+                            kind = CandidateKind.Sdk,
+                            installedVersions =
+                                listOf(
+                                    CandidateVersion(
+                                        version = "8.0",
+                                        isInstalled = true,
+                                        isDefault = true,
+                                        remoteAvailability = RemoteAvailability.LocalOnly,
+                                    ),
+                                    CandidateVersion(
+                                        version = "9.0",
+                                        isInstalled = true,
+                                        isDefault = false,
+                                        remoteAvailability = RemoteAvailability.LocalOnly,
+                                    ),
+                                ),
+                            defaultVersion = "8.0",
+                            hasLocalOnlyVersions = true,
+                            localOnlyVersionCount = 2,
+                            localOnlyVersions = listOf("8.0", "9.0"),
+                        ),
+                    )
+                val inventory =
+                    storage.storageInventory(
+                        sdkmanHome = home,
+                        candidates = candidatesWithDuplicates,
+                        protected = setOf(ProtectedVersion("gradle", "9.0")),
+                        versionPathState = { _, _ -> PathPostcondition.Satisfied },
+                        checkActive = {},
+                    )
+                assertEquals(2, inventory.versions.size)
+                val byVersion = inventory.versions.associateBy { it.version }
+
+                val v8 = byVersion.getValue("8.0")
+                assertTrue(v8.isDefault, "Duplicate row with isDefault=true must be preserved fail-closed")
+                assertEquals(
+                    RemoteAvailability.Unknown,
+                    v8.remoteAvailability,
+                    "Disagreeing LocalOnly vs Available duplicates must fail closed to Unknown",
+                )
+                assertEquals(StorageMeasurement.Exact(17L), v8.measurement)
+
+                val v9 = byVersion.getValue("9.0")
+                assertTrue(v9.isProtected)
+                assertEquals(
+                    RemoteAvailability.LocalOnly,
+                    v9.remoteAvailability,
+                    "Agreeing LocalOnly duplicates preserve LocalOnly",
+                )
+                assertEquals(StorageMeasurement.Exact(17L), v9.measurement)
+            }
+        }
+
+    @Test
+    fun estimateDiskImpactCoversHappyPathSizingMediansMultiCleanAndInvalidIdentifierGuard() =
+        runBlocking {
+            val root = sdkmanTestDirectory("sdkman-disk-happy-").toString().toPath()
+            try {
+                // Gradle: 3 siblings (10, 30, 100 bytes) -> odd median = 30
+                for ((ver, size) in listOf("7.0" to 10, "8.0" to 30, "9.0" to 100)) {
+                    val dir = root / "candidates" / "gradle" / ver
+                    FileSystem.SYSTEM.createDirectories(dir)
+                    FileSystem.SYSTEM.write(dir / "payload") { write(ByteArray(size)) }
+                }
+                // Kotlin: 2 siblings (20, 40 bytes) -> even median = 30
+                for ((ver, size) in listOf("2.4.0" to 20, "2.5.0" to 40)) {
+                    val dir = root / "candidates" / "kotlin" / ver
+                    FileSystem.SYSTEM.createDirectories(dir)
+                    FileSystem.SYSTEM.write(dir / "payload") { write(ByteArray(size)) }
+                }
+
+                val repo = repository(FileSystem.SYSTEM, root)
+
+                // 1. Install with zero siblings -> Unknown
+                val zeroSiblingInstall = repo.estimateDiskImpact(SdkmanTransaction.Install("maven", "3.9.9"))
+                assertEquals(DiskImpactKind.Unknown, zeroSiblingInstall.kind)
+                assertEquals(EstimateConfidence.Unknown, zeroSiblingInstall.confidence)
+                assertNull(zeroSiblingInstall.bytes)
+
+                // 2. BatchInstall sibling median across odd + even sibling counts (30 + 30 = 60)
+                val batchInstall =
+                    repo.estimateDiskImpact(
+                        SdkmanTransaction.BatchInstall(
+                            listOf(
+                                InstallTarget("gradle", "10.0"),
+                                InstallTarget("kotlin", "2.6.0"),
+                            ),
+                        ),
+                    )
+                assertEquals(DiskImpactKind.Required, batchInstall.kind)
+                assertEquals(EstimateConfidence.Estimated, batchInstall.confidence)
+                assertEquals(60L, batchInstall.bytes)
+
+                // 3. BatchUninstall happy-path exact sum (10 + 40 = 50)
+                val batchUninstall =
+                    repo.estimateDiskImpact(
+                        SdkmanTransaction.BatchUninstall(
+                            listOf(
+                                UninstallTarget("gradle", "7.0"),
+                                UninstallTarget("kotlin", "2.5.0"),
+                            ),
+                        ),
+                    )
+                assertEquals(DiskImpactKind.Reclaimable, batchUninstall.kind)
+                assertEquals(EstimateConfidence.Exact, batchUninstall.confidence)
+                assertEquals(50L, batchUninstall.bytes)
+
+                // 4. Multi-version CleanLocalOnly happy-path exact sum (10 + 30 = 40)
+                val multiClean = repo.estimateDiskImpact(SdkmanTransaction.CleanLocalOnly("gradle", listOf("7.0", "8.0")))
+                assertEquals(DiskImpactKind.Reclaimable, multiClean.kind)
+                assertEquals(EstimateConfidence.Exact, multiClean.confidence)
+                assertEquals(40L, multiClean.bytes)
+                assertTrue("2 selected local version directories" in multiClean.explanation, multiClean.explanation)
+
+                // 5. Invalid identifier guard in reclaimableEstimate
+                val storage = SdkmanStorageAndIntegrity(FileSystem.SYSTEM)
+                val badCandidate =
+                    storage.reclaimableEstimate(
+                        sdkmanHome = root,
+                        candidate = "../gradle",
+                        versions = listOf("8.0"),
+                        availableBytes = 1024L,
+                        versionPathState = { _, _ -> PathPostcondition.Satisfied },
+                    )
+                assertEquals(DiskImpactKind.Unknown, badCandidate.kind)
+                assertEquals(EstimateConfidence.Unknown, badCandidate.confidence)
+                assertNull(badCandidate.bytes)
+
+                val badVersion =
+                    storage.reclaimableEstimate(
+                        sdkmanHome = root,
+                        candidate = "gradle",
+                        versions = listOf("8.0", "../9.0"),
+                        availableBytes = 1024L,
+                        versionPathState = { _, _ -> PathPostcondition.Satisfied },
+                    )
+                assertEquals(DiskImpactKind.Unknown, badVersion.kind)
+                assertEquals(EstimateConfidence.Unknown, badVersion.confidence)
+                assertNull(badVersion.bytes)
+            } finally {
+                FileSystem.SYSTEM.deleteRecursively(root)
             }
         }
 

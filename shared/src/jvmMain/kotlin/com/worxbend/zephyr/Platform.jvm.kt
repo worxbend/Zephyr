@@ -104,6 +104,10 @@ internal suspend fun readGsettings(
                 if (readResult.isDone) {
                     val outcome = unwrapReadResult(readResult) ?: break
                     if (outcome.limitReached) {
+                        if (!started.isAlive) {
+                            recordDescendants(started, knownDescendants)
+                            completedNormally = knownDescendants.values.none(ProcessHandle::isAlive)
+                        }
                         output =
                             if (!started.isAlive && started.exitValue() != 0) {
                                 null
@@ -186,14 +190,15 @@ private fun cleanupProcess(
         return
     }
     recordDescendants(process, knownDescendants)
+    if (isolated) {
+        // Signal the process group before destroying the leader so the live leader pins PGID == process.pid().
+        signalProcessGroupKill(process.pid(), signalLauncher)
+    }
     knownDescendants.values.toList().asReversed().forEach { descendant ->
         if (descendant.isAlive) descendant.destroyForcibly()
     }
     if (process.isAlive) {
         process.destroyForcibly()
-    }
-    if (isolated) {
-        signalProcessGroupKill(process.pid(), signalLauncher)
     }
     // Closing Java pipe streams can contend with a blocked reader lock: never join an unbounded reader/closer.
     Thread(

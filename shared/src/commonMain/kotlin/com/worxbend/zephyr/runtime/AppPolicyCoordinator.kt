@@ -9,6 +9,7 @@ import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.settings.AppSettingsStore
 import com.worxbend.zephyr.settings.CleanupGracePeriod
+import com.worxbend.zephyr.settings.SettingsFailureReason
 import com.worxbend.zephyr.settings.SettingsSaveStatus
 import com.worxbend.zephyr.settings.reconcileLocalOnlyObservations
 import com.worxbend.zephyr.viewmodel.ZephyrUiState
@@ -89,7 +90,10 @@ class AppPolicyCoordinator(
 
     private fun launchLocalOnlyObservationPolicy(states: StateFlow<ZephyrUiState>) {
         scope.launch {
-            settings.saveStatus.first { it !is SettingsSaveStatus.Loading }
+            settings.saveStatus.first { status ->
+                status !is SettingsSaveStatus.Loading &&
+                    !(status is SettingsSaveStatus.Failed && status.reason == SettingsFailureReason.Load)
+            }
             combine(
                 states
                     .map { (it as? ZephyrUiState.Ready)?.localOnlyScanProgress?.trustedFindings.orEmpty() }
@@ -115,7 +119,15 @@ class AppPolicyCoordinator(
                                 .filter(::isValidSdkmanVersion)
                                 .map { ProtectedVersion(candidate.name, it) }
                         }.toSet()
-                val observedAt = clock().coerceAtLeast(0L)
+                val observedAt =
+                    try {
+                        clock().coerceAtLeast(0L)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        ZephyrLogger.warn("Unable to read wall clock for local-only observation reconciliation.", failure)
+                        return@collect
+                    }
                 settings.update { it.reconcileLocalOnlyObservations(targets, observedAt, verified) }
             }
         }

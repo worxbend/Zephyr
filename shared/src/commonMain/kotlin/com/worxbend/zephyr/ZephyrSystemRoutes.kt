@@ -38,7 +38,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
@@ -106,6 +105,14 @@ internal fun OverviewScreen(
     val localOnly = remember(state.candidates) { state.candidates.sumOf { it.localOnlyVersionCount } }
     val desiredState = settings.desiredToolchainState
     val desiredDrift = remember(desiredState, state.candidates) { desiredState?.let { calculateDesiredStateDrift(it, state.candidates) } }
+    val repairActivation =
+        remember(desiredState, desiredDrift) {
+            if (desiredState != null && desiredDrift != null) {
+                desiredState.repairActivationOrNull(desiredDrift)
+            } else {
+                null
+            }
+        }
     val sortedFavoriteCandidates = remember(settings.favoriteCandidates) { settings.favoriteCandidates.sorted() }
     val sortedFavoriteJdkVendors = remember(settings.favoriteJdkVendors) { settings.favoriteJdkVendors.sorted() }
 
@@ -113,7 +120,7 @@ internal fun OverviewScreen(
         modifier = Modifier.fillMaxSize(),
     ) {
         PageTitle("Overview", "Your SDKMAN toolchain at a glance.")
-        OverviewMetricRow(spacing = metrics.spacing, modifier = Modifier.fillMaxWidth()) {
+        ZephyrMetricRow(spacing = metrics.spacing, modifier = Modifier.fillMaxWidth()) {
             ZephyrMetricTile(
                 label = "Default JDK",
                 value = jdk?.defaultVersion ?: "Not set",
@@ -190,16 +197,11 @@ internal fun OverviewScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (desiredDrift.remediationCommands.isNotEmpty()) {
+                            repairActivation?.let { activation ->
                                 ZephyrToolbarButton(
-                                    "Review repair (${desiredDrift.remediationCommands.size})",
+                                    "Review repair (${activation.commands.size})",
                                     onClick = {
-                                        viewModel.requestTransaction(
-                                            SdkmanTransaction.ToolchainActivation(
-                                                profileName = "Desired state · ${desiredState.sourceLabel}",
-                                                commands = desiredDrift.remediationCommands,
-                                            ),
-                                        )
+                                        viewModel.requestTransaction(activation)
                                     },
                                 )
                             }
@@ -301,65 +303,6 @@ internal fun OverviewScreen(
             ZephyrToolbarButton("Refresh local state", onClick = viewModel::refreshInstalled)
             ZephyrToolbarButton("Scan local-only", onClick = viewModel::scanLocalOnly)
             TextButton(onClick = { viewModel.navigate(ZephyrRoute.BatchUninstall) }) { Text("Batch Uninstall") }
-        }
-    }
-}
-
-@Composable
-private fun OverviewMetricRow(
-    spacing: Dp,
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit,
-) {
-    val contentScale = zephyrContentScale()
-    Layout(
-        modifier = modifier,
-        content = content,
-    ) { measurables, constraints ->
-        if (measurables.isEmpty()) {
-            return@Layout layout(constraints.constrainWidth(0), constraints.constrainHeight(0)) {}
-        }
-        val maxWidth = constraints.maxWidth
-        val breakpointPx = (840.dp * contentScale).roundToPx()
-        val gapPx = spacing.roundToPx()
-        val loose = constraints.copy(minWidth = 0, minHeight = 0)
-        if (!constraints.hasBoundedWidth || maxWidth < breakpointPx) {
-            val itemConstraints =
-                if (constraints.hasBoundedWidth) loose.copy(minWidth = maxWidth, maxWidth = maxWidth) else loose
-            val placeables = measurables.map { it.measure(itemConstraints) }
-            val width =
-                if (constraints.hasBoundedWidth) {
-                    maxWidth
-                } else {
-                    constraints.constrainWidth(placeables.maxOf { it.width })
-                }
-            val height = constraints.constrainHeight(placeables.sumOf { it.height } + gapPx * (placeables.size - 1))
-            layout(width, height) {
-                var y = 0
-                placeables.forEach { placeable ->
-                    placeable.placeRelative(0, y)
-                    y += placeable.height + gapPx
-                }
-            }
-        } else {
-            val totalGap = gapPx * (measurables.size - 1)
-            val availableWidth = (maxWidth - totalGap).coerceAtLeast(0)
-            val baseWidth = availableWidth / measurables.size
-            val remainder = availableWidth % measurables.size
-            // Divide the exact pixel budget across equal tiles so rounding never overflows the row.
-            val placeables =
-                measurables.mapIndexed { index, measurable ->
-                    val itemWidth = baseWidth + if (index < remainder) 1 else 0
-                    measurable.measure(loose.copy(minWidth = itemWidth, maxWidth = itemWidth))
-                }
-            val height = constraints.constrainHeight(placeables.maxOf { it.height })
-            layout(maxWidth, height) {
-                var x = 0
-                placeables.forEach { placeable ->
-                    placeable.placeRelative(x, 0)
-                    x += placeable.width + gapPx
-                }
-            }
         }
     }
 }

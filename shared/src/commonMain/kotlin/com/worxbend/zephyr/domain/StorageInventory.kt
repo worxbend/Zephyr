@@ -89,6 +89,16 @@ data class CandidateStorage(
     val displayName: String,
     val versions: List<VersionStorage>,
 ) {
+    init {
+        require(isValidSdkmanCandidateName(candidate)) { "Invalid SDKMAN candidate name." }
+        require(versions.all { it.candidate == candidate }) {
+            "Candidate storage versions must belong to candidate '$candidate'."
+        }
+        require(versions.distinctBy(VersionStorage::version).size == versions.size) {
+            "Candidate storage versions must be unique."
+        }
+    }
+
     val total: StorageTotal = versions.storageTotal()
 }
 
@@ -100,6 +110,9 @@ data class StorageInventory(
     init {
         require(scannedAtEpochMillis >= 0) { "Storage scan timestamp cannot be negative." }
         require(availableBytes == null || availableBytes >= 0) { "Available storage bytes cannot be negative." }
+        require(versions.distinctBy { it.candidate to it.version }.size == versions.size) {
+            "Storage inventory versions must be unique per candidate."
+        }
     }
 
     val total: StorageTotal = versions.storageTotal()

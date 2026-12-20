@@ -119,10 +119,10 @@ def validate_snap(path, version, arch):
     require(lines.count("architectures:") == 1, "Expected one Snap architectures list")
     declared = []
     for line in lines[lines.index("architectures:") + 1:]:
-        match = re.fullmatch(r"\s*-\s*(amd64|arm64)\s*", line)
+        match = re.fullmatch(r"\s*-\s*(.+?)\s*", line)
         if not match:
             break
-        declared.append(match[1])
+        declared.append(match[1].strip("\"'"))
     require(declared == [arch], "Snap architecture metadata mismatch")
     require(re.search(r"^\s+command: usr/lib/zephyr/bin/com\.worxbend\.zephyr\s*$", metadata, re.MULTILINE), "Snap command mismatch")
     application_image(lambda name: output("unsquashfs", "-cat", str(path), name), "usr/lib/zephyr", version, arch)
@@ -167,6 +167,11 @@ def validate_flatpak(path, version, arch):
         require(metadata.get("Application", "name") == APP_ID, "Flatpak application ID mismatch")
         require(metadata.get("Application", "command") == "zephyr", "Flatpak application command mismatch")
         require(metadata.get("Application", "runtime").split("/")[1] == ARCHES[arch][1], "Flatpak runtime architecture mismatch")
+        require(metadata.has_section("Context"), "Flatpak metadata is missing [Context] section")
+        raw_sockets = metadata.get("Context", "sockets", fallback="")
+        sockets = {item.strip() for item in raw_sockets.split(";") if item.strip()}
+        require("x11" in sockets, f"Flatpak metadata [Context] sockets must include x11: {sorted(sockets)}")
+        require("fallback-x11" not in sockets, f"Flatpak metadata [Context] sockets must not use fallback-x11: {sorted(sockets)}")
         if metadata.has_section("Session Bus Policy"):
             forbidden_bus = [
                 bus for bus in metadata.options("Session Bus Policy")

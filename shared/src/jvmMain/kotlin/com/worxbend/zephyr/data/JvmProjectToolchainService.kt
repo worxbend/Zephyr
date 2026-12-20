@@ -3,6 +3,7 @@ package com.worxbend.zephyr.data
 import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.settings.ProjectWorkspaceReference
 import com.worxbend.zephyr.storage.UserDocumentFiles
+import com.worxbend.zephyr.storage.runInterruptibleStorageIo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -37,11 +38,12 @@ internal class JvmProjectToolchainService(
                 } catch (failure: InvalidPathException) {
                     throw IllegalArgumentException("Project workspace path is not a valid filesystem path.", failure)
                 }
-            val path = validateWorkspacePath(rawPath)
+            val path = runInterruptibleStorageIo { validateWorkspacePath(rawPath) }
+            val content = files.readInterruptible(path)
             ProjectWorkspaceDocument(
-                reference = referenceFor(path),
+                reference = referenceForValidatedPath(path),
                 projectDirectory = requireNotNull(path.parent).toString(),
-                sdkmanRc = parseSdkmanRc(path.fileName.toString(), files.read(path)),
+                sdkmanRc = parseSdkmanRc(path.fileName.toString(), content),
             )
         }
 
@@ -60,14 +62,15 @@ internal class JvmProjectToolchainService(
     private suspend fun chooseSdkmanRcPath(): Path? {
         val selected = dialogs.chooseOpen("Choose a project .sdkmanrc", "sdkmanrc")
         currentCoroutineContext().ensureActive()
-        return selected?.let(::validateWorkspacePath)
+        return selected?.let { path -> runInterruptibleStorageIo { validateWorkspacePath(path) } }
     }
 }
 
 actual fun createProjectToolchainService(): ProjectToolchainService = JvmProjectToolchainService()
 
-private fun referenceFor(path: Path): ProjectWorkspaceReference {
-    val validated = validateWorkspacePath(path)
+private fun referenceFor(path: Path): ProjectWorkspaceReference = referenceForValidatedPath(validateWorkspacePath(path))
+
+private fun referenceForValidatedPath(validated: Path): ProjectWorkspaceReference {
     val projectName =
         validated.parent
             ?.fileName

@@ -1,19 +1,22 @@
 # Code quality review and improvement plan
 
-Scope: the checkout based on `ea513da`, plus this local improvement pass.
+Scope: post-`09be7d7` native pure-Kotlin SDKMAN core through the iteration 4
+hardening pass (building on `c792691` and the prior `ea513da` baseline).
 This is a risk-focused source review with local verification, not a complete
 line-by-line audit or a SonarCloud analysis. The contracts in
-[ARCHITECTURE.md](ARCHITECTURE.md) and the Gradle/Compose pins are retained.
-Kotlin was updated from 2.4.0 to 2.4.21 to fix a confirmed dependency advisory.
-This records pre-release verification; scanner and runtime limits below describe
-that pass, not the status of any subsequent release workflow.
+[ARCHITECTURE.md](ARCHITECTURE.md), [docs/SDKMAN_CORE_SPEC.md](docs/SDKMAN_CORE_SPEC.md),
+and the Gradle/Compose pins (Compose Multiplatform 1.11.1, Kotlin 2.4.21,
+ktlint 1.8.0, JaCoCo 0.8.15) are retained.
+This records local verification; scanner and runtime limits below describe
+this pass, not the status of any subsequent release workflow.
 
 ## Relevant skills
 
 Use these skills for the concerns actually present in this repository:
 
-- **`worxbend-repository-context`**: preserve the desktop SDKMAN wrapper,
-  common/JVM boundaries, packaging contracts, and existing verification commands.
+- **`worxbend-repository-context`**: preserve the self-contained pure-Kotlin
+  SDKMAN core, common/JVM boundaries, packaging contracts, and existing
+  verification commands.
 - **`code-review-checklist`**: check correctness, edge cases, security,
   maintainability, resource ownership, and test evidence together.
 - **`kotlin-coroutines-expert`**: review cancellation, application versus route
@@ -84,6 +87,45 @@ pre-operation check, not protection against hostile concurrent filesystem races.
 Stable version validation now uses ASCII digits throughout. Previously, Python's
 Unicode-aware `\d` accepted tags containing non-ASCII digit suffixes.
 
+### Native pure-Kotlin SDKMAN core and iteration 1–4 hardening (post-`09be7d7`)
+
+Commit `09be7d7` replaced the legacy Bash / `sdkman-init.sh` runner and
+`SdkmanListParser.kt` with a self-contained pure-Kotlin SDKMAN API v2 and
+`$SDKMAN_DIR` core (`JdkHttpSdkmanApiClient`, `SdkmanApiResponseParser`,
+`SdkmanArchiveExtractor`, `SdkmanChecksumVerifier`, `SdkmanHookNormalizer`,
+`SdkmanFilesystemManager`, `SdkmanPlatform`, `SdkmanConfigStore`,
+`SdkmanStorageAndIntegrity`, `JvmSdkmanRepository`), verified against pinned
+upstream oracles in [docs/SDKMAN_CORE_SPEC.md](docs/SDKMAN_CORE_SPEC.md).
+
+Iterations 1–4 hardened that core, the application/ViewModel lifecycle, and
+repository verification guards:
+
+- **HTTP transport & proxy isolation (`JdkHttpSdkmanApiClient`):** strict
+  two-phase broker redirects, HTTPS enforcement (loopback HTTP only for
+  injected test endpoints), bounded metadata/artifact streams, cooperative
+  cancellation, no remote `/hooks/` execution, and identity-bound proxy
+  credentials.
+- **Archive & hook safety (`SdkmanArchiveExtractor`, `SdkmanHookNormalizer`):**
+  hardened streaming `.zip` and `.tar.gz`/`.tgz` extraction with zip-slip,
+  symlink-escape, entry-count, and uncompressed-size bounds, plus native layout
+  normalization for single-root bundles, macOS `.jdk/Contents/Home`, and JMC.
+- **Filesystem atomicity & recovery (`SdkmanFilesystemManager`, `SdkmanPlatform`, `JvmSdkmanRepository`):**
+  unified per-operation staging under `$SDKMAN_DIR/tmp/stage/op-<uuid>/`
+  (`<c>-<v>.bin` and `extract/`), staged uninstalls via `stageUninstallVersion`
+  (`tmp/stage/uninstall-<uuid>/` with `current` symlink rollback on move
+  failure), intentional `AtomicMoveNotSupportedException` fallback in
+  `promoteStagedVersion` and `setDefaultLink`, fail-closed `detect()` checks on
+  optional core directories and `bin/sdkman-init.sh`, `linuxarm32sf` and
+  `sdkman_rosetta2_compatible=true` precedence on `darwinarm64` `var/platform`
+  overrides, and single-owner abandoned-artifact sweeps.
+- **Static architecture & packaging guards (`tools/architecture_check.py`, `packaging/`):**
+  expanded `SDKMAN_CORE_NATIVE` process-spawning checks (including
+  `java.awt.Desktop`, proxy/platform helpers, and adapter factories),
+  nonvisual-layer checks (`zephyr.shared.generated.resources`,
+  `androidx.lifecycle`, `androidx.savedstate`, `androidx.navigationevent`),
+  full `jvmMain` `PACKAGE_DIRECTORY` enforcement, and hardened AppImage,
+  Flatpak, Snap, and site-builder validation suites.
+
 ### Repeatable verification
 
 Root `check` now includes `siteBuilderTest`, using a task-owned Python scratch
@@ -93,34 +135,47 @@ scratch directory. Their failures without `TMPDIR` were reproduced first.
 
 ## Verification evidence
 
-- Fresh `env -u TMPDIR ./gradlew check :desktopApp:createDistributable
-  --rerun-tasks --console=plain`: passed, including formatter, architecture,
-  dependency-audit helper regressions, JVM coverage, and desktop compilation.
-- Kotlin JUnit reports: 373 tests in 73 suites; no failures, errors, or skips.
-- Architecture scan: 97 common production files, zero violations; 31 checker tests.
-- Python tools: 48 passing tests, including 12 site-builder and 5 dependency-audit tests.
-- Packaging contracts: 42 passing tests across release, Flatpak, and Snap tooling.
-- Chromium Playwright: 13 passing tests, including responsive layouts, keyboard
-  focus, both architecture states, JavaScript fallback, and automated accessibility.
-- Workflow lint: the CI-pinned actionlint 1.7.12 command passed.
-- Shell and Python syntax checks passed; `git diff --check` passed.
-- `npm --prefix site audit --audit-level=moderate`: zero reported advisories.
-- Resolved Gradle OSV audit: 145 unique Maven package/version pairs, zero reported
-  advisories after the Kotlin patch; runtime, tests, tooling, and build plugins included.
-- Dependency verification: 90 new SHA-256 entries; all 370 previous checksums retained.
-- Native application-image smoke: the production launcher created a visible
-  Zephyr window (2560 × 1604 physical client pixels) and remained alive, using isolated home/preferences,
-  software rendering, and an absent SDKMAN fixture. No fatal error was logged.
+Freshly measured in the offline post-iteration-4 pass:
 
-The default browser-test port was already occupied. Verification used a
-task-owned loopback server on an OS-assigned port through the existing `SITE_URL`
-option, without stopping or trusting the unrelated server.
+- `env -u TMPDIR ./gradlew check --console=plain`: passed, including
+  `kotlinFormatCheck`, `architectureCheck`, `architectureCheckerTest`,
+  `siteBuilderTest`, `dependencyAuditTest`, shared JVM and desktop tests, and
+  JaCoCo JVM coverage reporting.
+- Kotlin JUnit reports: **1,080 tests in 95 suites** (`shared`: **353**
+  `commonTest` tests in **48** suites and **710** `jvmTest` tests in **46**
+  suites; `desktopApp`: **17** tests in **1** suite); zero failures, errors, or
+  skips.
+- Architecture scan (`tools/architecture_check.py`): **108** production
+  `commonMain` Kotlin files and **14** `jvmMain/sdkman` Kotlin files (with full
+  `PACKAGE_DIRECTORY` enforcement across all **42** `jvmMain` Kotlin files),
+  **0 violations**; **54** passing synthetic architecture-checker tests.
+- Python tools (`tools/`): **87** passing tests (**54** architecture-checker,
+  **23** site-builder, **10** dependency-audit).
+- Packaging contracts (`packaging/`): **84** passing tests (**19** release,
+  **22** AppImage, **23** Flatpak, **20** Snap/store-listing).
+- Resolved Gradle dependency inventory (`./gradlew dependencyInventory
+  --no-configuration-cache --console=plain`): **889** coordinate/scope entries
+  across **160** unique Maven package/version pairs (runtime, tests, tooling,
+  and build plugins included); `gradle/verification-metadata.xml` pins **341**
+  SHA-256 checksums across **181** components.
+
+Earlier pre-release checks (not re-executed during this offline pass because
+they require external network/browser/display tooling):
+
+- Chromium Playwright (`site/`): 13 passing tests on the prior pre-release pass
+  against a task-owned loopback server (`SITE_URL`).
+- Workflow lint (CI-pinned `actionlint` 1.7.12), `npm --prefix site audit`, and
+  live OSV lookup (`tools/audit_dependencies.py`) passed on the prior
+  pre-release pass; rerun online before release publication.
+- Native application-image smoke: the production launcher opened a visible
+  Zephyr window (2560 × 1604 physical client pixels) under an isolated home and
+  absent-SDKMAN fixture on the prior pre-release pass.
 
 No real SDKMAN mutation, Secret Service lookup, native package installation,
-release publication, cloud scanner run, or remote issue disposition was performed.
+release publication, live OSV lookup, cloud scanner run, or remote issue
+disposition was performed in this offline pass.
 The application-image startup smoke is not installed-package, graceful-shutdown,
-SDKMAN-operation, or assistive-technology E2E verification. No commit, push, or
-remote scanner execution occurred during this local verification pass.
+SDKMAN-operation, or assistive-technology E2E verification.
 
 ## Follow-up implementation and disposition
 
@@ -197,20 +252,29 @@ JaCoCo 0.8.15 emits XML, HTML, and CSV through `:shared:jvmCoverageReport`, incl
 in shared/root `check`; CI retains coverage and test reports. No source exclusions,
 new percentage threshold, deleted assertion, or skipped test was used.
 
-Measured shared JVM coverage is **66.5% lines** (8,630/12,982) and **48.1% branches**
-(3,393/7,049), including Compose/compiler-generated code. Focused evidence:
+Measured shared JVM coverage from
+`shared/build/reports/jacoco/jvmCoverageReport/jvmCoverageReport.xml` is
+**92.1% lines** (21,533/23,380) and **74.5% branches** (10,061/13,510),
+including Compose/compiler-generated code. Focused evidence:
 
-- Storage: 99.0% lines, 78.6% branches.
-- Settings: 97.3% lines, 67.2% branches.
-- Operation coordination/execution/recovery package: 84.8% lines, 66.1% branches.
-- SDKMAN adapters/parsers: 87.7% lines, 63.6% branches.
-- `OperationRecovery.kt`: 36/40 lines and 24/29 branches.
-- `SdkmanListParser.kt`: 208/212 lines and 165/222 branches.
+- `storage` (`com.worxbend.zephyr.storage`): **91.5% lines** (258/282), **80.9% branches** (123/152).
+- `settings` (`com.worxbend.zephyr.settings`): **97.5% lines** (1,050/1,077), **76.5% branches** (482/630).
+- `application/operation` (operation coordination/execution/recovery): **96.3% lines** (621/645), **87.1% branches** (343/394).
+- `sdkman` (native pure-Kotlin SDKMAN core): **90.5% lines** (4,783/5,283), **73.7% branches** (2,633/3,574).
+- `OperationRecovery.kt`: **98.2% lines** (112/114), **91.0% branches** (91/100).
+- `SdkmanApiResponseParser.kt` (replaces deleted `SdkmanListParser.kt`): **95.8% lines** (253/264), **66.6% branches** (193/290).
+- `JdkHttpSdkmanApiClient.kt`: **93.0% lines** (1,020/1,097), **75.9% branches** (506/667).
+- `SdkmanArchiveExtractor.kt`: **88.8% lines** (852/960), **72.6% branches** (543/748).
+- `SdkmanChecksumVerifier.kt`: **96.9% lines** (93/96), **73.4% branches** (47/64).
+- `SdkmanFilesystemManager.kt`: **86.2% lines** (369/428), **75.0% branches** (204/272).
+- `SdkmanStorageAndIntegrity.kt`: **93.8% lines** (578/616), **78.7% branches** (255/324).
+- `JvmSdkmanRepository.kt`: **87.8% lines** (887/1,010), **72.5% branches** (409/564).
 
 Failing reproductions establish sensitivity to the fixed persistence, path,
-size-boundary, and heading defects. This is regression evidence, not an automated
-mutation score. Broad mutation testing and an agreed coverage threshold remain
-future quality-policy decisions, not findings silently marked as passing.
+size-boundary, protocol/archive security, and heading defects. This is
+regression evidence, not an automated mutation score. Broad mutation testing
+and an agreed coverage threshold remain future quality-policy decisions, not
+findings silently marked as passing.
 
 ### 6. Performance and desktop accessibility — baselines and concrete fix
 

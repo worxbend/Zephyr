@@ -63,6 +63,13 @@ fi
             'JAVA_VERSION="21.0.11"\n'
             'MODULES="java.base java.datatransfer java.xml java.prefs java.desktop java.logging java.net.http jdk.crypto.ec"\n'
         )
+        self.metainfo = self.root / "packaging/linux/com.worxbend.zephyr.metainfo.xml"
+        self.metainfo.parent.mkdir(parents=True, exist_ok=True)
+        self.metainfo.write_text(
+            '<component><id>com.worxbend.zephyr</id>'
+            '<releases><release version="1.1.0" date="2026-10-07"/></releases>'
+            '</component>\n'
+        )
         gradle = self.root / "gradlew"
         gradle.write_text('#!/usr/bin/env bash\nprintf "GRADLE SHOULD NOT RUN\\n" >> "$CALLS"\nexit 99\n')
         gradle.chmod(0o755)
@@ -168,6 +175,34 @@ fi
         self.skiko_x64.write_text("not an elf\n")
         self.reject("Not a little-endian ELF64")
 
+    def test_rejects_extra_foreign_skiko_library(self):
+        foreign_skiko = self.image / "lib/app/libskiko-linux-arm64.so"
+        self.binary(foreign_skiko, 183)
+        self.reject("Expected exact native Skiko library")
+        foreign_skiko.unlink()
+
+    def test_rejects_missing_invalid_or_mismatched_appstream_metainfo(self):
+        self.metainfo.unlink()
+        self.reject("AppStream metadata is missing")
+
+        self.metainfo.write_text("<not-closed")
+        self.reject("AppStream metadata is invalid")
+
+        self.metainfo.write_text(
+            '<component><id>com.example.other</id>'
+            '<releases><release version="1.1.0"/></releases></component>\n'
+        )
+        self.reject("AppStream metadata is invalid")
+
+        self.metainfo.write_text('<component><id>com.worxbend.zephyr</id><releases/></component>\n')
+        self.reject("AppStream metadata is invalid")
+
+        self.metainfo.write_text(
+            '<component><id>com.worxbend.zephyr</id>'
+            '<releases><release version="1.0.9"/><release version="1.1.0"/></releases></component>\n'
+        )
+        self.reject("AppStream latest release version '1.0.9' does not match requested '1.1.0'")
+
     def test_rejects_missing_runtime_release_or_required_modules(self):
         self.runtime_release.unlink()
         self.reject("runtime release file is missing")
@@ -253,6 +288,28 @@ fi
         self.assertNotIn("org.freedesktop.Flatpak", manifest)
         self.assertIn("--filesystem=home", manifest)
         self.assertIn("--share=network", manifest)
+
+    def test_manifest_exposes_x11_socket_without_fallback_x11_or_wayland(self):
+        manifest = Path(__file__).with_name("com.worxbend.zephyr.yml").read_text()
+        finish_args = []
+        in_finish_args = False
+        for line in manifest.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if line.startswith("finish-args:"):
+                in_finish_args = True
+                continue
+            if in_finish_args:
+                if line.startswith(" ") and stripped.startswith("- "):
+                    finish_args.append(stripped[2:].strip())
+                else:
+                    break
+        self.assertIn("--socket=x11", finish_args)
+        self.assertIn("--share=ipc", finish_args)
+        self.assertIn("--device=dri", finish_args)
+        self.assertNotIn("--socket=fallback-x11", finish_args)
+        self.assertNotIn("--socket=wayland", finish_args)
 
 
 if __name__ == "__main__":

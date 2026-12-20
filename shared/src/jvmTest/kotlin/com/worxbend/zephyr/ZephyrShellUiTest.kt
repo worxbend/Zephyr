@@ -83,6 +83,7 @@ import com.worxbend.zephyr.domain.IntegrityStatus
 import com.worxbend.zephyr.domain.PlannedSdkmanCommand
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.SdkmanCommandAction
+import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.SnapshotRestoreProgress
@@ -2168,6 +2169,277 @@ class ZephyrShellUiTest {
                 assertEquals(1, themeToggles)
             } finally {
                 viewModel.close()
+            }
+        }
+
+    @Test
+    fun modalOverlaysBlockShellShortcutsAndActionExecutionBehindDialogs() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val recordedCalls = CopyOnWriteArrayList<String>()
+            val gradle =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions = listOf(CandidateVersion("9.0", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "9.0",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            val repository =
+                repositoryCalls.repository { method, _ ->
+                    recordedCalls += method
+                    when (method) {
+                        "detect" -> {
+                            SdkmanStatus(true, "memory-home")
+                        }
+
+                        "cliVersion" -> {
+                            "5.18.2"
+                        }
+
+                        "installedCandidates" -> {
+                            listOf(gradle)
+                        }
+
+                        "cachedCatalog" -> {
+                            null
+                        }
+
+                        "catalog" -> {
+                            emptyList<Any>()
+                        }
+
+                        "checkConnectivity" -> {
+                            ConnectivityStatus.from(
+                                ConnectivityDiagnostic(
+                                    route = ConnectivityRouteKind.Direct,
+                                    checkedAtEpochMillis = 1_000L,
+                                    latencyMillis = 12L,
+                                    outcome = ConnectivityOutcome.Online,
+                                ),
+                            )
+                        }
+
+                        "mergedCandidate" -> {
+                            gradle
+                        }
+
+                        "integrityChecks" -> {
+                            emptyList<Any>()
+                        }
+
+                        "protectedVersions" -> {
+                            emptySet<Any>()
+                        }
+
+                        "estimateDiskImpact" -> {
+                            DiskImpactEstimate(DiskImpactKind.None, null, null, EstimateConfidence.Exact, "No disk change")
+                        }
+
+                        else -> {
+                            repositoryCalls.reject(method)
+                        }
+                    }
+                }
+            val viewModel = ZephyrViewModel(repository, UnconfinedTestDispatcher())
+            val ports = MemoryRouteServices()
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state = ready,
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                fun dispatchBlockedShellShortcuts() {
+                    val root = onAllNodes(isRoot())[0]
+                    root.performKeyInput {
+                        withKeyDown(Key.CtrlLeft) {
+                            withKeyDown(Key.ShiftLeft) {
+                                pressKey(Key.H)
+                                pressKey(Key.R)
+                                pressKey(Key.L)
+                                pressKey(Key.P)
+                            }
+                            pressKey(Key.K)
+                        }
+                    }
+                    waitForIdle()
+                }
+
+                // 1. Behind TransactionPreviewDialog
+                runOnIdle { viewModel.requestTransaction(SdkmanTransaction.RefreshMetadata) }
+                waitForIdle()
+                onNodeWithText("Typed command plan").assertExists()
+                recordedCalls.clear()
+
+                dispatchBlockedShellShortcuts()
+
+                val duringTransaction = viewModel.state.value as ZephyrUiState.Ready
+                assertEquals(ZephyrRoute.Overview, duringTransaction.route)
+                assertFalse("installedCandidates" in recordedCalls, "Ctrl+Shift+R must not fire behind TransactionPreviewDialog")
+                assertFalse("mergedCandidate" in recordedCalls, "Ctrl+Shift+L must not fire behind TransactionPreviewDialog")
+                assertNull(duringTransaction.localOnlyScanProgress)
+                onNodeWithText("Search Zephyr").assertDoesNotExist()
+                onNodeWithText("Command palette").assertDoesNotExist()
+                onNodeWithText("Typed command plan").assertExists()
+
+                onNodeWithText("Cancel").performClick()
+                waitForIdle()
+                onNodeWithText("Typed command plan").assertDoesNotExist()
+
+                // 2. Behind ActivityCenterPanel
+                runOnIdle { viewModel.toggleActivityCenter() }
+                waitForIdle()
+                onNode(hasText("Activity") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertExists()
+                recordedCalls.clear()
+
+                dispatchBlockedShellShortcuts()
+
+                val duringActivity = viewModel.state.value as ZephyrUiState.Ready
+                assertEquals(ZephyrRoute.Overview, duringActivity.route)
+                assertFalse("installedCandidates" in recordedCalls, "Ctrl+Shift+R must not fire behind ActivityCenterPanel")
+                assertFalse("mergedCandidate" in recordedCalls, "Ctrl+Shift+L must not fire behind ActivityCenterPanel")
+                assertNull(duringActivity.localOnlyScanProgress)
+                onNodeWithText("Search Zephyr").assertDoesNotExist()
+                onNodeWithText("Command palette").assertDoesNotExist()
+                onNode(hasText("Activity") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertExists()
+
+                // Close ActivityCenterPanel and confirm shortcuts work again.
+                onRoot().performKeyInput { pressKey(Key.Escape) }
+                waitForIdle()
+                assertFalse((viewModel.state.value as ZephyrUiState.Ready).activityCenterOpen)
+
+                onRoot().performKeyInput {
+                    withKeyDown(Key.CtrlLeft) {
+                        withKeyDown(Key.ShiftLeft) {
+                            pressKey(Key.H)
+                        }
+                    }
+                }
+                waitForIdle()
+                assertEquals(ZephyrRoute.History, (viewModel.state.value as ZephyrUiState.Ready).route)
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun toolbarOverflowDisplaysHonestIndeterminateSelfUpdateStatus() =
+        runDesktopComposeUiTest(width = 1200, height = 800) {
+            val viewModel = idleViewModel()
+            val ports = MemoryRouteServices()
+            var selfUpdateStatus: SdkmanSelfUpdateStatus by mutableStateOf(
+                SdkmanSelfUpdateStatus.Failed("Verification timed out", indeterminate = true),
+            )
+            try {
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            ZephyrScreen(
+                                state =
+                                    memoryReady().copy(
+                                        route = ZephyrRoute.About,
+                                        sdkmanStatus =
+                                            SdkmanStatus(
+                                                isInstalled = true,
+                                                home = "memory-home",
+                                                selfUpdateStatus = selfUpdateStatus,
+                                            ),
+                                    ),
+                                viewModel = viewModel,
+                                settings = AppSettings(),
+                                onSettingsChange = {},
+                                darkTheme = false,
+                                onToggleTheme = {},
+                            )
+                        }
+                    }
+                }
+                onNodeWithContentDescription("More actions").performClick()
+                waitForIdle()
+                onNodeWithText("Verify SDKMAN & sync · could not verify").assertExists()
+                onNodeWithText("Verify SDKMAN & sync · failed").assertDoesNotExist()
+
+                runOnIdle {
+                    selfUpdateStatus = SdkmanSelfUpdateStatus.Failed("Definite failure", indeterminate = false)
+                }
+                waitForIdle()
+                onNodeWithText("Verify SDKMAN & sync · failed").assertExists()
+                onNodeWithText("Verify SDKMAN & sync · could not verify").assertDoesNotExist()
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun linkTextDeduplicatesRapidConcurrentClicksAndRedactsFailureMessage() =
+        runDesktopComposeUiTest(width = 900, height = 400) {
+            val ports = MemoryRouteServices()
+            val launchCount = AtomicInteger(0)
+            val firstGate = CompletableDeferred<Boolean>()
+            val secondGate = CompletableDeferred<Boolean>()
+            val launcher =
+                object : BrowserLauncher {
+                    override fun openHttps(url: String): Boolean = error("Expected openHttpsAsync to be invoked")
+
+                    override suspend fun openHttpsAsync(url: String): Boolean =
+                        when (launchCount.incrementAndGet()) {
+                            1 -> firstGate.await()
+                            else -> secondGate.await()
+                        }
+                }
+            val redactedMessage =
+                redactedLinkLaunchFailureMessage("https://sdkman.io/private/path?token=super-secret#frag")
+            assertTrue("sdkman.io" in redactedMessage)
+            assertFalse("private" in redactedMessage)
+            assertFalse("token" in redactedMessage)
+            assertFalse("super-secret" in redactedMessage)
+            assertFalse("frag" in redactedMessage)
+
+            try {
+                setContent {
+                    CompositionLocalProvider(LocalAppServices provides ports.services.copy(browserLauncher = launcher)) {
+                        ZephyrTheme(darkTheme = false, reducedMotion = true) {
+                            LinkText(
+                                "https://sdkman.io/docs?token=super-secret",
+                                modifier = Modifier.testTag("dedup-link"),
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+
+                onNodeWithTag("dedup-link").performClick()
+                onNodeWithTag("dedup-link").performClick()
+                waitUntil(timeoutMillis = 5_000) { launchCount.get() == 1 }
+                waitForIdle()
+                assertEquals(1, launchCount.get(), "Rapid duplicate clicks must not spawn concurrent launches")
+
+                firstGate.complete(false)
+                waitForIdle()
+
+                onNodeWithTag("dedup-link").performClick()
+                waitUntil(timeoutMillis = 5_000) { launchCount.get() == 2 }
+                secondGate.complete(true)
+                waitForIdle()
+                assertEquals(2, launchCount.get())
+            } finally {
+                firstGate.complete(false)
+                secondGate.complete(true)
             }
         }
 

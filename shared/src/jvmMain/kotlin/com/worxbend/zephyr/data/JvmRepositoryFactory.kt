@@ -7,6 +7,7 @@ import com.worxbend.zephyr.sdkman.JvmSdkmanRepository
 import com.worxbend.zephyr.sdkman.PreferencesProtectedVersionStore
 import okio.FileSystem
 import okio.Path.Companion.toPath
+import java.nio.file.Path
 
 actual fun createSdkmanRepository(): SdkmanRepository =
     createSdkmanRepository(
@@ -45,7 +46,13 @@ fun createSdkmanRepository(
     proxyEnvironmentProvider: ProxyEnvironmentProvider,
     sdkmanHomePathResolver: SdkmanHomePathResolver,
 ): SdkmanRepository {
-    val pinnedHome = sdkmanHomePathResolver.resolveHome().toString().toPath()
+    val pinnedHome =
+        sdkmanHomePathResolver
+            .resolveHome()
+            .toAbsolutePath()
+            .normalize()
+            .toString()
+            .toPath(normalize = true)
     return JvmSdkmanRepository(
         fileSystem = FileSystem.SYSTEM,
         sdkmanHomeResolver = { pinnedHome },
@@ -59,24 +66,64 @@ fun createSdkmanRepository(
 }
 
 fun createOperationJournalExporter(sdkmanHomePathResolver: SdkmanHomePathResolver): OperationJournalExporter =
-    JvmOperationJournalExporter(
-        sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver),
-    )
+    createOperationJournalExporter(sdkmanHomePathResolver = sdkmanHomePathResolver, outputDirectory = null)
+
+internal fun createOperationJournalExporter(
+    sdkmanHomePathResolver: SdkmanHomePathResolver,
+    outputDirectory: (() -> Path)?,
+): OperationJournalExporter {
+    val sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver)
+    return if (outputDirectory != null) {
+        JvmOperationJournalExporter(outputDirectory = outputDirectory, sensitivePaths = sensitivePaths)
+    } else {
+        JvmOperationJournalExporter(sensitivePaths = sensitivePaths)
+    }
+}
 
 fun createDiagnosticsExporter(sdkmanHomePathResolver: SdkmanHomePathResolver): DiagnosticsExporter =
-    JvmDiagnosticsExporter(
-        sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver),
-    )
+    createDiagnosticsExporter(sdkmanHomePathResolver = sdkmanHomePathResolver, outputDirectory = null)
+
+internal fun createDiagnosticsExporter(
+    sdkmanHomePathResolver: SdkmanHomePathResolver,
+    outputDirectory: (() -> Path)?,
+): DiagnosticsExporter {
+    val sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver)
+    return if (outputDirectory != null) {
+        JvmDiagnosticsExporter(outputDirectory = outputDirectory, sensitivePaths = sensitivePaths)
+    } else {
+        JvmDiagnosticsExporter(sensitivePaths = sensitivePaths)
+    }
+}
 
 fun createOperationStore(sdkmanHomePathResolver: SdkmanHomePathResolver): OperationStore =
-    JvmOperationStore(
-        sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver),
-    )
+    createOperationStore(sdkmanHomePathResolver = sdkmanHomePathResolver, destination = null)
+
+internal fun createOperationStore(
+    sdkmanHomePathResolver: SdkmanHomePathResolver,
+    destination: Path?,
+): OperationStore {
+    val sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver)
+    return if (destination != null) {
+        JvmOperationStore(destination = destination, sensitivePaths = sensitivePaths)
+    } else {
+        JvmOperationStore(sensitivePaths = sensitivePaths)
+    }
+}
 
 fun createActivityStore(sdkmanHomePathResolver: SdkmanHomePathResolver): ActivityStore =
-    JvmActivityStore(
-        sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver),
-    )
+    createActivityStore(sdkmanHomePathResolver = sdkmanHomePathResolver, destination = null)
+
+internal fun createActivityStore(
+    sdkmanHomePathResolver: SdkmanHomePathResolver,
+    destination: Path?,
+): ActivityStore {
+    val sensitivePaths = sensitiveExportPathsProvider(sdkmanHomePathResolver)
+    return if (destination != null) {
+        JvmActivityStore(destination = destination, sensitivePaths = sensitivePaths)
+    } else {
+        JvmActivityStore(sensitivePaths = sensitivePaths)
+    }
+}
 
 fun configureSensitiveLogPaths(sdkmanHomePathResolver: SdkmanHomePathResolver) {
     registerLogSensitivePathsProvider(sensitiveExportPathsProvider(sdkmanHomePathResolver))

@@ -184,6 +184,60 @@ class StorageInventoryTest {
         assertEquals(forwardSorted, reversedSorted)
     }
 
+    @Test
+    fun rejectsDuplicateCandidateVersionRowsInStorageInventory() {
+        val duplicate =
+            listOf(
+                entry("java", "21-tem", StorageMeasurement.Exact(1_024)),
+                entry("java", "21-tem", StorageMeasurement.Exact(2_048)),
+            )
+        assertFailsWith<IllegalArgumentException> {
+            StorageInventory(versions = duplicate, scannedAtEpochMillis = 100)
+        }
+
+        val sameVersionDifferentCandidates =
+            StorageInventory(
+                versions =
+                    listOf(
+                        entry("gradle", "2.0", StorageMeasurement.Exact(1_024)),
+                        entry("maven", "2.0", StorageMeasurement.Exact(2_048)),
+                    ),
+                scannedAtEpochMillis = 100,
+            )
+        assertEquals(2, sameVersionDifferentCandidates.versions.size)
+        assertEquals(2, sameVersionDifferentCandidates.candidates.size)
+    }
+
+    @Test
+    fun enforcesCandidateStorageIdentityMembershipAndVersionUniqueness() {
+        val java21 = entry("java", "21-tem", StorageMeasurement.Exact(1_024))
+        val java17 = entry("java", "17-tem", StorageMeasurement.Exact(2_048))
+        val gradle9 = entry("gradle", "9.0", StorageMeasurement.Exact(512))
+
+        val valid = CandidateStorage("java", "Java", listOf(java21, java17))
+        assertEquals(3_072, valid.total.knownBytes)
+        assertEquals(0, CandidateStorage("java", "Java", emptyList()).total.knownBytes)
+
+        for (badCandidate in listOf("", " ", "../java", "java/21", "Java", "java;rm")) {
+            assertFailsWith<IllegalArgumentException>("candidate=$badCandidate") {
+                CandidateStorage(badCandidate, "Bad", emptyList())
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            CandidateStorage("java", "Java", listOf(java21, gradle9))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            CandidateStorage(
+                "java",
+                "Java",
+                listOf(
+                    java21,
+                    entry("java", "21-tem", StorageMeasurement.Exact(4_096)),
+                ),
+            )
+        }
+    }
+
     private fun entry(
         candidate: String,
         version: String,

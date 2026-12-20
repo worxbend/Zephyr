@@ -86,6 +86,7 @@ def prepare(root: Path, destination: Path, arch: str) -> str:
     check_skiko(image, arch)
     check_runtime_modules(image / "lib/runtime/release")
     check_app_config(image, version)
+    check_appstream(root / "packaging/linux" / f"{APP_ID}.metainfo.xml", version)
     state = ET.parse(image / "lib/app/.jpackage.xml").getroot()
     if state.attrib.get("platform") != "linux" or state.findtext("app-version") != version:
         raise ValueError("Prebuilt application version/platform does not match gradle.properties/Linux")
@@ -162,9 +163,18 @@ def validate(artifact: Path, version: str, arch: str) -> None:
         packages = manifest.get("parts", {}).get("runtime-dependencies", {}).get("stage-packages", [])
         if not packages or not any(str(package).startswith("libx11-6=") for package in packages):
             raise ValueError("Snap build metadata is missing versioned stage-package dependencies")
+        resolved_root = root.resolve()
+
+        def is_bundled_file(path: Path) -> bool:
+            try:
+                resolved = path.resolve()
+            except (RuntimeError, OSError):
+                return False
+            return resolved.is_relative_to(resolved_root) and resolved.is_file()
+
         for library in ("libasound.so.2", "libfontconfig.so.1", "libfreetype.so.6", "libGL.so.1", "libX11.so.6"):
             # Only bundled libraries count, not the host's /usr/lib.
-            if not any(path.is_file() for path in (root / "usr/lib").rglob(library)):
+            if not any(is_bundled_file(path) for path in (root / "usr/lib").rglob(library)):
                 raise ValueError(f"Required bundled dependency is missing: {library}")
     print(f"Validated zephyr {version} {arch}: classic/stable, runtime, native code, desktop assets, dependency manifest")
 

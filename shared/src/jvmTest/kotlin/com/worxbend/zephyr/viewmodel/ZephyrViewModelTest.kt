@@ -476,7 +476,12 @@ class ZephyrViewModelTest {
 
             val state = assertIs<ZephyrUiState.Ready>(viewModel.state.value)
             assertFalse(state.isRefreshing)
-            assertEquals("SDKMAN self-update failed: connection reset", state.errorMessage)
+            assertEquals(
+                "SDKMAN home verification and metadata refresh outcome could not be verified: connection reset",
+                state.errorMessage,
+            )
+            val selfUpdateStatus = assertIs<SdkmanSelfUpdateStatus.Failed>(state.sdkmanStatus.selfUpdateStatus)
+            assertTrue(selfUpdateStatus.indeterminate)
         } finally {
             viewModel.close()
         }
@@ -3855,9 +3860,9 @@ class ZephyrViewModelTest {
             try {
                 vm.exportJournal()
                 vm.exportDiagnostics()
-                val claimed = assertIs<ZephyrUiState.Ready>(vm.state.value)
-                assertTrue(claimed.journalExportInProgress)
-                assertTrue(claimed.diagnosticsExportInProgress)
+                val preDispatch = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertFalse(preDispatch.journalExportInProgress)
+                assertFalse(preDispatch.diagnosticsExportInProgress)
 
                 vm.close()
                 runCurrent()
@@ -4491,7 +4496,7 @@ class ZephyrViewModelTest {
                 blankFailVm.checkSdkmanUpdates()
                 runCurrent()
                 assertEquals(
-                    "SDKMAN self-update failed: unexpected error",
+                    "SDKMAN home verification and metadata refresh failed: unexpected error",
                     assertIs<ZephyrUiState.Ready>(blankFailVm.state.value).errorMessage,
                 )
 
@@ -4894,7 +4899,6 @@ class ZephyrViewModelTest {
                     state = state,
                     workScope = scope,
                     nextBusyToken = { tokenCounter.getAndIncrement().toLong() },
-                    releaseBusyToken = {},
                     launchQueuedOperation = { start, block ->
                         scope.launch(start = start) { block {} }
                     },
@@ -5445,7 +5449,6 @@ class ZephyrViewModelTest {
                     state = state,
                     workScope = scope,
                     nextBusyToken = { tokenCounter.getAndIncrement().toLong() },
-                    releaseBusyToken = {},
                     launchQueuedOperation = { start, block ->
                         scope.launch(start = start) { block {} }
                     },
@@ -5524,7 +5527,6 @@ class ZephyrViewModelTest {
                     state = state,
                     workScope = scope,
                     nextBusyToken = { tokenCounter.getAndIncrement().toLong() },
-                    releaseBusyToken = {},
                     launchQueuedOperation = { start, block ->
                         scope.launch(start = start) { block {} }
                     },
@@ -5780,7 +5782,6 @@ class ZephyrViewModelTest {
                     state = txState,
                     workScope = txScope,
                     nextBusyToken = { tokenCounter.getAndIncrement().toLong() },
-                    releaseBusyToken = {},
                     launchQueuedOperation = { start, block ->
                         txScope.launch(start = start) {
                             var cleanup: (() -> Unit)? = null
@@ -5906,7 +5907,6 @@ class ZephyrViewModelTest {
                     state = state,
                     workScope = scope,
                     nextBusyToken = { tokenCounter.getAndIncrement().toLong() },
-                    releaseBusyToken = {},
                     launchQueuedOperation = { start, block -> scope.launch(start = start) { block {} } },
                     checkOnline = { true },
                     onCancelLocalOnlyAuditUpTo = {},
@@ -6043,7 +6043,6 @@ class ZephyrViewModelTest {
                     state = state,
                     workScope = scope,
                     nextBusyToken = { 1L },
-                    releaseBusyToken = {},
                     launchQueuedOperation = { start, block -> scope.launch(start = start) { block {} } },
                     checkOnline = { true },
                     onCancelLocalOnlyAuditUpTo = {},
@@ -6638,13 +6637,18 @@ class ZephyrViewModelTest {
                 runCurrent()
 
                 val hydrated = assertIs<ZephyrUiState.Ready>(vm.state.value)
-                assertIs<SdkmanSelfUpdateStatus.Failed>(hydrated.sdkmanStatus.selfUpdateStatus)
+                val selfUpdateStatus = assertIs<SdkmanSelfUpdateStatus.Failed>(hydrated.sdkmanStatus.selfUpdateStatus)
+                assertTrue(selfUpdateStatus.indeterminate)
                 assertTrue(
                     hydrated.errorMessage.orEmpty().contains("protected store warning"),
                     "Startup warning must be preserved when projecting deferred operation completion",
                 )
                 assertTrue(
-                    hydrated.errorMessage.orEmpty().contains("SDKMAN self-update failed: self-update network failure"),
+                    hydrated.errorMessage
+                        .orEmpty()
+                        .contains(
+                            "SDKMAN home verification and metadata refresh outcome could not be verified: self-update network failure",
+                        ),
                     "Deferred operation error must be projected when hydrated Ready publishes",
                 )
                 assertTrue(hydrated.lastOutcome.orEmpty().contains("self-update network failure"))
@@ -7190,6 +7194,1048 @@ class ZephyrViewModelTest {
                 assertTrue(afterThrow.errorMessage.orEmpty().contains("clock probe crashed"))
             } finally {
                 vm.close()
+            }
+        }
+
+    @Test
+    fun admittedOperationRetainsBusyTokenAcrossCompletionWithoutFlickerAndPreservesNewerBatchProgress() =
+        runTest {
+            // Part 1: Failed RefreshMetadata (!claimRefresh) retains submissionToken until operationCompleted()
+            // and never flickers isRefreshing to false while liveOperationIds clears before operationCompleted().
+            val metadataStarted = CompletableDeferred<Unit>()
+            val metadataGate = CompletableDeferred<Unit>()
+            val fake = FakeSdkmanRepository()
+            val repository =
+                object : SdkmanRepository by fake {
+                    override suspend fun refreshCandidateMetadata(): CommandOutcome {
+                        metadataStarted.complete(Unit)
+                        metadataGate.await()
+                        return CommandOutcome(false, "metadata refresh failed")
+                    }
+                }
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            val refreshingTransitions = mutableListOf<Boolean>()
+            val observer =
+                backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                    vm.state.collect { uiState ->
+                        val ready = uiState as? ZephyrUiState.Ready ?: return@collect
+                        if (refreshingTransitions.lastOrNull() != ready.isRefreshing) {
+                            refreshingTransitions += ready.isRefreshing
+                        }
+                    }
+                }
+            try {
+                vm.refreshMetadata()
+                runCurrent()
+                metadataStarted.await()
+
+                val whileLive = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertTrue(whileLive.isRefreshing)
+                assertTrue(whileLive.viewModelBusyTokens.isNotEmpty(), "Per-operation completion token must remain held while live")
+
+                metadataGate.complete(Unit)
+                runCurrent()
+
+                val settled = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertFalse(settled.isRefreshing)
+                assertTrue(settled.viewModelBusyTokens.isEmpty())
+                assertEquals(listOf(false, true, false), refreshingTransitions)
+            } finally {
+                observer.cancel()
+                metadataGate.complete(Unit)
+                vm.close()
+            }
+
+            // Part 2: When an earlier batch finishes and a second queued batch is already admitted,
+            // operationCompleted() must not overwrite the newer batch's progress with the older entry.
+            val firstInstallStarted = CompletableDeferred<Unit>()
+            val firstInstallGate = CompletableDeferred<Unit>()
+            val secondInstallStarted = CompletableDeferred<Unit>()
+            val secondInstallGate = CompletableDeferred<Unit>()
+            val installCount = AtomicInteger()
+            val batchRepo =
+                object : SdkmanRepository by FakeSdkmanRepository() {
+                    override suspend fun install(
+                        candidate: String,
+                        version: String,
+                    ): CommandOutcome {
+                        when (installCount.incrementAndGet()) {
+                            1 -> {
+                                firstInstallStarted.complete(Unit)
+                                firstInstallGate.await()
+                            }
+
+                            2 -> {
+                                secondInstallStarted.complete(Unit)
+                                secondInstallGate.await()
+                            }
+                        }
+                        return CommandOutcome(true, "Installed $candidate $version")
+                    }
+                }
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(SupervisorJob() + dispatcher)
+            val baseReady =
+                ZephyrUiState.Ready(
+                    sdkmanStatus = SdkmanStatus(isInstalled = true, home = "/tmp/sdkman"),
+                    route = ZephyrRoute.Overview,
+                    previousRoute = null,
+                    candidates = emptyList(),
+                    catalog = emptyList(),
+                    selectedCandidate = null,
+                    isRefreshing = false,
+                    isCatalogLoading = false,
+                    localOnlyScanInProgress = false,
+                    errorMessage = null,
+                    lastOutcome = null,
+                )
+            val state = MutableStateFlow<ZephyrUiState>(baseReady)
+            val tokenCounter = AtomicInteger(1)
+            val coordinator =
+                TransactionCoordinator(
+                    repository = batchRepo,
+                    operationStore = InMemoryOperationStore(),
+                    dispatcher = dispatcher,
+                    clock = { 1_000L },
+                    state = state,
+                    workScope = scope,
+                    nextBusyToken = { tokenCounter.getAndIncrement().toLong() },
+                    launchQueuedOperation = { start, block ->
+                        scope.launch(start = start) {
+                            var cleanup: (() -> Unit)? = null
+                            try {
+                                block { cleanup = it }
+                            } finally {
+                                cleanup?.invoke()
+                            }
+                        }
+                    },
+                    checkOnline = { true },
+                    onCancelLocalOnlyAuditUpTo = {},
+                    onClearLocalOnlyBaseline = {},
+                    onCancelStorageReadUpTo = {},
+                    onRefreshSelectedDetailIfNeeded = {},
+                    onRecordActivity = { _, _, _, _ -> },
+                )
+            try {
+                coordinator.initialize()
+                coordinator.startStateProjection()
+                val batch1 = SdkmanTransaction.BatchInstall(listOf(InstallTarget("gradle", "8.14")))
+                val batch2 = SdkmanTransaction.BatchInstall(listOf(InstallTarget("maven", "3.9.9")))
+                coordinator.submitTransaction(batch1)
+                coordinator.submitTransaction(batch2)
+                runCurrent()
+                firstInstallStarted.await()
+
+                firstInstallGate.complete(Unit)
+                runCurrent()
+                secondInstallStarted.await()
+
+                val duringSecond = assertIs<ZephyrUiState.Ready>(state.value)
+                assertEquals(
+                    listOf(InstallTarget("maven", "3.9.9")),
+                    duringSecond.batchInstallProgress.map { it.target },
+                    "Newer queued batch progress must not be overwritten by earlier completion",
+                )
+
+                secondInstallGate.complete(Unit)
+                runCurrent()
+                val afterBoth = assertIs<ZephyrUiState.Ready>(state.value)
+                assertFalse(afterBoth.isRefreshing)
+                assertTrue(afterBoth.viewModelBusyTokens.isEmpty())
+            } finally {
+                firstInstallGate.complete(Unit)
+                secondInstallGate.complete(Unit)
+                coordinator.close()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun preAdmissionAndLiveBusyTokensSurviveRefreshAllAndPendingReceiptsAreClearedOnMissingAndIdempotent() =
+        runTest {
+            // Part 1: Pre-admission busy token survives refreshAll() (Ready -> Loading -> Ready) and clears on rejection.
+            val saveStarted = CompletableDeferred<Unit>()
+            val saveGate = CompletableDeferred<Unit>()
+            var rejectSave = false
+            val store =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = emptyList()
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        saveStarted.complete(Unit)
+                        saveGate.await()
+                        if (rejectSave) error("admission save failed")
+                    }
+                }
+            val vm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    operationStore = store,
+                )
+            runCurrent()
+            try {
+                val admission = assertNotNull(vm.install("gradle", "8.14"))
+                runCurrent()
+                saveStarted.await()
+                assertTrue(assertIs<ZephyrUiState.Ready>(vm.state.value).viewModelBusyTokens.isNotEmpty())
+
+                vm.refreshAll()
+                runCurrent()
+
+                val hydratedWhileAdmitting = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertTrue(
+                    hydratedWhileAdmitting.viewModelBusyTokens.isNotEmpty(),
+                    "Active pre-admission busy token must survive refreshAll() hydration",
+                )
+                assertTrue(hydratedWhileAdmitting.isRefreshing)
+
+                rejectSave = true
+                saveGate.complete(Unit)
+                runCurrent()
+
+                assertIs<OperationAdmission.Rejected>(admission.await())
+                val afterReject = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertFalse(afterReject.isRefreshing)
+                assertTrue(afterReject.viewModelBusyTokens.isEmpty())
+            } finally {
+                saveGate.complete(Unit)
+                vm.close()
+            }
+
+            // Part 2: pendingCompletedEntry is cleared on SdkmanMissing transitions so later recovery starts clean.
+            val selfUpdateStarted = CompletableDeferred<Unit>()
+            val selfUpdateGate = CompletableDeferred<Unit>()
+            val missingDetectStarted = CompletableDeferred<Unit>()
+            val missingDetectGate = CompletableDeferred<Unit>()
+            val detectCalls = AtomicInteger()
+            val fake = FakeSdkmanRepository()
+            val missingRepo =
+                object : SdkmanRepository by fake {
+                    override suspend fun detect(): SdkmanStatus =
+                        when (detectCalls.incrementAndGet()) {
+                            2 -> {
+                                missingDetectStarted.complete(Unit)
+                                missingDetectGate.await()
+                                SdkmanStatus(isInstalled = false, home = null, reason = "SDKMAN removed")
+                            }
+
+                            else -> {
+                                fake.detect()
+                            }
+                        }
+
+                    override suspend fun selfUpdate(): SdkmanSelfUpdateStatus {
+                        selfUpdateStarted.complete(Unit)
+                        selfUpdateGate.await()
+                        return SdkmanSelfUpdateStatus.Failed("stale failure")
+                    }
+                }
+            val missingVm = ZephyrViewModel(missingRepo, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                missingVm.checkSdkmanUpdates()
+                runCurrent()
+                selfUpdateStarted.await()
+
+                missingVm.refreshAll()
+                runCurrent()
+                missingDetectStarted.await()
+                assertIs<ZephyrUiState.Loading>(missingVm.state.value)
+
+                // Complete SelfUpdate while Loading -> sets pendingCompletedEntry.
+                selfUpdateGate.complete(Unit)
+                runCurrent()
+
+                // Transition to SdkmanMissing -> must clear pendingCompletedEntry.
+                missingDetectGate.complete(Unit)
+                runCurrent()
+                assertIs<ZephyrUiState.SdkmanMissing>(missingVm.state.value)
+
+                // Subsequent refreshAll() recovers to Ready without applying the cleared pre-missing receipt.
+                missingVm.refreshAll()
+                runCurrent()
+                val recovered = assertIs<ZephyrUiState.Ready>(missingVm.state.value)
+                assertEquals(null, recovered.errorMessage)
+                assertEquals(SdkmanSelfUpdateStatus.NotChecked, recovered.sdkmanStatus.selfUpdateStatus)
+            } finally {
+                selfUpdateGate.complete(Unit)
+                missingDetectGate.complete(Unit)
+                missingVm.close()
+            }
+
+            // Part 3: withCompletedOperationReceipt is idempotent on compound error strings.
+            val failedEntry =
+                OperationJournalEntry(
+                    id = 77L,
+                    transaction = SdkmanTransaction.SelfUpdate,
+                    startedAtEpochMillis = 1L,
+                    completedAtEpochMillis = 2L,
+                    status = OperationStatus.Failed,
+                    outcome = "network error",
+                )
+            val baseReady =
+                ZephyrUiState.Ready(
+                    sdkmanStatus = SdkmanStatus(isInstalled = true, home = "/tmp/sdkman"),
+                    route = ZephyrRoute.Overview,
+                    previousRoute = null,
+                    candidates = emptyList(),
+                    catalog = emptyList(),
+                    selectedCandidate = null,
+                    isRefreshing = false,
+                    isCatalogLoading = false,
+                    localOnlyScanInProgress = false,
+                    errorMessage = "Ledger warning. Startup warning.",
+                    lastOutcome = null,
+                    operationLedgerError = "Ledger warning.",
+                )
+            val once = baseReady.withCompletedOperationReceipt(failedEntry, ledgerFailure = "Ledger warning.")
+            val twice = once.withCompletedOperationReceipt(failedEntry, ledgerFailure = "Ledger warning.")
+            assertEquals(once.errorMessage, twice.errorMessage)
+            assertEquals(
+                "Ledger warning. Startup warning. SDKMAN home verification and metadata refresh failed: network error",
+                twice.errorMessage,
+            )
+        }
+
+    @Test
+    fun warmCachedCatalogRetryPreservesCachedFlagAndTimestampWhenMetadataRefreshFails() {
+        val cachedItem = catalogItem("gradle")
+        val repository =
+            FakeSdkmanRepository(
+                cachedCatalog = CandidateMetadataCache(123_456L, listOf(cachedItem)),
+                catalogItems = listOf(cachedItem),
+                catalogFailuresBeforeSuccess = 1,
+            )
+        val viewModel =
+            ZephyrViewModel(
+                repository = repository,
+                dispatcher = testScope(),
+                readRetryDelaysMillis = listOf(0),
+            )
+        try {
+            viewModel.navigate(ZephyrRoute.BrowseSdks)
+
+            assertEquals(listOf(true, false), repository.catalogRefreshRequests)
+            val ready = assertIs<ZephyrUiState.Ready>(viewModel.state.value)
+            assertTrue(ready.catalogIsCached, "Retry serving disk cache must not falsely mark a warm cache fresh")
+            assertEquals(123_456L, ready.catalogCachedAtEpochMillis)
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @Test
+    fun routeTriggeredStorageScanQueuesBehindActiveReadsAndCancelsCleanlyWhenLeavingStorage() =
+        runTest {
+            val catalogStarted = CompletableDeferred<Unit>()
+            val catalogGate = CompletableDeferred<Unit>()
+            val storageStarted = CompletableDeferred<Unit>()
+            val storageGate = CompletableDeferred<Unit>()
+            val storageCalls = AtomicInteger()
+            val expectedInventory =
+                StorageInventory(
+                    versions =
+                        listOf(
+                            VersionStorage(
+                                candidate = "gradle",
+                                candidateDisplayName = "Gradle",
+                                version = "8.14",
+                                measurement = StorageMeasurement.Exact(1024),
+                                isDefault = true,
+                                isProtected = false,
+                                remoteAvailability = RemoteAvailability.Available,
+                            ),
+                        ),
+                    scannedAtEpochMillis = 1_000L,
+                )
+            val fake = FakeSdkmanRepository(storageInventory = expectedInventory)
+            val repository =
+                object : SdkmanRepository by fake {
+                    override suspend fun catalog(refreshMetadata: Boolean): List<CandidateCatalogItem> {
+                        catalogStarted.complete(Unit)
+                        catalogGate.await()
+                        return listOf(catalogItem("gradle"))
+                    }
+
+                    override suspend fun storageInventory(candidates: List<Candidate>): StorageInventory {
+                        val call = storageCalls.incrementAndGet()
+                        if (call == 2) {
+                            storageStarted.complete(Unit)
+                            storageGate.await()
+                        }
+                        return expectedInventory
+                    }
+                }
+            val vm = ZephyrViewModel(repository, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                // 1. Navigating to Storage while ensureCatalog() holds operationMutex queues and runs the scan.
+                vm.navigate(ZephyrRoute.BrowseSdks)
+                runCurrent()
+                catalogStarted.await()
+
+                vm.navigate(ZephyrRoute.Storage)
+                runCurrent()
+                assertEquals(0, storageCalls.get())
+
+                catalogGate.complete(Unit)
+                runCurrent()
+
+                val afterQueuedScan = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(ZephyrRoute.Storage, afterQueuedScan.route)
+                assertEquals(1, storageCalls.get())
+                assertEquals(expectedInventory, afterQueuedScan.storageInventory)
+                assertFalse(afterQueuedScan.storageScanInProgress)
+
+                // 2. Navigating to Storage again starts call #2 (gated); manual duplicate click is refused,
+                // and leaving Storage cancels the in-flight route-scoped scan cleanly.
+                vm.navigate(ZephyrRoute.Overview)
+                runCurrent()
+                vm.navigate(ZephyrRoute.Storage)
+                runCurrent()
+                storageStarted.await()
+                assertTrue(assertIs<ZephyrUiState.Ready>(vm.state.value).storageScanInProgress)
+
+                // Manual duplicate click while route scan holds mutex must be ignored.
+                vm.refreshStorage()
+                runCurrent()
+                assertEquals(2, storageCalls.get())
+
+                vm.navigate(ZephyrRoute.Overview)
+                runCurrent()
+                val afterLeave = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertEquals(ZephyrRoute.Overview, afterLeave.route)
+                assertFalse(afterLeave.storageScanInProgress)
+
+                storageGate.complete(Unit)
+                runCurrent()
+                assertEquals(2, storageCalls.get())
+            } finally {
+                catalogGate.complete(Unit)
+                storageGate.complete(Unit)
+                vm.close()
+            }
+
+            // 3. Navigating away from Storage BEFORE a queued route scan acquires operationMutex cancels it cleanly.
+            val catalogStarted2 = CompletableDeferred<Unit>()
+            val catalogGate2 = CompletableDeferred<Unit>()
+            val storageCalls2 = AtomicInteger()
+            val repo2 =
+                object : SdkmanRepository by FakeSdkmanRepository(storageInventory = expectedInventory) {
+                    override suspend fun catalog(refreshMetadata: Boolean): List<CandidateCatalogItem> {
+                        catalogStarted2.complete(Unit)
+                        catalogGate2.await()
+                        return listOf(catalogItem("gradle"))
+                    }
+
+                    override suspend fun storageInventory(candidates: List<Candidate>): StorageInventory {
+                        storageCalls2.incrementAndGet()
+                        return expectedInventory
+                    }
+                }
+            val vm2 = ZephyrViewModel(repo2, StandardTestDispatcher(testScheduler))
+            runCurrent()
+            try {
+                vm2.navigate(ZephyrRoute.BrowseSdks)
+                runCurrent()
+                catalogStarted2.await()
+
+                vm2.navigate(ZephyrRoute.Storage)
+                runCurrent()
+                vm2.navigate(ZephyrRoute.Overview)
+                runCurrent()
+
+                catalogGate2.complete(Unit)
+                runCurrent()
+                assertEquals(0, storageCalls2.get(), "Queued route storage scan must be cancelled on leaving Storage")
+                assertFalse(assertIs<ZephyrUiState.Ready>(vm2.state.value).storageScanInProgress)
+            } finally {
+                catalogGate2.complete(Unit)
+                vm2.close()
+            }
+        }
+
+    @Test
+    fun browseJdksOfflineCachedCatalogDoesNotClearDetailFailure() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(SupervisorJob() + dispatcher)
+            val operationMutex = Mutex()
+            val cachedItem = catalogItem("java")
+            val repository =
+                FakeSdkmanRepository(
+                    cachedCatalog = CandidateMetadataCache(100L, listOf(cachedItem)),
+                    connectivity = testConnectivity(ConnectivityOutcome.Service),
+                )
+            val initialReady =
+                ZephyrUiState.Ready(
+                    sdkmanStatus = SdkmanStatus(isInstalled = true, home = "/tmp/sdkman"),
+                    route = ZephyrRoute.BrowseJdks,
+                    previousRoute = null,
+                    candidates = emptyList(),
+                    catalog = listOf(cachedItem),
+                    catalogCachedAtEpochMillis = 100L,
+                    catalogIsCached = true,
+                    selectedCandidate = null,
+                    isRefreshing = false,
+                    isCatalogLoading = false,
+                    localOnlyScanInProgress = false,
+                    errorMessage = null,
+                    lastOutcome = null,
+                )
+            val state = MutableStateFlow<ZephyrUiState>(initialReady)
+            val reads =
+                ViewModelReadCoordinator(
+                    repository = repository,
+                    journalExporter = FakeOperationJournalExporter(),
+                    diagnosticsExporter = FakeDiagnosticsExporter(),
+                    readRetryDelaysMillis = emptyList(),
+                    clock = { 1_000L },
+                    state = state,
+                    workScope = scope,
+                    operationMutex = operationMutex,
+                    currentOperationState = { OperationCoordinatorState() },
+                    launchQueuedOperation = { start, block ->
+                        scope.launch(start = start) {
+                            var afterUnlock: (() -> Unit)? = null
+                            operationMutex.lock()
+                            try {
+                                try {
+                                    block { afterUnlock = it }
+                                } finally {
+                                    operationMutex.unlock()
+                                }
+                            } finally {
+                                afterUnlock?.invoke()
+                            }
+                        }
+                    },
+                    beginRefresh = { null },
+                    releaseBusyToken = {},
+                    onCancelLocalOnlyAuditUpTo = {},
+                    onClearLocalOnlyBaseline = {},
+                    onFail = { message, _, shouldPublish ->
+                        state.updateReady { ready ->
+                            if (shouldPublish(ready)) ready.withErrorMessage(message) else ready
+                        }
+                    },
+                )
+            try {
+                // Run loadDetail("java") before ensureCatalog() (simulating Dispatchers.Default mutex ordering).
+                reads.loadDetail("java", trigger = DetailLoadTrigger.PairedNavigation)
+                reads.ensureCatalog()
+                runCurrent()
+
+                val settled = assertIs<ZephyrUiState.Ready>(state.value)
+                assertEquals(
+                    "Version loading requires the SDKMAN service, but Zephyr is offline.",
+                    settled.errorMessage,
+                )
+                assertEquals("Showing cached candidate metadata while offline.", settled.lastOutcome)
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun exportFailureClearsBusyFlagRecordsActivityAndRespectsLiveLedgerFailure() =
+        runTest {
+            val failingJournalExporter =
+                object : OperationJournalExporter {
+                    override suspend fun export(entries: List<OperationJournalEntry>): JournalExportResult = error("journal disk full")
+                }
+            val failingDiagnosticsExporter =
+                object : DiagnosticsExporter {
+                    override suspend fun export(snapshot: DiagnosticsSnapshot): SupportBundleExportResult = error("bundle disk full")
+                }
+            val entry = OperationJournalEntry(1, SdkmanTransaction.Install("gradle", "8.14"), 1L, 2L, OperationStatus.Succeeded, "Done")
+            val vm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    journalExporter = failingJournalExporter,
+                    diagnosticsExporter = failingDiagnosticsExporter,
+                    operationStore = InMemoryOperationStore(listOf(entry)),
+                )
+            runCurrent()
+            try {
+                vm.exportJournal()
+                vm.exportDiagnostics()
+                runCurrent()
+
+                val afterFail = assertIs<ZephyrUiState.Ready>(vm.state.value)
+                assertFalse(afterFail.journalExportInProgress)
+                assertFalse(afterFail.diagnosticsExportInProgress)
+                assertTrue(
+                    afterFail.activityEvents.any {
+                        it.severity == ActivitySeverity.Error &&
+                            it.message.contains("Operation journal export failed: journal disk full")
+                    },
+                )
+                assertTrue(
+                    afterFail.activityEvents.any {
+                        it.severity == ActivitySeverity.Error &&
+                            it.message.contains("Support bundle export failed: bundle disk full")
+                    },
+                )
+            } finally {
+                vm.close()
+            }
+
+            // With an unreadable ledger, export failure still clears busy and records activity while preserving ledgerFailure.
+            val unreadableStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = error("corrupt ledger")
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) = Unit
+                }
+            val ledgerVm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    diagnosticsExporter = failingDiagnosticsExporter,
+                    operationStore = unreadableStore,
+                )
+            runCurrent()
+            try {
+                val ledgerError = requireNotNull(assertIs<ZephyrUiState.Ready>(ledgerVm.state.value).operationLedgerError)
+                ledgerVm.exportDiagnostics()
+                runCurrent()
+
+                val afterFail = assertIs<ZephyrUiState.Ready>(ledgerVm.state.value)
+                assertFalse(afterFail.diagnosticsExportInProgress)
+                assertEquals(ledgerError, afterFail.errorMessage)
+                assertTrue(
+                    afterFail.activityEvents.any {
+                        it.severity == ActivitySeverity.Error &&
+                            it.message.contains("Support bundle export failed: bundle disk full")
+                    },
+                )
+            } finally {
+                ledgerVm.close()
+            }
+        }
+
+    @Test
+    fun transactionCoordinatorChecksLiveLedgerFailureAndSuppressesScheduledRefreshRejectionError() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val scope = CoroutineScope(SupervisorJob() + dispatcher)
+            val unreadableStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = error("corrupt ledger")
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) = Unit
+                }
+            val baseReady =
+                ZephyrUiState.Ready(
+                    sdkmanStatus = SdkmanStatus(isInstalled = true, home = "/tmp/sdkman"),
+                    route = ZephyrRoute.Overview,
+                    previousRoute = null,
+                    candidates = emptyList(),
+                    catalog = emptyList(),
+                    selectedCandidate = null,
+                    isRefreshing = false,
+                    isCatalogLoading = false,
+                    localOnlyScanInProgress = false,
+                    errorMessage = null,
+                    lastOutcome = null,
+                    operationLedgerError = null,
+                )
+            val state = MutableStateFlow<ZephyrUiState>(baseReady)
+            val tokenCounter = AtomicInteger(1)
+            val repository = FakeSdkmanRepository()
+            val coordinator =
+                TransactionCoordinator(
+                    repository = repository,
+                    operationStore = unreadableStore,
+                    dispatcher = dispatcher,
+                    clock = { 1_000L },
+                    state = state,
+                    workScope = scope,
+                    nextBusyToken = { tokenCounter.getAndIncrement().toLong() },
+                    launchQueuedOperation = { start, block -> scope.launch(start = start) { block {} } },
+                    checkOnline = { true },
+                    onCancelLocalOnlyAuditUpTo = {},
+                    onClearLocalOnlyBaseline = {},
+                    onCancelStorageReadUpTo = {},
+                    onRefreshSelectedDetailIfNeeded = {},
+                    onRecordActivity = { _, _, _, _ -> },
+                )
+            try {
+                // Initialize populates currentState.ledgerFailure WITHOUT projecting operationLedgerError onto Ready yet.
+                coordinator.initialize()
+                val liveLedgerError = requireNotNull(coordinator.currentState.ledgerFailure)
+                assertEquals(null, assertIs<ZephyrUiState.Ready>(state.value).operationLedgerError)
+
+                // requestTransaction blocks using currentState.ledgerFailure.
+                coordinator.requestTransaction(SdkmanTransaction.Install("gradle", "8.14"))
+                runCurrent()
+                assertEquals(null, assertIs<ZephyrUiState.Ready>(state.value).pendingTransaction)
+                assertEquals(liveLedgerError, assertIs<ZephyrUiState.Ready>(state.value).errorMessage)
+
+                // confirmTransaction blocks and clears pending review using currentState.ledgerFailure.
+                state.value =
+                    baseReady.copy(
+                        pendingTransaction = SdkmanTransaction.Install("gradle", "8.14"),
+                        errorMessage = null,
+                    )
+                assertEquals(null, coordinator.confirmTransaction())
+                assertEquals(null, assertIs<ZephyrUiState.Ready>(state.value).pendingTransaction)
+                assertEquals(liveLedgerError, assertIs<ZephyrUiState.Ready>(state.value).errorMessage)
+
+                // refreshMetadataIfIdle skips when currentState.ledgerFailure is non-null.
+                state.value = baseReady.copy(errorMessage = null)
+                coordinator.refreshMetadataIfIdle()
+                runCurrent()
+                assertEquals(0, repository.metadataRefreshCalls)
+                assertEquals(null, assertIs<ZephyrUiState.Ready>(state.value).errorMessage)
+
+                // submitTransaction blocks and surfaces currentState.ledgerFailure.
+                assertEquals(null, coordinator.submitTransaction(SdkmanTransaction.Install("gradle", "8.14")))
+                assertEquals(liveLedgerError, assertIs<ZephyrUiState.Ready>(state.value).errorMessage)
+            } finally {
+                coordinator.close()
+                scope.cancel()
+            }
+
+            // ScheduledMetadataRefresh rejected because coordinator is closing (no ledgerFailure) suppresses errorMessage.
+            val checkOnlineStarted = CompletableDeferred<Unit>()
+            val checkOnlineGate = CompletableDeferred<Unit>()
+            val scheduledScope = CoroutineScope(SupervisorJob() + dispatcher)
+            val scheduledState = MutableStateFlow<ZephyrUiState>(baseReady)
+            val scheduledCoordinator =
+                TransactionCoordinator(
+                    repository = FakeSdkmanRepository(),
+                    operationStore = InMemoryOperationStore(),
+                    dispatcher = dispatcher,
+                    clock = { 1_000L },
+                    state = scheduledState,
+                    workScope = scheduledScope,
+                    nextBusyToken = { tokenCounter.getAndIncrement().toLong() },
+                    launchQueuedOperation = { start, block -> scheduledScope.launch(start = start) { block {} } },
+                    checkOnline = {
+                        checkOnlineStarted.complete(Unit)
+                        checkOnlineGate.await()
+                        true
+                    },
+                    onCancelLocalOnlyAuditUpTo = {},
+                    onClearLocalOnlyBaseline = {},
+                    onCancelStorageReadUpTo = {},
+                    onRefreshSelectedDetailIfNeeded = {},
+                    onRecordActivity = { _, _, _, _ -> },
+                )
+            try {
+                scheduledCoordinator.initialize()
+                scheduledCoordinator.refreshMetadataIfIdle()
+                runCurrent()
+                checkOnlineStarted.await()
+
+                // Close OperationCoordinator while checkOnline is suspended so submission is Rejected without ledgerFailure.
+                scheduledCoordinator.close()
+                checkOnlineGate.complete(Unit)
+                runCurrent()
+
+                val afterRejection = assertIs<ZephyrUiState.Ready>(scheduledState.value)
+                assertEquals(null, afterRejection.errorMessage)
+                assertTrue(afterRejection.viewModelBusyTokens.isEmpty())
+            } finally {
+                checkOnlineGate.complete(Unit)
+                scheduledCoordinator.close()
+                scheduledScope.cancel()
+            }
+        }
+
+    @Test
+    fun shutdownAndJoinHandlesZeroBudgetExplicitlyAndDistinguishesPersistFailureFromTimeout() =
+        runTest {
+            // 1. Non-positive budget (0L) executes shutdown checks explicitly without short-circuiting via withTimeoutOrNull(0L).
+            val idleVm = ZephyrViewModel(FakeSdkmanRepository(), StandardTestDispatcher(testScheduler))
+            runCurrent()
+            idleVm.close()
+            runCurrent()
+            assertTrue(
+                idleVm.shutdownAndJoin(timeoutMillis = 0L),
+                "An already-closed idle ViewModel must succeed with a 0ms shutdown budget",
+            )
+
+            // 2. Synchronous activity persistence failure returns false cleanly and maps to PersistFailed (not TimedOut).
+            val failingActivityStore =
+                object : ActivityStore {
+                    override suspend fun load(): List<ActivityEvent> = emptyList()
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        error("disk read-only")
+                    }
+                }
+            val persistScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+            val controller = ActivityLedgerController(failingActivityStore, persistScope)
+            try {
+                controller.reload()
+                controller.record("Important event", ActivitySeverity.Info, 100L, null)
+                runCurrent()
+                assertEquals(
+                    ActivityLedgerController.DrainOutcome.PersistFailed,
+                    controller.drainPersistenceOutcome(5_000L),
+                )
+            } finally {
+                persistScope.cancel()
+            }
+
+            val failingVm =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    activityStore = failingActivityStore,
+                )
+            runCurrent()
+            try {
+                failingVm.install("gradle", "8.14")
+                runCurrent()
+                assertFalse(failingVm.shutdownAndJoin(timeoutMillis = 5_000L))
+            } finally {
+                failingVm.close()
+            }
+        }
+
+    @Test
+    fun activityLedgerCoalescesQueuedSavesAndAdvancesPersistedRevisionOnCleanReload() =
+        runTest {
+            val firstSaveStarted = CompletableDeferred<Unit>()
+            val firstSaveGate = CompletableDeferred<Unit>()
+            val saveCalls = AtomicInteger()
+            var failSaves = false
+            val savedSnapshots = CopyOnWriteArrayList<List<ActivityEvent>>()
+            val store =
+                object : ActivityStore {
+                    override suspend fun load(): List<ActivityEvent> = savedSnapshots.lastOrNull().orEmpty()
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        val call = saveCalls.incrementAndGet()
+                        if (call == 1) {
+                            firstSaveStarted.complete(Unit)
+                            firstSaveGate.await()
+                        }
+                        if (failSaves) error("transient write error")
+                        savedSnapshots += events
+                    }
+                }
+            val persistScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+            val controller = ActivityLedgerController(store, persistScope)
+            try {
+                controller.reload()
+                // Queue 4 rapid records while save #1 is gated: remaining 3 must coalesce into a single save.
+                controller.record("Event 1", ActivitySeverity.Info, 1L, null)
+                runCurrent()
+                firstSaveStarted.await()
+                controller.record("Event 2", ActivitySeverity.Info, 2L, null)
+                controller.record("Event 3", ActivitySeverity.Info, 3L, null)
+                controller.record("Event 4", ActivitySeverity.Info, 4L, null)
+                firstSaveGate.complete(Unit)
+                runCurrent()
+
+                assertEquals(2, saveCalls.get(), "Queued saves already covered by persistedRevision must short-circuit")
+                assertEquals(4, savedSnapshots.last().size)
+
+                // A failed save leaves persistedRevision behind requestedRevision; clean reload advances persistedRevision.
+                failSaves = true
+                controller.record("Event 5", ActivitySeverity.Info, 5L, null)
+                runCurrent()
+                val callsBeforeReload = saveCalls.get()
+                assertFalse(controller.drainPersistence(0L))
+
+                failSaves = false
+                controller.beginReload()
+                controller.reload()
+                assertTrue(
+                    controller.drainPersistence(0L),
+                    "Clean reload without unpersisted buffered/acked changes must advance persistedRevision",
+                )
+                assertEquals(callsBeforeReload, saveCalls.get(), "Clean reload must not trigger a redundant save")
+            } finally {
+                firstSaveGate.complete(Unit)
+                persistScope.cancel()
+            }
+        }
+
+    @Test
+    fun selfUpdateReceiptProjectionPropagatesIndeterminateAndHonestWording() {
+        val baseReady =
+            ZephyrUiState.Ready(
+                sdkmanStatus = SdkmanStatus(isInstalled = true, home = "/tmp/sdkman"),
+                route = ZephyrRoute.Overview,
+                previousRoute = null,
+                candidates = emptyList(),
+                catalog = emptyList(),
+                selectedCandidate = null,
+                isRefreshing = false,
+                isCatalogLoading = false,
+                localOnlyScanInProgress = false,
+                errorMessage = null,
+                lastOutcome = null,
+            )
+
+        val indeterminateEntry =
+            OperationJournalEntry(
+                id = 1L,
+                transaction = SdkmanTransaction.SelfUpdate,
+                startedAtEpochMillis = 1L,
+                completedAtEpochMillis = 2L,
+                status = OperationStatus.Indeterminate,
+                outcome = "timeout waiting for API",
+            )
+        val indeterminateReady = baseReady.withOperationReceiptStatus(indeterminateEntry)
+        val indeterminateStatus = assertIs<SdkmanSelfUpdateStatus.Failed>(indeterminateReady.sdkmanStatus.selfUpdateStatus)
+        assertTrue(indeterminateStatus.indeterminate)
+        assertEquals(
+            "SDKMAN home verification and metadata refresh outcome could not be verified: timeout waiting for API",
+            operationErrorMessage(indeterminateEntry),
+        )
+
+        val failedEntry = indeterminateEntry.copy(status = OperationStatus.Failed, outcome = "corrupt metadata")
+        val failedStatus =
+            assertIs<SdkmanSelfUpdateStatus.Failed>(baseReady.withOperationReceiptStatus(failedEntry).sdkmanStatus.selfUpdateStatus)
+        assertFalse(failedStatus.indeterminate)
+        assertEquals(
+            "SDKMAN home verification and metadata refresh failed: corrupt metadata",
+            operationErrorMessage(failedEntry),
+        )
+
+        val interruptedEntry = indeterminateEntry.copy(status = OperationStatus.Interrupted, outcome = "cancelled")
+        val interruptedStatus =
+            assertIs<SdkmanSelfUpdateStatus.Failed>(baseReady.withOperationReceiptStatus(interruptedEntry).sdkmanStatus.selfUpdateStatus)
+        assertFalse(interruptedStatus.indeterminate)
+        assertEquals(
+            "SDKMAN home verification and metadata refresh was interrupted: cancelled",
+            operationErrorMessage(interruptedEntry),
+        )
+
+        val runningBlank = indeterminateEntry.copy(status = OperationStatus.Running, outcome = "   ")
+        assertEquals(
+            "SDKMAN home verification and metadata refresh did not complete.",
+            operationErrorMessage(runningBlank),
+        )
+        assertEquals(null, operationErrorMessage(indeterminateEntry.copy(status = OperationStatus.Succeeded)))
+    }
+
+    @Test
+    fun initialLoadFailureFallbackHandlesMissingOrThrowingDetectAndShutdownCancellationCleansUp() =
+        runTest {
+            // Part 1: Primary load throws, fallback detect() returns isInstalled = false -> SdkmanMissing + endReloadWithoutHydration.
+            val detectCount1 = AtomicInteger()
+            val activityStore1 =
+                InMemoryActivityStore(
+                    listOf(ActivityEvent(id = 1L, timestampEpochMillis = 10L, severity = ActivitySeverity.Info, message = "Prior event")),
+                )
+            val missingFallbackRepo =
+                object : SdkmanRepository by FakeSdkmanRepository() {
+                    override suspend fun detect(): SdkmanStatus =
+                        when (detectCount1.incrementAndGet()) {
+                            1 -> SdkmanStatus(isInstalled = true, home = "/tmp/sdkman")
+                            2 -> SdkmanStatus(isInstalled = false, home = null, reason = "SDKMAN home vanished")
+                            else -> SdkmanStatus(isInstalled = true, home = "/tmp/sdkman")
+                        }
+
+                    override suspend fun installedCandidates(): List<Candidate> {
+                        if (detectCount1.get() == 1) error("corrupt candidates dir")
+                        return emptyList()
+                    }
+                }
+            val vm1 =
+                ZephyrViewModel(
+                    repository = missingFallbackRepo,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    activityStore = activityStore1,
+                )
+            runCurrent()
+            try {
+                val missing = assertIs<ZephyrUiState.SdkmanMissing>(vm1.state.value)
+                assertEquals("SDKMAN home vanished", missing.message)
+
+                // Subsequent refreshAll() hydrates activity events cleanly after endReloadWithoutHydration().
+                vm1.refreshAll()
+                runCurrent()
+                val recovered = assertIs<ZephyrUiState.Ready>(vm1.state.value)
+                assertEquals(listOf("Prior event"), recovered.activityEvents.map { it.message })
+            } finally {
+                vm1.close()
+            }
+
+            // Part 2: Primary load throws and fallback detect() also throws -> SdkmanMissing + endReloadWithoutHydration.
+            val detectCount2 = AtomicInteger()
+            val throwingFallbackRepo =
+                object : SdkmanRepository by FakeSdkmanRepository() {
+                    override suspend fun detect(): SdkmanStatus =
+                        when (detectCount2.incrementAndGet()) {
+                            1 -> SdkmanStatus(isInstalled = true, home = "/tmp/sdkman")
+                            2 -> error("fallback detect crashed")
+                            else -> SdkmanStatus(isInstalled = true, home = "/tmp/sdkman")
+                        }
+
+                    override suspend fun installedCandidates(): List<Candidate> {
+                        if (detectCount2.get() == 1) error("primary load failed")
+                        return emptyList()
+                    }
+                }
+            val vm2 =
+                ZephyrViewModel(
+                    repository = throwingFallbackRepo,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    activityStore = activityStore1,
+                )
+            runCurrent()
+            try {
+                val missing = assertIs<ZephyrUiState.SdkmanMissing>(vm2.state.value)
+                assertEquals("primary load failed", missing.message)
+
+                vm2.refreshAll()
+                runCurrent()
+                val recovered = assertIs<ZephyrUiState.Ready>(vm2.state.value)
+                assertEquals(listOf("Prior event"), recovered.activityEvents.map { it.message })
+            } finally {
+                vm2.close()
+            }
+
+            // Part 3: Cancelling shutdownAndJoin while activityLedger.drainPersistence is suspended propagates cancellation
+            // and still closes scopes cleanly.
+            val saveStarted = CompletableDeferred<Unit>()
+            val saveGate = CompletableDeferred<Unit>()
+            val gatedActivityStore =
+                object : ActivityStore {
+                    override suspend fun load(): List<ActivityEvent> = emptyList()
+
+                    override suspend fun save(events: List<ActivityEvent>) {
+                        saveStarted.complete(Unit)
+                        saveGate.await()
+                    }
+                }
+            val vm3 =
+                ZephyrViewModel(
+                    repository = FakeSdkmanRepository(),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    activityStore = gatedActivityStore,
+                )
+            runCurrent()
+            try {
+                vm3.install("gradle", "8.14")
+                runCurrent()
+                saveStarted.await()
+
+                val shutdownJob = launch { vm3.shutdownAndJoin(timeoutMillis = 10_000L) }
+                runCurrent()
+                assertFalse(shutdownJob.isCompleted)
+
+                shutdownJob.cancel()
+                runCurrent()
+                assertTrue(shutdownJob.isCancelled)
+                // After cancellation cleanup (close()), new work is rejected.
+                assertEquals(null, vm3.install("gradle", "8.14"))
+            } finally {
+                saveGate.complete(Unit)
+                vm3.close()
             }
         }
 

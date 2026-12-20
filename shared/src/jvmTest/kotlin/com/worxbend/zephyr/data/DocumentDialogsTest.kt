@@ -1,9 +1,9 @@
 package com.worxbend.zephyr.data
 
+import com.worxbend.zephyr.testScratchDirectory
 import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.lang.reflect.InvocationTargetException
-import java.nio.file.Files
 import java.nio.file.Path
 import javax.swing.JFileChooser
 import kotlin.io.path.createDirectories
@@ -22,7 +22,7 @@ class DocumentDialogsTest {
     @OptIn(kotlin.io.path.ExperimentalPathApi::class)
     @Test
     fun swingDocumentChooserShowsHiddenFilesAndAcceptsDotfilesAndExtensionMatches() {
-        val root = Files.createTempDirectory("zephyr-doc-filter-")
+        val root = testScratchDirectory("zephyr-doc-filter-")
         try {
             val hiddenDir = root.resolve(".hidden-dir").createDirectories()
             val dotSdkmanrc = root.resolve(".sdkmanrc").createFile()

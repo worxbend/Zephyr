@@ -160,8 +160,9 @@ internal class OperationRecovery(
         mode: ReconciliationMode,
     ): OperationJournalEntry {
         val status = deriveReconciledStatus(steps)
+        val hasRunningStep = entry.steps.any { it.status == OperationStepStatus.Running }
         val completedAt =
-            if (entry.status == OperationStatus.Running || status == ReconciledStatus.Succeeded) {
+            if (entry.status == OperationStatus.Running || hasRunningStep || status == ReconciledStatus.Succeeded) {
                 entry.completedAtEpochMillis ?: clampedNow(entry.startedAtEpochMillis)
             } else {
                 entry.completedAtEpochMillis

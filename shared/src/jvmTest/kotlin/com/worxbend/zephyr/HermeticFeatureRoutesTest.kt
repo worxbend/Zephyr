@@ -55,6 +55,9 @@ import com.worxbend.zephyr.domain.ConnectivityOutcome
 import com.worxbend.zephyr.domain.ConnectivityRouteKind
 import com.worxbend.zephyr.domain.ConnectivityState
 import com.worxbend.zephyr.domain.ConnectivityStatus
+import com.worxbend.zephyr.domain.DesiredCandidateState
+import com.worxbend.zephyr.domain.DesiredStateSourceKind
+import com.worxbend.zephyr.domain.DesiredToolchainState
 import com.worxbend.zephyr.domain.DiskImpactEstimate
 import com.worxbend.zephyr.domain.DiskImpactKind
 import com.worxbend.zephyr.domain.EstimateConfidence
@@ -62,6 +65,7 @@ import com.worxbend.zephyr.domain.InstallTarget
 import com.worxbend.zephyr.domain.LocalOnlyCandidateScanProgress
 import com.worxbend.zephyr.domain.LocalOnlyCandidateScanStatus
 import com.worxbend.zephyr.domain.LocalOnlyScanProgress
+import com.worxbend.zephyr.domain.MAX_TOOLCHAIN_PROFILE_NAME_LENGTH
 import com.worxbend.zephyr.domain.OperationJournalEntry
 import com.worxbend.zephyr.domain.OperationStatus
 import com.worxbend.zephyr.domain.OperationStepStatus
@@ -70,6 +74,7 @@ import com.worxbend.zephyr.domain.ProtectedVersion
 import com.worxbend.zephyr.domain.RemoteAvailability
 import com.worxbend.zephyr.domain.RemoteEvidenceState
 import com.worxbend.zephyr.domain.SdkmanCommandAction
+import com.worxbend.zephyr.domain.SdkmanSelfUpdateStatus
 import com.worxbend.zephyr.domain.SdkmanStatus
 import com.worxbend.zephyr.domain.SdkmanTransaction
 import com.worxbend.zephyr.domain.SnapshotRestoreProgress
@@ -2715,6 +2720,175 @@ class HermeticFeatureRoutesTest {
                 onNodeWithText("Gradle").performScrollTo().performClick()
                 waitForIdle()
                 assertEquals(ZephyrRoute.SdkDetail("gradle"), (viewModel.state.value as ZephyrUiState.Ready).route)
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun actualDiagnosticsScreenDistinguishesIndeterminateAndDefiniteSelfUpdateFailure() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            var selfUpdateStatus: SdkmanSelfUpdateStatus by mutableStateOf(
+                SdkmanSelfUpdateStatus.Failed("Verification interrupted", indeterminate = true),
+            )
+            setContent {
+                MemoryRouteHost(ports) {
+                    DiagnosticsScreen(
+                        state =
+                            memoryReady().copy(
+                                sdkmanStatus =
+                                    SdkmanStatus(
+                                        isInstalled = true,
+                                        home = "memory-home",
+                                        selfUpdateStatus = selfUpdateStatus,
+                                    ),
+                            ),
+                        onRunConnectionDiagnostics = {},
+                        onRefreshIntegrity = {},
+                        onExportDiagnostics = {},
+                    )
+                }
+            }
+            onNodeWithText("could not verify").assertExists()
+            onNodeWithText("failed").assertDoesNotExist()
+
+            runOnIdle {
+                selfUpdateStatus = SdkmanSelfUpdateStatus.Failed("Definite checksum failure", indeterminate = false)
+            }
+            onNodeWithText("failed").assertExists()
+            onNodeWithText("could not verify").assertDoesNotExist()
+        }
+
+    @Test
+    fun actualBrowseJdksSanitizesControlCharactersInSavedFilterNames() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            val viewModel = idleViewModel()
+            val javaCandidate =
+                Candidate(
+                    name = "java",
+                    displayName = "Java",
+                    kind = CandidateKind.Jdk,
+                    installedVersions = listOf(CandidateVersion("21.0.5-tem", true, true, RemoteAvailability.Available)),
+                    defaultVersion = "21.0.5-tem",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            var currentSettings by mutableStateOf(AppSettings())
+            try {
+                setContent {
+                    MemoryRouteHost(ports) {
+                        BrowseScreen(
+                            state = memoryReady(listOf(javaCandidate)).copy(selectedCandidate = javaCandidate),
+                            viewModel = viewModel,
+                            settings = currentSettings,
+                            onSettingsChange = { transform -> currentSettings = transform(currentSettings) },
+                            onClean = { _, _ -> },
+                            onUninstall = { _, _ -> },
+                        )
+                    }
+                }
+                onNodeWithText("Search JDKs").performTextInput("21")
+                onNodeWithText("Filter name").performTextInput("  LTS\u0000\n\t Temurin\u001F  ")
+                onNodeWithText("Save filter").performClick()
+                runOnIdle {
+                    assertEquals(1, currentSettings.savedJdkFilters.size)
+                    assertEquals("LTS Temurin", currentSettings.savedJdkFilters.single().name)
+                }
+            } finally {
+                viewModel.close()
+            }
+        }
+
+    @Test
+    fun overviewDesiredStateRepairActivationClampsMaxLengthSourceLabelSafely() =
+        runDesktopComposeUiTest(width = 1200, height = 900) {
+            val ports = MemoryRouteServices()
+            val repository =
+                repositoryCalls.repository { method, _ ->
+                    when (method) {
+                        "detect" -> {
+                            SdkmanStatus(true, "memory-home")
+                        }
+
+                        "cliVersion" -> {
+                            "5.19.0"
+                        }
+
+                        "installedCandidates" -> {
+                            emptyList<Any>()
+                        }
+
+                        "cachedCatalog" -> {
+                            null
+                        }
+
+                        "catalog" -> {
+                            emptyList<Any>()
+                        }
+
+                        "checkConnectivity" -> {
+                            ConnectivityStatus.from(
+                                ConnectivityDiagnostic(
+                                    route = ConnectivityRouteKind.Direct,
+                                    checkedAtEpochMillis = 1_000L,
+                                    latencyMillis = 12L,
+                                    outcome = ConnectivityOutcome.Online,
+                                ),
+                            )
+                        }
+
+                        "mergedCandidate" -> {
+                            null
+                        }
+
+                        "integrityChecks" -> {
+                            emptyList<Any>()
+                        }
+
+                        "protectedVersions" -> {
+                            emptySet<Any>()
+                        }
+
+                        "estimateDiskImpact" -> {
+                            DiskImpactEstimate(DiskImpactKind.None, null, null, EstimateConfidence.Exact, "No disk change")
+                        }
+
+                        else -> {
+                            repositoryCalls.reject(method)
+                        }
+                    }
+                }
+            val viewModel = ZephyrViewModel(repository, UnconfinedTestDispatcher())
+            val maxLengthLabel = "P".repeat(MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+            val desired =
+                DesiredToolchainState(
+                    sourceKind = DesiredStateSourceKind.Profile,
+                    sourceLabel = maxLengthLabel,
+                    candidates = listOf(DesiredCandidateState("gradle", "9.0", listOf("9.0"))),
+                )
+            try {
+                setContent {
+                    val uiState by viewModel.state.collectAsState()
+                    val ready = uiState as? ZephyrUiState.Ready ?: return@setContent
+                    MemoryRouteHost(ports) {
+                        OverviewScreen(
+                            state = ready,
+                            viewModel = viewModel,
+                            settings = AppSettings(desiredToolchainState = desired),
+                            onSettingsChange = {},
+                        )
+                    }
+                }
+                waitForIdle()
+                onNodeWithText("Review repair (2)").performScrollTo().performClick()
+                waitForIdle()
+                val pending = (viewModel.state.value as ZephyrUiState.Ready).pendingTransaction
+                assertTrue(pending is SdkmanTransaction.ToolchainActivation)
+                assertTrue(pending.profileName.length <= MAX_TOOLCHAIN_PROFILE_NAME_LENGTH)
+                assertEquals(2, pending.commands.size)
             } finally {
                 viewModel.close()
             }

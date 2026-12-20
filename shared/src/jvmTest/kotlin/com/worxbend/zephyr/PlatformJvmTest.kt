@@ -15,6 +15,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+import java.util.Optional
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -358,10 +360,137 @@ class PlatformJvmTest {
             }
         }
 
+    @Test
+    fun readGsettingsSignalsProcessGroupBeforeForciblyDestroyingLeaderAndDescendants() =
+        runBlocking {
+            withExecutable("exit 0") { executable ->
+                val events = mutableListOf<String>()
+                val fakeDescendant =
+                    object : ProcessHandle {
+                        private val alive = AtomicBoolean(true)
+
+                        override fun pid(): Long = 42_425L
+
+                        override fun parent(): Optional<ProcessHandle> = Optional.empty()
+
+                        override fun children(): Stream<ProcessHandle> = Stream.empty()
+
+                        override fun descendants(): Stream<ProcessHandle> = Stream.empty()
+
+                        override fun info(): ProcessHandle.Info = ProcessHandle.current().info()
+
+                        override fun onExit(): CompletableFuture<ProcessHandle> = CompletableFuture.completedFuture(this)
+
+                        override fun supportsNormalTermination(): Boolean = true
+
+                        override fun destroy(): Boolean = destroyForcibly()
+
+                        override fun destroyForcibly(): Boolean {
+                            synchronized(events) { events += "destroy-descendant" }
+                            alive.set(false)
+                            return true
+                        }
+
+                        override fun isAlive(): Boolean = alive.get()
+
+                        override fun compareTo(other: ProcessHandle): Int = pid().compareTo(other.pid())
+                    }
+                val fakeProcess =
+                    FakeGsettingsProcess(
+                        stdout = ByteArrayInputStream("x".repeat(64).toByteArray(StandardCharsets.UTF_8)),
+                        descendantHandles = listOf(fakeDescendant),
+                        initiallyAlive = true,
+                        onDestroyForcibly = { synchronized(events) { events += "destroy-process" } },
+                    )
+
+                val result =
+                    readGsettings(
+                        schema = "org.gnome.desktop.interface",
+                        key = "color-scheme",
+                        executable = executable.toFile(),
+                        timeoutMillis = 5_000L,
+                        maxOutputBytes = 8,
+                        launchProcess = { fakeProcess },
+                        signalLauncher = { builder ->
+                            synchronized(events) { events += "signal-group:${builder.command().last()}" }
+                            CompletedProcess()
+                        },
+                    )
+
+                assertEquals("x".repeat(8), result)
+                val snapshot = synchronized(events) { events.toList() }
+                assertEquals(
+                    listOf("signal-group:-42424", "destroy-descendant", "destroy-process"),
+                    snapshot,
+                )
+            }
+        }
+
+    @Test
+    fun readGsettingsSkipsGroupKillWhenCappedOutputProcessAndDescendantsAlreadyExited() =
+        runBlocking {
+            val helper = ProcessBuilder("/usr/bin/true").start()
+            assertTrue(helper.waitFor(5, TimeUnit.SECONDS))
+            val exitedHandle = helper.toHandle()
+            assertFalse(exitedHandle.isAlive)
+
+            withExecutable("exit 0") { executable ->
+                val signalCalls = mutableListOf<List<String>>()
+                val output =
+                    readGsettings(
+                        schema = "org.gnome.desktop.interface",
+                        key = "color-scheme",
+                        executable = executable.toFile(),
+                        timeoutMillis = 5_000L,
+                        maxOutputBytes = 8,
+                        launchProcess = {
+                            FakeGsettingsProcess(
+                                stdout = ByteArrayInputStream("abcdefghijkl".toByteArray(StandardCharsets.UTF_8)),
+                                descendantHandles = listOf(exitedHandle),
+                                initiallyAlive = false,
+                                exitCode = 0,
+                            )
+                        },
+                        signalLauncher = { builder ->
+                            synchronized(signalCalls) { signalCalls += builder.command().toList() }
+                            CompletedProcess()
+                        },
+                    )
+                assertEquals("abcdefgh", output)
+                assertTrue(signalCalls.isEmpty(), "Cleanly exited capped process must not trigger group kill: $signalCalls")
+
+                val nonZeroSignals = mutableListOf<List<String>>()
+                val nonZeroOutput =
+                    readGsettings(
+                        schema = "org.gnome.desktop.interface",
+                        key = "color-scheme",
+                        executable = executable.toFile(),
+                        timeoutMillis = 5_000L,
+                        maxOutputBytes = 8,
+                        launchProcess = {
+                            FakeGsettingsProcess(
+                                stdout = ByteArrayInputStream("abcdefghijkl".toByteArray(StandardCharsets.UTF_8)),
+                                descendantHandles = listOf(exitedHandle),
+                                initiallyAlive = false,
+                                exitCode = 1,
+                            )
+                        },
+                        signalLauncher = { builder ->
+                            synchronized(nonZeroSignals) { nonZeroSignals += builder.command().toList() }
+                            CompletedProcess()
+                        },
+                    )
+                assertNull(nonZeroOutput)
+                assertTrue(nonZeroSignals.isEmpty(), "Exited non-zero capped process with no live descendants must not trigger group kill")
+            }
+        }
+
     private class FakeGsettingsProcess(
         private val stdout: InputStream,
         private val descendantHandles: List<ProcessHandle> = emptyList(),
         initiallyAlive: Boolean = false,
+        private val exitCode: Int = 0,
+        private val onDestroyForcibly: () -> Unit = {},
     ) : Process() {
         private val alive = AtomicBoolean(initiallyAlive)
         private val exited = CountDownLatch(if (initiallyAlive) 1 else 0)
@@ -374,12 +503,12 @@ class PlatformJvmTest {
 
         override fun waitFor(): Int {
             exited.await()
-            return 0
+            return exitCode
         }
 
         override fun exitValue(): Int {
             if (alive.get()) throw IllegalThreadStateException("still alive")
-            return 0
+            return exitCode
         }
 
         override fun destroy() {
@@ -388,6 +517,7 @@ class PlatformJvmTest {
         }
 
         override fun destroyForcibly(): Process {
+            onDestroyForcibly()
             destroy()
             return this
         }

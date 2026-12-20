@@ -467,6 +467,22 @@ class SecretToolProxyStoreTest {
             }
         }
 
+    @Test
+    fun rejectsMalformedUtf8StdoutAsFailedAndClampsLargeTimeoutsSafely() =
+        runBlocking {
+            withExecutable("printf '\\303\\050\\n'") { executable ->
+                val executor = SecretToolExecutor(timeoutMillis = Long.MAX_VALUE, cleanupMillis = Long.MAX_VALUE)
+                assertEquals(SecretToolResult.Failed, executor.execute(executable.toFile(), listOf("lookup")))
+                assertEquals(ProxySecretLookup.Failed, SecretToolProxyStore(executable.toFile(), executor).read(binding))
+            }
+
+            withExecutable("printf 'valid-secret\\n'") { executable ->
+                val executor = SecretToolExecutor(timeoutMillis = Long.MAX_VALUE, cleanupMillis = Long.MAX_VALUE)
+                val found = assertIs<ProxySecretLookup.Found>(SecretToolProxyStore(executable.toFile(), executor).read(binding))
+                assertEquals("valid-secret", found.secret)
+            }
+        }
+
     private class BrokenStdinProcess(
         private val delegate: Process,
     ) : Process() {

@@ -12,6 +12,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +58,11 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
+import com.worxbend.zephyr.domain.Candidate
+import com.worxbend.zephyr.domain.CandidateKind
+import com.worxbend.zephyr.domain.CandidateVersion
+import com.worxbend.zephyr.domain.RemoteAvailability
+import com.worxbend.zephyr.features.toolchains.EnvironmentSnapshotScreen
 import com.worxbend.zephyr.settings.MotionPreference
 import com.worxbend.zephyr.settings.TextScale
 import com.worxbend.zephyr.settings.ThemePreference
@@ -312,6 +318,84 @@ class ZephyrVisualDesignTest {
 
     @Test
     fun darkWideControlsCardAndSettingsScreenshot() = captureFixture(dark = true, width = 1200)
+
+    @Test
+    fun environmentSnapshotMetricsStackCleanlyAtNarrowWidthAnd200PercentTextScale() =
+        runDesktopComposeUiTest(width = 420, height = 1400) {
+            val ports = MemoryRouteServices()
+            val gradle =
+                Candidate(
+                    name = "gradle",
+                    displayName = "Gradle",
+                    kind = CandidateKind.Sdk,
+                    installedVersions =
+                        listOf(
+                            CandidateVersion("8.14", true, false, RemoteAvailability.Available),
+                            CandidateVersion("9.0", true, true, RemoteAvailability.Available),
+                        ),
+                    defaultVersion = "9.0",
+                    hasLocalOnlyVersions = false,
+                    localOnlyVersionCount = 0,
+                    localOnlyVersions = emptyList(),
+                )
+            setContent {
+                CompositionLocalProvider(LocalAppServices provides ports.services) {
+                    ZephyrTheme(darkTheme = false, textScale = TextScale.Percent200, reducedMotion = true) {
+                        Surface(
+                            modifier = Modifier.fillMaxSize(),
+                            color = MaterialTheme.colorScheme.background,
+                        ) {
+                            EnvironmentSnapshotScreen(
+                                state = memoryReady(listOf(gradle)),
+                                onReviewRestore = {},
+                                onBrowse = {},
+                                onSettingsChange = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+
+            val candidatesTile = onNodeWithText("Candidates")
+            val installedTile = onNodeWithText("Installed versions")
+            val diffTile = onNodeWithText("Baseline diff")
+            candidatesTile.assertIsDisplayed()
+            installedTile.assertIsDisplayed()
+            diffTile.assertIsDisplayed()
+
+            val candidatesBounds = candidatesTile.getBoundsInRoot()
+            val installedBounds = installedTile.getBoundsInRoot()
+            val diffBounds = diffTile.getBoundsInRoot()
+            assertTrue(
+                installedBounds.top >= candidatesBounds.bottom,
+                "Expected Installed versions tile ($installedBounds) to stack below Candidates ($candidatesBounds)",
+            )
+            assertTrue(
+                diffBounds.top >= installedBounds.bottom,
+                "Expected Baseline diff tile ($diffBounds) to stack below Installed versions ($installedBounds)",
+            )
+
+            listOf("Candidates", "Installed versions", "Baseline diff", "Not captured").forEach { label ->
+                val node = onNodeWithText(label)
+                assertFullyVisible(node)
+                val layouts = mutableListOf<TextLayoutResult>()
+                node.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { action ->
+                    assertTrue(action(layouts))
+                }
+                assertTrue(layouts.isNotEmpty(), "Missing text layout for $label")
+                layouts.forEach { layout ->
+                    assertFalse(layout.didOverflowHeight, "$label clips vertically at 200%")
+                    repeat(layout.lineCount) { line ->
+                        assertFalse(layout.isLineEllipsized(line), "$label is ellipsized at narrow width")
+                        assertTrue(
+                            layout.getLineLeft(line) >= -1f && layout.getLineRight(line) <= layout.size.width + 1f,
+                            "$label clips horizontally at 200%",
+                        )
+                    }
+                }
+            }
+        }
 
     private fun captureFixture(
         dark: Boolean,

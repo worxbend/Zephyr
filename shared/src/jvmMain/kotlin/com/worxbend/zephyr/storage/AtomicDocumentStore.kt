@@ -1,5 +1,6 @@
 package com.worxbend.zephyr.storage
 
+import com.worxbend.zephyr.domain.containsControlCharacters
 import com.worxbend.zephyr.logging.ZephyrLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runInterruptible
@@ -27,11 +28,18 @@ import java.util.prefs.Preferences
 /** Single-process storage boundary; no cross-process compare-and-swap guarantee. */
 internal class AtomicDocumentStore(
     private val destination: Path,
+    private val maxBytes: Long = MAX_DOCUMENT_BYTES,
     private val move: (Path, Path) -> Unit = { temporary, target ->
         Files.move(temporary, target, ATOMIC_MOVE, REPLACE_EXISTING)
     },
     private val deleteTemporary: (Path) -> Boolean = Files::deleteIfExists,
 ) {
+    init {
+        require(maxBytes in 1L..MAX_DOCUMENT_BYTES) {
+            "Document size limit must be between 1 and $MAX_DOCUMENT_BYTES bytes."
+        }
+    }
+
     fun read(): String? {
         val normalizedDestination = destination.toAbsolutePath().normalize()
         val directory = requireNotNull(normalizedDestination.parent) { "Document path has no parent directory." }
@@ -44,17 +52,17 @@ internal class AtomicDocumentStore(
                 return null
             }
         check(attributes.isRegularFile && !attributes.isSymbolicLink) { "Document is not a regular file." }
-        check(attributes.size() <= MAX_DOCUMENT_BYTES) { "Document is too large." }
+        check(attributes.size() <= maxBytes) { "Document is too large." }
         // Open without following the leaf even if it changes after the attribute check.
         FileChannel.open(resolvedDestination, StandardOpenOption.READ, NOFOLLOW_LINKS).use { channel ->
-            check(channel.size() <= MAX_DOCUMENT_BYTES) { "Document is too large." }
-            return readBoundedUtf8(channel, MAX_DOCUMENT_BYTES)
+            check(channel.size() <= maxBytes) { "Document is too large." }
+            return readBoundedUtf8(channel, maxBytes.toInt())
         }
     }
 
     fun replace(content: String) {
         val bytes = content.toByteArray(UTF_8)
-        check(bytes.size <= MAX_DOCUMENT_BYTES) { "Document is too large." }
+        check(bytes.size.toLong() <= maxBytes) { "Document is too large." }
         val normalizedDestination = destination.toAbsolutePath().normalize()
         val directory = requireNotNull(normalizedDestination.parent) { "Document path has no parent directory." }
         val resolvedDirectory = prepareParentDirectory(directory)
@@ -316,6 +324,7 @@ internal fun resolveXdgDirectory(
     fallback: Path,
 ): Path {
     val value = configured?.takeIf(String::isNotBlank) ?: return fallback
+    if (value.containsControlCharacters()) return fallback
     val parsed =
         try {
             Path.of(value)
@@ -350,6 +359,6 @@ private val OWNER_ONLY_DIRECTORY_PERMISSIONS: Set<PosixFilePermission> =
         PosixFilePermission.OWNER_EXECUTE,
     )
 
-private const val MAX_DOCUMENT_BYTES = 8 * 1_024 * 1_024
+internal const val MAX_DOCUMENT_BYTES: Long = 8L * 1_024L * 1_024L
 
 private const val UMASK_TEMPORARY_FILE_ATTEMPTS = 3

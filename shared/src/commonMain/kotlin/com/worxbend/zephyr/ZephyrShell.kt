@@ -63,6 +63,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -322,8 +323,9 @@ internal fun ZephyrScreen(
         )
     val busyOverlayModel = BusyOverlayModel(busyLabel)
     val messageOverlayModel = state.toMessageOverlayModel()
+    val actionHandler = remember(viewModel) { zephyrActionHandler(viewModel) }
     val openSearch: (SearchOverlayMode) -> Unit = { mode ->
-        if (state.pendingTransaction == null) {
+        if (state.pendingTransaction == null && !state.activityCenterOpen) {
             navigationOverlayOpen = false
             activeSearchMode = mode
         }
@@ -333,7 +335,7 @@ internal fun ZephyrScreen(
         navigationOverlayOpen = false
         when (target) {
             is GlobalSearchTarget.Navigate -> viewModel.navigate(target.route)
-            is GlobalSearchTarget.Execute -> zephyrActionHandler(viewModel).handle(target.request)
+            is GlobalSearchTarget.Execute -> actionHandler.handle(target.request)
         }
     }
 
@@ -406,6 +408,7 @@ internal fun ZephyrScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .onPreviewKeyEvent { event ->
+                if (modalOverlayOpen) return@onPreviewKeyEvent false
                 if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
                     if (navigationOverlayOpen) {
                         navigationOverlayOpen = false
@@ -1416,7 +1419,7 @@ private fun NavigationResizeHandle(
 }
 
 @Composable
-private fun WorkbenchStatusBar(
+internal fun WorkbenchStatusBar(
     model: WorkbenchStatusBarModel,
     compact: Boolean,
     showSdkmanHome: Boolean,
@@ -1469,12 +1472,14 @@ private fun WorkbenchStatusBar(
             }
             Spacer(Modifier.width(4.dp))
             StatusDot(
-                when (model.connectivityState) {
-                    ConnectivityState.Online -> StatusTone.Success
-                    ConnectivityState.Offline -> StatusTone.Error
-                    ConnectivityState.Checking -> StatusTone.Accent
-                    ConnectivityState.Unknown -> StatusTone.Neutral
-                },
+                tone =
+                    when (model.connectivityState) {
+                        ConnectivityState.Online -> StatusTone.Success
+                        ConnectivityState.Offline -> StatusTone.Error
+                        ConnectivityState.Checking -> StatusTone.Accent
+                        ConnectivityState.Unknown -> StatusTone.Neutral
+                    },
+                modifier = Modifier.clearAndSetSemantics {},
             )
             Text(
                 model.connectivityState.label,

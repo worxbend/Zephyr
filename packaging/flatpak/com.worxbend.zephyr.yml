@@ -7,8 +7,8 @@ command: zephyr
 finish-args:
   - --share=ipc
   - --share=network
-  - --socket=fallback-x11
-  - --socket=wayland
+  # JDK 21 AWT/Skiko renders via X11/XWayland; expose X11 unconditionally on Wayland sessions.
+  - --socket=x11
   - --device=dri
   # SDKMAN data lives in the user's home. The native pure-Kotlin SDKMAN core
   # uses --filesystem=home and --share=network directly without host command spawning.

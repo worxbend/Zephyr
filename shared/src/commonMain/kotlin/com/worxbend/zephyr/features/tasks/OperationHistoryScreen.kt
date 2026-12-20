@@ -19,6 +19,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -85,7 +86,7 @@ internal fun OperationHistoryScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        StatusDot(StatusTone.Error)
+                        StatusDot(StatusTone.Error, Modifier.clearAndSetSemantics {})
                         Text(
                             "Operation ledger unavailable",
                             style = MaterialTheme.typography.titleSmall,
@@ -200,7 +201,7 @@ internal fun OperationJournalCard(
                 modifier = Modifier.fillMaxWidth(),
                 content = {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        StatusDot(tone)
+                        StatusDot(tone, Modifier.clearAndSetSemantics {})
                         Text(
                             entry.transaction.title.removeSuffix("?"),
                             modifier = Modifier.weight(1f),

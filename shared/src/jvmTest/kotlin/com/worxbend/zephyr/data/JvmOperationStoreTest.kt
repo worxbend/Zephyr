@@ -359,6 +359,9 @@ class JvmOperationStoreTest {
         val fallback = Path.of("/home/tester", ".local", "state", "zephyr", "task-center-v1.ledger")
         assertEquals(fallback, defaultOperationStorePath(xdgStateHome = "relative/state", userHome = "/home/tester"))
         assertEquals(fallback, defaultOperationStorePath(xdgStateHome = "bad\u0000state", userHome = "/home/tester"))
+        assertEquals(fallback, defaultOperationStorePath(xdgStateHome = "/var/tmp/state\nnext", userHome = "/home/tester"))
+        assertEquals(fallback, defaultOperationStorePath(xdgStateHome = "/var/tmp/state\rnext", userHome = "/home/tester"))
+        assertEquals(fallback, defaultOperationStorePath(xdgStateHome = "/var/tmp/state\u007Fnext", userHome = "/home/tester"))
         assertEquals(
             Path.of("/var/tmp/xdg-state/zephyr/task-center-v1.ledger"),
             defaultOperationStorePath(xdgStateHome = "/var/tmp/xdg-state", userHome = "/home/tester"),

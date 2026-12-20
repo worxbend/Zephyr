@@ -19,6 +19,12 @@ internal class ActivityLedgerController(
     private val store: ActivityStore,
     private val persistScope: CoroutineScope,
 ) {
+    internal enum class DrainOutcome {
+        Drained,
+        PersistFailed,
+        TimedOut,
+    }
+
     private data class Snapshot(
         val events: List<ActivityEvent> = emptyList(),
         val bufferedWhileLoading: List<ActivityEvent> = emptyList(),
@@ -143,6 +149,7 @@ internal class ActivityLedgerController(
                 readable.value = loadSucceeded
                 val loadedById = loaded.associateBy(ActivityEvent::id)
                 val loadedMaxId = loaded.maxOfOrNull(ActivityEvent::id)
+                val revisionBeforeMerge = requestedRevision.value
                 val mergeOutcome =
                     updateSnapshot { current ->
                         val ackedIds = current.acknowledgedIdsWhileLoading
@@ -220,9 +227,13 @@ internal class ActivityLedgerController(
                                 hasUnpersistedAcks = hasUnpersistedAcks,
                             )
                     }
-                if (loadSucceeded && (mergeOutcome.hasUnpersistedBuffered || mergeOutcome.hasUnpersistedAcks)) {
-                    requestedRevision.update { it + 1L }
-                    shouldLaunchPersist = true
+                if (loadSucceeded) {
+                    if (mergeOutcome.hasUnpersistedBuffered || mergeOutcome.hasUnpersistedAcks) {
+                        requestedRevision.update { it + 1L }
+                        shouldLaunchPersist = true
+                    } else {
+                        persistedRevision.update { current -> maxOf(current, revisionBeforeMerge) }
+                    }
                 }
                 LoadResult(mergeOutcome.mergedEvents, warning)
             }
@@ -253,15 +264,21 @@ internal class ActivityLedgerController(
     }
 
     /** True only when the latest requested snapshot was saved, or the ledger is unreadable and never written. */
-    suspend fun drainPersistence(budgetMillis: Long): Boolean {
+    suspend fun drainPersistence(budgetMillis: Long): Boolean = drainPersistenceOutcome(budgetMillis) == DrainOutcome.Drained
+
+    internal suspend fun drainPersistenceOutcome(budgetMillis: Long): DrainOutcome {
         if (budgetMillis <= 0L) {
-            return pendingPersistJobs.value.isEmpty() && !storeMutex.isLocked && isCaughtUp()
+            return if (pendingPersistJobs.value.isEmpty() && !storeMutex.isLocked && isCaughtUp()) {
+                DrainOutcome.Drained
+            } else {
+                DrainOutcome.TimedOut
+            }
         }
         return withTimeoutOrNull(budgetMillis) {
             drainPendingJobs()
             persistLatestIfBehind()
-            isCaughtUp()
-        } ?: false
+            if (isCaughtUp()) DrainOutcome.Drained else DrainOutcome.PersistFailed
+        } ?: DrainOutcome.TimedOut
     }
 
     /**
@@ -280,6 +297,7 @@ internal class ActivityLedgerController(
     private suspend fun saveLatestSnapshot() {
         // Read the revision before the events: every snapshot change precedes its revision bump.
         val target = requestedRevision.value
+        if (persistedRevision.value >= target) return
         val eventsToSave = snapshot.value.events
         runCatchingCancellable { store.save(eventsToSave) }
             .onSuccess { persistedRevision.update { current -> maxOf(current, target) } }

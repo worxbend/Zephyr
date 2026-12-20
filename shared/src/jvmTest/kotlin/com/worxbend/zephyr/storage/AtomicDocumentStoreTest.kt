@@ -4,6 +4,7 @@ import com.worxbend.zephyr.data.operationTestDirectory
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermission
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -265,5 +266,51 @@ class AtomicDocumentStoreTest {
         } finally {
             directory.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun enforcesCustomMaxBytesCeilingOnReadAndReplaceAndValidatesRange() {
+        val directory = operationTestDirectory("zephyr-atomic-max-bytes-")
+        try {
+            val path = directory.resolve("bounded.txt")
+            assertFailsWith<IllegalArgumentException> { AtomicDocumentStore(path, maxBytes = 0L) }
+            assertFailsWith<IllegalArgumentException> { AtomicDocumentStore(path, maxBytes = -1L) }
+            assertFailsWith<IllegalArgumentException> { AtomicDocumentStore(path, maxBytes = MAX_DOCUMENT_BYTES + 1L) }
+
+            val store = AtomicDocumentStore(path, maxBytes = 16L)
+            store.replace("0123456789abcdef")
+            assertEquals("0123456789abcdef", store.read())
+
+            // Oversized replacement fails before mutating existing content.
+            assertFailsWith<IllegalStateException> { store.replace("0123456789abcdefX") }
+            assertEquals("0123456789abcdef", store.read())
+
+            // Oversized existing file is rejected by read().
+            Files.writeString(path, "0123456789abcdefX")
+            assertFailsWith<IllegalStateException> { store.read() }
+
+            // Multi-byte UTF-8 boundary is enforced by byte count, not char count.
+            val utf8Store = AtomicDocumentStore(directory.resolve("utf8.txt"), maxBytes = 3L)
+            utf8Store.replace("✓")
+            assertEquals("✓", utf8Store.read())
+            assertFailsWith<IllegalStateException> { utf8Store.replace("✓a") }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveXdgDirectoryRejectsControlCharactersAndFallsBack() {
+        val fallback = Path.of("/home/tester/.local/state")
+        listOf(
+            "/var/tmp/state\nnext",
+            "/var/tmp/state\rnext",
+            "/var/tmp/state\u007Fnext",
+            "/var/tmp/state\u0000next",
+            "/var/tmp/state\u0085next",
+        ).forEach { configured ->
+            assertEquals(fallback, resolveXdgDirectory(configured, fallback))
+        }
+        assertEquals(Path.of("/var/tmp/xdg-state"), resolveXdgDirectory("/var/tmp/a/../xdg-state", fallback))
     }
 }

@@ -11,6 +11,7 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
@@ -98,6 +99,7 @@ internal fun verifyContainedNoSymlinkPath(
 internal fun verifySymlinkTreeContained(
     canonicalRoot: Path,
     maxSymlinkTargetLength: Int = ExtractionLimits.DEFAULT_MAX_SYMLINK_TARGET_LENGTH,
+    resolveSegment: (Path, String) -> Path = Path::resolve,
 ) {
     val dirs = ArrayDeque<Path>()
     dirs.addLast(canonicalRoot)
@@ -115,7 +117,7 @@ internal fun verifySymlinkTreeContained(
         for (child in children) {
             when {
                 Files.isSymbolicLink(child) -> {
-                    verifySingleSymlinkContained(canonicalRoot, child, maxSymlinkTargetLength)
+                    verifySingleSymlinkContained(canonicalRoot, child, maxSymlinkTargetLength, resolveSegment)
                 }
 
                 Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS) -> {
@@ -130,6 +132,7 @@ private fun verifySingleSymlinkContained(
     canonicalRoot: Path,
     symlinkPath: Path,
     maxSymlinkTargetLength: Int,
+    resolveSegment: (Path, String) -> Path = Path::resolve,
 ) {
     var current = symlinkPath.parent ?: canonicalRoot
     if (!current.startsWith(canonicalRoot)) {
@@ -185,7 +188,15 @@ private fun verifySingleSymlinkContained(
             }
             continue
         }
-        val next = current.resolve(segment)
+        val next =
+            try {
+                resolveSegment(current, segment)
+            } catch (exception: InvalidPathException) {
+                throw SdkmanArchiveException(
+                    "Invalid symlink path segment while verifying $symlinkPath: ${exception.message ?: "invalid path"}",
+                    exception,
+                )
+            }
         if (!next.startsWith(canonicalRoot)) {
             throw SdkmanArchiveException("Refusing symlink chain escaping promoted root: $symlinkPath")
         }
@@ -210,8 +221,21 @@ internal class SdkmanArchiveExtractor(
             throw SdkmanArchiveException("Unsupported archive format '${archiveType.headerValue}'.")
         }
         val normalizedDest = destination.toAbsolutePath().normalize()
-        Files.createDirectories(normalizedDest)
-        val canonicalDest = normalizedDest.toRealPath()
+        val canonicalDest =
+            try {
+                Files.createDirectories(normalizedDest)
+                normalizedDest.toRealPath()
+            } catch (exception: InvalidPathException) {
+                throw SdkmanArchiveException(
+                    "Invalid extraction destination path '$destination': ${exception.message ?: "invalid path"}",
+                    exception,
+                )
+            } catch (exception: IOException) {
+                throw SdkmanArchiveException(
+                    "Unable to prepare extraction destination '$destination': ${exception.message ?: "I/O error"}",
+                    exception,
+                )
+            }
         if (!Files.isDirectory(canonicalDest)) {
             throw SdkmanArchiveException("Extraction destination is not a directory: $canonicalDest")
         }
@@ -221,7 +245,7 @@ internal class SdkmanArchiveExtractor(
                 SdkmanArchiveType.TarGz -> extractTarGz(archive, canonicalDest)
                 else -> throw SdkmanArchiveException("Unsupported archive format '${archiveType.headerValue}'.")
             }
-        verifySymlinkTreeContained(canonicalDest, limits.maxSymlinkTargetLength)
+        verifySymlinkTreeContained(canonicalDest, limits.maxSymlinkTargetLength, resolveSegment)
         return summary
     }
 
@@ -965,8 +989,10 @@ internal class SdkmanArchiveExtractor(
                 if (cdLocator.cdSize < 0L ||
                     cdLocator.cdSize > MAX_ZIP_CD_BYTES ||
                     cdLocator.cdOffset < 0L ||
-                    cdLocator.cdOffset > fileSize ||
-                    cdLocator.cdSize > fileSize - cdLocator.cdOffset
+                    cdLocator.cdEndOffset < 0L ||
+                    cdLocator.cdEndOffset > fileSize ||
+                    cdLocator.cdOffset > cdLocator.cdEndOffset ||
+                    cdLocator.cdSize != cdLocator.cdEndOffset - cdLocator.cdOffset
                 ) {
                     throw SdkmanArchiveException("Corrupt ZIP Central Directory bounds.")
                 }
@@ -1080,7 +1106,7 @@ internal class SdkmanArchiveExtractor(
                 }
                 val recordSize = zip64Buf.getLong(4)
                 if (recordSize < ZIP64_EOCD_MIN_RECORD_SIZE ||
-                    recordSize > locatorOffset - zip64EocdOffset - ZIP64_EOCD_HEADER_PREFIX_SIZE
+                    recordSize != locatorOffset - zip64EocdOffset - ZIP64_EOCD_HEADER_PREFIX_SIZE
                 ) {
                     throw SdkmanArchiveException("Corrupt ZIP64 EOCD record size.")
                 }
@@ -1096,10 +1122,20 @@ internal class SdkmanArchiveExtractor(
                 if (z64CdSize < 0L || z64CdOffset < 0L) {
                     throw SdkmanArchiveException("Corrupt ZIP64 Central Directory bounds.")
                 }
+                if ((diskNumber != 0xFFFF && diskNumber != z64DiskNumber) ||
+                    (cdStartDisk != 0xFFFF && cdStartDisk != z64CdStartDisk) ||
+                    (entriesOnDisk32 != 0xFFFF && entriesOnDisk32.toLong() != z64EntriesOnDisk) ||
+                    (totalEntries32 != 0xFFFF && totalEntries32.toLong() != z64TotalEntries) ||
+                    (cdSize32 != 0xFFFFFFFFL && cdSize32 != z64CdSize) ||
+                    (cdOffset32 != 0xFFFFFFFFL && cdOffset32 != z64CdOffset)
+                ) {
+                    throw SdkmanArchiveException("Inconsistent 32-bit and ZIP64 EOCD fields.")
+                }
                 return ZipCentralDirLocator(
                     totalEntries = z64TotalEntries,
                     cdSize = z64CdSize,
                     cdOffset = z64CdOffset,
+                    cdEndOffset = zip64EocdOffset,
                 )
             }
         }
@@ -1113,6 +1149,7 @@ internal class SdkmanArchiveExtractor(
             totalEntries = totalEntries32.toLong(),
             cdSize = cdSize32,
             cdOffset = cdOffset32,
+            cdEndOffset = eocdFileOffset,
         )
     }
 
@@ -1464,6 +1501,7 @@ internal class SdkmanArchiveExtractor(
         val totalEntries: Long,
         val cdSize: Long,
         val cdOffset: Long,
+        val cdEndOffset: Long,
     )
 
     private data class ZipCentralDirEntry(

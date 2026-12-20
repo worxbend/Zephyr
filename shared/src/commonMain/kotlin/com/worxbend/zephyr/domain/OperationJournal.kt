@@ -193,15 +193,16 @@ fun SdkmanTransaction.withCommands(commands: List<PlannedSdkmanCommand>): Sdkman
             val defaultPairs = defaultCommands.mapTo(linkedSetOf()) { it.candidate to it.version }
             val installPairs = installCommands.mapTo(linkedSetOf()) { it.candidate to it.version }
             if (!installPairs.all { it in defaultPairs }) return null
-            SdkmanTransaction.UpdateActivation(
-                defaultCommands.map { command ->
-                    UpdateActivationTarget(
-                        candidate = command.candidate,
-                        version = command.version,
-                        requiresInstall = (command.candidate to command.version) in installPairs,
-                    )
-                },
-            )
+            SdkmanTransaction
+                .UpdateActivation(
+                    defaultCommands.map { command ->
+                        UpdateActivationTarget(
+                            candidate = command.candidate,
+                            version = command.version,
+                            requiresInstall = (command.candidate to command.version) in installPairs,
+                        )
+                    },
+                ).takeIf { it.commands == commands }
         }
 
         is SdkmanTransaction.Uninstall -> {

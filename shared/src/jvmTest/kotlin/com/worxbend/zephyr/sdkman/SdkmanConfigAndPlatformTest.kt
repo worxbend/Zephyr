@@ -359,4 +359,78 @@ class SdkmanConfigAndPlatformTest {
             )
         }
     }
+
+    @Test
+    fun enforcesExactMaxBytesOnPlatformOverrideAndConfigStore() {
+        val root = sdkmanTestDirectory("sdkman-exact-max-bytes-")
+        try {
+            // 1. var/platform: exact 128 bytes accepted, 129 bytes rejected
+            val exactPlatformHome = root.resolve("exact-platform")
+            Files.createDirectories(exactPlatformHome.resolve("var"))
+            val exactPlatformToken = "darwinarm64"
+            val exactPlatformPayload =
+                exactPlatformToken + " ".repeat((SdkmanPlatform.MAX_PLATFORM_FILE_BYTES - exactPlatformToken.length).toInt())
+            assertEquals(SdkmanPlatform.MAX_PLATFORM_FILE_BYTES, exactPlatformPayload.toByteArray(StandardCharsets.UTF_8).size.toLong())
+            Files.writeString(exactPlatformHome.resolve("var/platform"), exactPlatformPayload)
+            assertEquals(
+                SdkmanPlatform.DarwinArm64,
+                SdkmanPlatform.resolveForHome(
+                    sdkmanHome = exactPlatformHome,
+                    osName = "Linux",
+                    osArch = "amd64",
+                ),
+            )
+
+            val overPlatformPayload = exactPlatformPayload + " "
+            assertEquals(SdkmanPlatform.MAX_PLATFORM_FILE_BYTES + 1L, overPlatformPayload.toByteArray(StandardCharsets.UTF_8).size.toLong())
+            Files.writeString(exactPlatformHome.resolve("var/platform"), overPlatformPayload)
+            assertEquals(
+                SdkmanPlatform.LinuxX64,
+                SdkmanPlatform.resolveForHome(
+                    sdkmanHome = exactPlatformHome,
+                    osName = "Linux",
+                    osArch = "amd64",
+                ),
+            )
+
+            // 2. etc/config: exact 1 MiB accepted on load and updateKeys, 1 MiB + 1 byte rejected on load and updateKeys
+            val store = SdkmanConfigStore()
+            val exactConfigHome = root.resolve("exact-config")
+            Files.createDirectories(exactConfigHome.resolve("etc"))
+            val exactConfigFile = exactConfigHome.resolve("etc/config")
+            val prefix = "sdkman_beta_channel=true\n# "
+            val exactPadding = (SdkmanConfigStore.MAX_CONFIG_FILE_BYTES - prefix.length - 1).toInt()
+            val exactConfigPayload = prefix + "x".repeat(exactPadding) + "\n"
+            assertEquals(
+                SdkmanConfigStore.MAX_CONFIG_FILE_BYTES,
+                exactConfigPayload.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+            )
+            Files.writeString(exactConfigFile, exactConfigPayload)
+            assertTrue(store.load(exactConfigHome).betaChannel)
+
+            // Updating an existing value to same byte length keeps exact 1 MiB and succeeds
+            store.updateKeys(exactConfigHome, mapOf("sdkman_beta_channel" to "true"))
+            assertEquals(SdkmanConfigStore.MAX_CONFIG_FILE_BYTES, Files.size(exactConfigFile))
+
+            // Updating to 1 MiB + 1 byte fails closed without mutating file
+            assertFailsWith<IOException> {
+                store.updateKeys(exactConfigHome, mapOf("sdkman_beta_channel" to "false"))
+            }
+            assertEquals(exactConfigPayload, Files.readString(exactConfigFile))
+
+            // File already at 1 MiB + 1 byte falls back to Default on load and throws on updateKeys
+            val overConfigPayload = exactConfigPayload + "\n"
+            assertEquals(
+                SdkmanConfigStore.MAX_CONFIG_FILE_BYTES + 1L,
+                overConfigPayload.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+            )
+            Files.writeString(exactConfigFile, overConfigPayload)
+            assertEquals(SdkmanConfig.Default, store.load(exactConfigHome))
+            assertFailsWith<IOException> {
+                store.updateKeys(exactConfigHome, mapOf("sdkman_beta_channel" to "true"))
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
 }

@@ -119,10 +119,10 @@ class OperationCoordinator(
     val state: StateFlow<OperationCoordinatorState> = _state.asStateFlow()
     val hasPendingPersistenceRetry: Boolean
         get() = _state.value.hasPendingPersistenceRetry
-    private var nextId = 1L
+    private var nextId: Long? = 1L
     private var readable = false
     private var externalStepInFlight = false
-    private val operationLifecycleActive = MutableStateFlow(false)
+    private val pendingSubmissions = MutableStateFlow(0)
 
     /** Hydrate once, never replace a live session with a fresh disk snapshot. */
     suspend fun initialize(): OperationCoordinatorState =
@@ -135,7 +135,13 @@ class OperationCoordinator(
                         if (entry.needsStartupReconciliation()) recovery.reconcileAfterRestart(entry) else entry
                     }
                 readable = true
-                nextId = (loaded.maxOfOrNull(OperationJournalEntry::id) ?: 0L) + 1L
+                val maxId = loaded.maxOfOrNull(OperationJournalEntry::id) ?: 0L
+                nextId =
+                    when {
+                        maxId == Long.MAX_VALUE -> null
+                        maxId < 0L -> 1L
+                        else -> maxId + 1L
+                    }
                 _state.update { it.copy(entries = reconciled, initialized = true, ledgerReadable = true) }
                 if (loaded != reconciled) {
                     persistStartupReconciliation()
@@ -169,32 +175,44 @@ class OperationCoordinator(
             admission.complete(OperationAdmission.Rejected("Operation coordinator is shutting down."))
             return admission
         }
+        val released = MutableStateFlow(false)
+        val releaseSubmission: () -> Unit = {
+            if (released.compareAndSet(expect = false, update = true)) {
+                pendingSubmissions.update { (it - 1).coerceAtLeast(0) }
+            }
+        }
+        pendingSubmissions.update { it + 1 }
         val owner =
-            scope.launch {
-                var completed: OperationJournalEntry? = null
-                var abortFailure: Throwable? = null
-                try {
-                    lifecycle.withLock {
-                        operationLifecycleActive.value = true
-                        try {
-                            val id = tryAdmitOperation(transaction, admission) ?: return@withLock
+            try {
+                scope.launch {
+                    var completed: OperationJournalEntry? = null
+                    var abortFailure: Throwable? = null
+                    try {
+                        lifecycle.withLock {
                             try {
-                                executeAdmittedOperation(id, transaction, admission, onAdmitted)
+                                val id = tryAdmitOperation(transaction, admission) ?: return@withLock
+                                try {
+                                    executeAdmittedOperation(id, transaction, admission, onAdmitted)
+                                } finally {
+                                    completed = finishAdmittedOperation(id)
+                                }
                             } finally {
-                                completed = finishAdmittedOperation(id)
+                                releaseSubmission()
                             }
-                        } finally {
-                            operationLifecycleActive.value = false
                         }
+                    } catch (failure: Throwable) {
+                        abortFailure = failure
+                        throw failure
+                    } finally {
+                        completed?.let { notifyCompletion(it, abortFailure) }
                     }
-                } catch (failure: Throwable) {
-                    abortFailure = failure
-                    throw failure
-                } finally {
-                    completed?.let { notifyCompletion(it, abortFailure) }
                 }
+            } catch (failure: Throwable) {
+                releaseSubmission()
+                throw failure
             }
         owner.invokeOnCompletion {
+            releaseSubmission()
             if (!admission.isCompleted) {
                 admission.complete(OperationAdmission.Rejected("Request was interrupted before durable admission."))
             }
@@ -206,12 +224,19 @@ class OperationCoordinator(
         transaction: SdkmanTransaction,
         admission: CompletableDeferred<OperationAdmission>,
     ): Long? {
-        val rejection = readinessRejection()
+        val rejection = readinessRejection(requireNewId = true)
         if (rejection != null) {
             admission.complete(OperationAdmission.Rejected(rejection))
             return null
         }
-        val id = nextId++
+        val id = nextId
+        if (id == null) {
+            admission.complete(
+                OperationAdmission.Rejected("Task ledger ID space is exhausted; no new tasks can be admitted."),
+            )
+            return null
+        }
+        nextId = if (id == Long.MAX_VALUE) null else id + 1L
         return try {
             if (admitEntry(id, transaction, admission)) id else null
         } catch (cancelled: CancellationException) {
@@ -266,7 +291,7 @@ class OperationCoordinator(
         }
     }
 
-    private fun readinessRejection(): String? {
+    private fun readinessRejection(requireNewId: Boolean = false): String? {
         val current = _state.value
         return when {
             !current.accepting || !current.initialized || !readable || current.ledgerFailure != null -> {
@@ -275,6 +300,10 @@ class OperationCoordinator(
 
             current.hasUnpersistedChanges -> {
                 "Task ledger has unpersisted changes that must be saved before continuing."
+            }
+
+            requireNewId && nextId == null -> {
+                "Task ledger ID space is exhausted; no new tasks can be admitted."
             }
 
             else -> {
@@ -605,34 +634,48 @@ class OperationCoordinator(
         entry: OperationJournalEntry,
     ): List<OperationJournalEntry> = entries.map { current -> if (current.id == entry.id) entry else current }
 
-    /** Any live operation or shutdown fast-rejects before acquiring lifecycle; otherwise recovery is serialized. */
+    /** Any live or pending submission or shutdown fast-rejects before acquiring lifecycle; otherwise recovery is serialized. */
     suspend fun reviewRemaining(id: Long): OperationReview {
         val snapshot = _state.value
         if (!snapshot.accepting) {
             return OperationReview.Rejected("Operation coordinator is shutting down.")
         }
-        if (snapshot.liveOperationIds.isNotEmpty() || operationLifecycleActive.value) return OperationReview.Busy
-        return lifecycle.withLock {
+        if (snapshot.liveOperationIds.isNotEmpty() || pendingSubmissions.value > 0) return OperationReview.Busy
+        if (!lifecycle.tryLock()) {
             if (!_state.value.accepting) {
-                return@withLock OperationReview.Rejected("Operation coordinator is shutting down.")
+                return OperationReview.Rejected("Operation coordinator is shutting down.")
             }
-            readinessRejection()?.let { return@withLock OperationReview.Rejected(it) }
+            if (_state.value.liveOperationIds.isNotEmpty() || pendingSubmissions.value > 0) {
+                return OperationReview.Busy
+            }
+            lifecycle.lock()
+        }
+        try {
+            if (!_state.value.accepting) {
+                return OperationReview.Rejected("Operation coordinator is shutting down.")
+            }
+            if (_state.value.liveOperationIds.isNotEmpty() || pendingSubmissions.value > 0) {
+                return OperationReview.Busy
+            }
+            readinessRejection()?.let { return OperationReview.Rejected(it) }
             val current =
                 _state.value.entries.firstOrNull { it.id == id }
-                    ?: return@withLock OperationReview.Rejected("Task not found.")
+                    ?: return OperationReview.Rejected("Task not found.")
             val reconciled = recovery.reconcileForReview(current)
             if (!_state.value.accepting) {
-                return@withLock OperationReview.Rejected("Operation coordinator is shutting down.")
+                return OperationReview.Rejected("Operation coordinator is shutting down.")
             }
             if (reconciled == current) {
-                return@withLock OperationReview.Reviewed(reconciled, reconciled.resumeTransaction())
+                return OperationReview.Reviewed(reconciled, reconciled.resumeTransaction())
             }
             val candidateEntries = replaceEntry(_state.value.entries, reconciled)
             if (!persistSnapshot(candidateEntries)) {
-                return@withLock OperationReview.Rejected("Task reconciliation could not be saved.")
+                return OperationReview.Rejected("Task reconciliation could not be saved.")
             }
             _state.update { it.copy(entries = candidateEntries) }
-            OperationReview.Reviewed(reconciled, reconciled.resumeTransaction())
+            return OperationReview.Reviewed(reconciled, reconciled.resumeTransaction())
+        } finally {
+            lifecycle.unlock()
         }
     }
 

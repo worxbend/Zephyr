@@ -254,6 +254,76 @@ class ReleaseContractsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ELF architecture"):
                 release.validate_appimage(appimage, "1.2.3", "amd64")
 
+    def test_validate_snap_checks_architectures_metadata_desktop_and_appstream(self):
+        amd64_elf = self.elf_header(62)
+        arm64_elf = self.elf_header(183)
+        base_metadata = (
+            "name: zephyr\n"
+            "version: '1.2.3'\n"
+            "confinement: classic\n"
+            "grade: stable\n"
+            "architectures:\n"
+            "- amd64\n"
+            "apps:\n"
+            "  zephyr:\n"
+            f"    command: usr/lib/zephyr/bin/{release.APP_ID}\n"
+        )
+        files = {
+            "meta/snap.yaml": base_metadata.encode(),
+            f"usr/lib/zephyr/bin/{release.APP_ID}": amd64_elf,
+            "usr/lib/zephyr/lib/runtime/lib/server/libjvm.so": amd64_elf,
+            "usr/lib/zephyr/lib/app/libskiko-linux-x64.so": amd64_elf,
+            "usr/lib/zephyr/lib/runtime/release": (
+                b'MODULES="java.base java.desktop java.net.http java.prefs jdk.crypto.ec"\n'
+            ),
+            f"usr/lib/zephyr/lib/app/{release.APP_ID}.cfg": (
+                b"java-options=-Djpackage.app-version=1.2.3\n"
+                b"java-options=-Djdk.http.auth.tunneling.disabledSchemes=\n"
+            ),
+            "meta/gui/zephyr.desktop": b"[Desktop Entry]\nName=Zephyr\n",
+            f"usr/share/applications/{release.APP_ID}.desktop": b"[Desktop Entry]\nName=Zephyr\n",
+            f"usr/share/metainfo/{release.APP_ID}.metainfo.xml": (
+                f'<component><id>{release.APP_ID}</id><releases><release version="1.2.3"/></releases></component>'.encode()
+            ),
+        }
+
+        def fake_output(*args):
+            self.assertEqual(args[:2], ("unsquashfs", "-cat"))
+            return files[args[3]]
+
+        with patch.object(release, "output", side_effect=fake_output):
+            release.validate_snap(self.root / "fixture.snap", "1.2.3", "amd64")
+
+        for bad_arches in (
+            "architectures:\n- amd64\n- s390x\n",
+            "architectures:\n- amd64\n- arm64\n",
+            "architectures:\n- s390x\n",
+            "architectures:\n- all\n",
+            "architectures:\n- arm64\n",
+        ):
+            with self.subTest(bad_arches=bad_arches):
+                files["meta/snap.yaml"] = base_metadata.replace("architectures:\n- amd64\n", bad_arches).encode()
+                with patch.object(release, "output", side_effect=fake_output):
+                    with self.assertRaisesRegex(ValueError, "Snap architecture metadata mismatch"):
+                        release.validate_snap(self.root / "fixture.snap", "1.2.3", "amd64")
+
+        files["meta/snap.yaml"] = base_metadata.replace("confinement: classic", "confinement: strict").encode()
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "Unexpected Snap confinement"):
+                release.validate_snap(self.root / "fixture.snap", "1.2.3", "amd64")
+
+        files["meta/snap.yaml"] = base_metadata.encode()
+        files["meta/gui/zephyr.desktop"] = b"not a desktop file\n"
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "Missing Snap desktop entry"):
+                release.validate_snap(self.root / "fixture.snap", "1.2.3", "amd64")
+
+        files["meta/gui/zephyr.desktop"] = b"[Desktop Entry]\nName=Zephyr\n"
+        files["usr/lib/zephyr/lib/app/libskiko-linux-x64.so"] = arm64_elf
+        with patch.object(release, "output", side_effect=fake_output):
+            with self.assertRaisesRegex(ValueError, "ELF architecture"):
+                release.validate_snap(self.root / "fixture.snap", "1.2.3", "amd64")
+
     def test_validate_flatpak_checks_desktop_entry_and_skiko_arch(self):
         arm64_elf = self.elf_header(183)
         amd64_elf = self.elf_header(62)
@@ -261,6 +331,7 @@ class ReleaseContractsTest(unittest.TestCase):
         files = {
             "/metadata": (
                 f"[Application]\nname={release.APP_ID}\ncommand=zephyr\nruntime=org.freedesktop.Platform/aarch64/25.08\n"
+                "[Context]\nshared=network;ipc;\nsockets=x11;\ndevices=dri;\n"
                 "[Session Bus Policy]\norg.freedesktop.Notifications=talk\norg.freedesktop.secrets=talk\n"
             ).encode(),
             "/files/bin/zephyr": b"#!/bin/sh\nexec /app/lib/zephyr/bin/com.worxbend.zephyr \"$@\"\n",
@@ -303,11 +374,29 @@ class ReleaseContractsTest(unittest.TestCase):
 
         files["/metadata"] = (
             f"[Application]\nname={release.APP_ID}\ncommand=zephyr\nruntime=org.freedesktop.Platform/aarch64/25.08\n"
+            "[Context]\nshared=network;ipc;\nsockets=x11;\n"
             "[Session Bus Policy]\norg.freedesktop.Flatpak=talk\n"
         ).encode()
         with patch.object(release, "output", side_effect=fake_output):
             with self.assertRaisesRegex(ValueError, "org.freedesktop.Flatpak"):
                 release.validate_flatpak(self.root / "fixture.flatpak", "1.2.3", "arm64")
+
+        for label, bad_context, expected_error in (
+            ("missing_context", "", r"missing \[Context\]"),
+            ("missing_sockets", "[Context]\nshared=network;ipc;\n", "must include x11"),
+            ("wayland_only", "[Context]\nsockets=wayland;\n", "must include x11"),
+            ("fallback_x11_and_wayland", "[Context]\nsockets=fallback-x11;wayland;\n", "must include x11"),
+            ("x11_and_fallback_x11", "[Context]\nsockets=x11;fallback-x11;\n", "must not use fallback-x11"),
+        ):
+            with self.subTest(case=label):
+                files["/metadata"] = (
+                    f"[Application]\nname={release.APP_ID}\ncommand=zephyr\nruntime=org.freedesktop.Platform/aarch64/25.08\n"
+                    f"{bad_context}"
+                ).encode()
+                with patch.object(release, "output", side_effect=fake_output):
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        release.validate_flatpak(self.root / "fixture.flatpak", "1.2.3", "arm64")
+
         files["/metadata"] = good_metadata
 
         files["/files/bin/zephyr"] = b"not a launcher script\n"

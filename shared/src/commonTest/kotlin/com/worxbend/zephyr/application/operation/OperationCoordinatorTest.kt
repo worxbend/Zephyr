@@ -2728,6 +2728,185 @@ class OperationCoordinatorTest {
             assertTrue(coordinator.shutdownAndJoin())
         }
 
+    @Test
+    fun reviewRemainingFastReturnsBusyDuringPreDispatchAndQueuedSubmitHandoffWindows() =
+        runTest {
+            val historicalTx = SdkmanTransaction.Install("java", "21.0.5-tem")
+            val historicalEntry =
+                OperationJournalEntry(
+                    id = 1L,
+                    transaction = historicalTx,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = 120L,
+                    status = OperationStatus.Interrupted,
+                    outcome = "Stopped earlier.",
+                    steps =
+                        listOf(
+                            OperationStep(0, historicalTx.commands.single(), OperationStepStatus.Interrupted, "Stopped earlier.", 120L),
+                        ),
+                )
+
+            // 1. Pre-dispatch window: submit() was called on StandardTestDispatcher but its coroutine has not run yet.
+            val preDispatchRepo =
+                StubOperationRepository(
+                    satisfaction = mapOf(historicalTx.commands.single() to CommandSatisfaction.Unsatisfied),
+                )
+            val preDispatchCoordinator =
+                OperationCoordinator(
+                    repository = preDispatchRepo,
+                    store = MemoryOperationStore(listOf(historicalEntry)),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 200L },
+                )
+            preDispatchCoordinator.initialize()
+
+            val preDispatchAdmission = preDispatchCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            // Without runCurrent(), the submitted coroutine has not acquired lifecycle yet,
+            // yet reviewRemaining must immediately return Busy and never read satisfaction evidence.
+            assertEquals(OperationReview.Busy, preDispatchCoordinator.reviewRemaining(historicalEntry.id))
+            assertEquals(0, preDispatchRepo.commandSatisfactionCalls)
+
+            runCurrent()
+            assertIs<OperationAdmission.Accepted>(preDispatchAdmission.await())
+            // Once the submission finishes, pendingSubmissions returns to 0 and reviewRemaining succeeds.
+            assertIs<OperationReview.Reviewed>(preDispatchCoordinator.reviewRemaining(historicalEntry.id))
+            assertEquals(1, preDispatchRepo.commandSatisfactionCalls)
+            assertTrue(preDispatchCoordinator.shutdownAndJoin())
+
+            // 2. Queued-submit handoff window: while op 1 unlocks lifecycle and fires onCompletion,
+            //    op 2 is queued waiting on lifecycle; reviewRemaining must return Busy during the handoff.
+            val firstStarted = CompletableDeferred<Unit>()
+            val releaseFirst = CompletableDeferred<Unit>()
+            val handoffReviews = mutableMapOf<Long, OperationReview>()
+            lateinit var handoffCoordinator: OperationCoordinator
+            val handoffRepo =
+                StubOperationRepository(
+                    satisfaction = mapOf(historicalTx.commands.single() to CommandSatisfaction.Unsatisfied),
+                    installHandler = { candidate, _ ->
+                        if (candidate == "gradle") {
+                            firstStarted.complete(Unit)
+                            releaseFirst.await()
+                        }
+                        CommandOutcome(true, "installed $candidate")
+                    },
+                )
+            handoffCoordinator =
+                OperationCoordinator(
+                    repository = handoffRepo,
+                    store = MemoryOperationStore(listOf(historicalEntry)),
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 300L },
+                    onCompletion = { entry ->
+                        val probe =
+                            CoroutineScope(UnconfinedTestDispatcher(testScheduler)).launch {
+                                handoffReviews[entry.id] = handoffCoordinator.reviewRemaining(historicalEntry.id)
+                            }
+                        assertTrue(probe.isCompleted)
+                    },
+                )
+            handoffCoordinator.initialize()
+
+            val firstAdmission = handoffCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            firstStarted.await()
+            val firstAccepted = assertIs<OperationAdmission.Accepted>(firstAdmission.await())
+
+            val queuedAdmission = handoffCoordinator.submit(SdkmanTransaction.Install("kotlin", "2.2.0"))
+            runCurrent()
+            assertFalse(queuedAdmission.isCompleted)
+
+            releaseFirst.complete(Unit)
+            runCurrent()
+            val secondAccepted = assertIs<OperationAdmission.Accepted>(queuedAdmission.await())
+
+            assertEquals(OperationReview.Busy, handoffReviews[firstAccepted.operationId])
+            assertIs<OperationReview.Reviewed>(handoffReviews[secondAccepted.operationId])
+            assertTrue(handoffCoordinator.shutdownAndJoin())
+        }
+
+    @Test
+    fun maxLongOperationIdPreventsWraparoundAndRejectsNewAdmissionsCleanly() =
+        runTest {
+            val existingTx = SdkmanTransaction.Install("java", "21.0.5-tem")
+
+            // 1. Ledger already containing Long.MAX_VALUE initializes cleanly, blocks new admissions, and allows review.
+            val maxIdEntry =
+                OperationJournalEntry(
+                    id = Long.MAX_VALUE,
+                    transaction = existingTx,
+                    startedAtEpochMillis = 100L,
+                    completedAtEpochMillis = 120L,
+                    status = OperationStatus.Interrupted,
+                    outcome = "Stopped earlier.",
+                    steps =
+                        listOf(
+                            OperationStep(0, existingTx.commands.single(), OperationStepStatus.Interrupted, "Stopped earlier.", 120L),
+                        ),
+                )
+            var exhaustedSaveCalls = 0
+            val exhaustedStore =
+                object : OperationStore {
+                    override suspend fun load(): List<OperationJournalEntry> = listOf(maxIdEntry)
+
+                    override suspend fun save(entries: List<OperationJournalEntry>) {
+                        exhaustedSaveCalls += 1
+                    }
+                }
+            val exhaustedRepo =
+                StubOperationRepository(
+                    satisfaction = mapOf(existingTx.commands.single() to CommandSatisfaction.Unsatisfied),
+                )
+            val exhaustedCoordinator =
+                OperationCoordinator(
+                    repository = exhaustedRepo,
+                    store = exhaustedStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 200L },
+                )
+
+            val initialized = exhaustedCoordinator.initialize()
+            assertTrue(initialized.initialized)
+            assertTrue(initialized.ledgerReadable)
+            assertNull(initialized.ledgerFailure)
+
+            val rejected = exhaustedCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            val rejectedOutcome = assertIs<OperationAdmission.Rejected>(rejected.await())
+            assertTrue(rejectedOutcome.reason.contains("exhausted", ignoreCase = true))
+            assertEquals(0, exhaustedSaveCalls)
+            assertTrue(exhaustedRepo.mutationCalls.isEmpty())
+            assertEquals(listOf(maxIdEntry), exhaustedCoordinator.state.value.entries)
+            // Reviewing existing entries remains available even when no new IDs can be allocated.
+            assertIs<OperationReview.Reviewed>(exhaustedCoordinator.reviewRemaining(Long.MAX_VALUE))
+            assertTrue(exhaustedCoordinator.shutdownAndJoin())
+
+            // 2. Ledger containing Long.MAX_VALUE - 1 admits Long.MAX_VALUE once, then rejects the next admission without wrapping.
+            val penultimateEntry = maxIdEntry.copy(id = Long.MAX_VALUE - 1L)
+            val boundaryStore = MemoryOperationStore(listOf(penultimateEntry))
+            val boundaryRepo = StubOperationRepository()
+            val boundaryCoordinator =
+                OperationCoordinator(
+                    repository = boundaryRepo,
+                    store = boundaryStore,
+                    dispatcher = StandardTestDispatcher(testScheduler),
+                    clock = { 300L },
+                )
+            boundaryCoordinator.initialize()
+
+            val finalValidAdmission = boundaryCoordinator.submit(SdkmanTransaction.Install("gradle", "8.14"))
+            runCurrent()
+            val accepted = assertIs<OperationAdmission.Accepted>(finalValidAdmission.await())
+            assertEquals(Long.MAX_VALUE, accepted.operationId)
+
+            val wrappedAdmission = boundaryCoordinator.submit(SdkmanTransaction.Install("kotlin", "2.2.0"))
+            runCurrent()
+            val wrappedRejected = assertIs<OperationAdmission.Rejected>(wrappedAdmission.await())
+            assertTrue(wrappedRejected.reason.contains("exhausted", ignoreCase = true))
+            assertEquals(listOf(Long.MAX_VALUE, Long.MAX_VALUE - 1L), boundaryStore.entries.map { it.id })
+            assertEquals(listOf("install:gradle:8.14"), boundaryRepo.mutationCalls)
+            assertTrue(boundaryCoordinator.shutdownAndJoin())
+        }
+
     private suspend fun runSingleSelfUpdate(
         status: SdkmanSelfUpdateStatus,
         scheduler: kotlinx.coroutines.test.TestCoroutineScheduler,

@@ -587,4 +587,196 @@ class SdkmanFilesystemSafetyTest {
                 SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
             }
         }
+
+    @Test
+    fun linkTargetsVersionDirUsesKernelResolutionWithoutLexicalNormalizeAndFailsClosedOnLoops() {
+        val root = sdkmanTestDirectory("sdkman-link-resolution-")
+        try {
+            val manager = SdkmanFilesystemManager()
+            val home = root.resolve("sdkman")
+            manager.bootstrapStandaloneHome(home, SdkmanPlatform.LinuxX64)
+
+            val candidateDir = home.resolve("candidates/gradle")
+            val versionDir = candidateDir.resolve("8.0")
+            Files.createDirectories(versionDir.resolve("bin"))
+
+            // 1. current -> sub/.. where sub -> 8.0/bin resolves to 8.0 in the kernel (unlike lexical normalize!)
+            Files.createSymbolicLink(candidateDir.resolve("sub"), Path.of("8.0/bin"))
+            val currentLink = candidateDir.resolve("current")
+            Files.createSymbolicLink(currentLink, Path.of("sub/.."))
+            assertFailsWith<IOException> {
+                manager.uninstallVersion(home, "gradle", "8.0", removeCurrentIfPointingToVersion = false)
+            }
+            assertTrue(Files.isDirectory(versionDir, LinkOption.NOFOLLOW_LINKS))
+
+            // 2. Symlink loop in current fails closed (FileSystemLoopException / IOException) without uninstalling
+            Files.delete(currentLink)
+            val loopA = candidateDir.resolve("loopA")
+            val loopB = candidateDir.resolve("loopB")
+            Files.createSymbolicLink(loopA, Path.of("loopB"))
+            Files.createSymbolicLink(loopB, Path.of("loopA"))
+            Files.createSymbolicLink(currentLink, Path.of("loopA"))
+            assertFailsWith<IOException> {
+                manager.uninstallVersion(home, "gradle", "8.0", removeCurrentIfPointingToVersion = false)
+            }
+            assertTrue(Files.isDirectory(versionDir, LinkOption.NOFOLLOW_LINKS))
+
+            // 3. current -> outsideSub/../8.0 where outsideSub -> outside/child resolves to outside/8.0, NOT candidateDir/8.0
+            val outside = root.resolve("outside")
+            val outsideChild = outside.resolve("child")
+            val outsideVersion = outside.resolve("8.0")
+            Files.createDirectories(outsideChild)
+            Files.createDirectories(outsideVersion)
+            Files.writeString(outsideVersion.resolve("marker"), "outside-keep")
+            Files.createSymbolicLink(candidateDir.resolve("outsideSub"), outsideChild)
+            Files.delete(currentLink)
+            Files.createSymbolicLink(currentLink, Path.of("outsideSub/../8.0"))
+            manager.uninstallVersion(home, "gradle", "8.0", removeCurrentIfPointingToVersion = false)
+            assertFalse(Files.exists(versionDir, LinkOption.NOFOLLOW_LINKS))
+            assertTrue(Files.isSymbolicLink(currentLink))
+            assertEquals("outside-keep", Files.readString(outsideVersion.resolve("marker")))
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
+
+    @Test
+    fun metadataWritesPreservePosixPermissionsRejectLeafSymlinksAndRecoverySweepsTempFiles() {
+        val root = sdkmanTestDirectory("sdkman-metadata-perms-sweep-")
+        try {
+            val manager = SdkmanFilesystemManager()
+            val configStore = SdkmanConfigStore()
+            val home = root.resolve("sdkman")
+            manager.bootstrapStandaloneHome(home, SdkmanPlatform.LinuxX64)
+
+            val varDir = home.resolve("var")
+            val metadataDir = varDir.resolve("metadata")
+            val etcDir = home.resolve("etc")
+            val candidatesFile = varDir.resolve("candidates")
+            val headersFile = metadataDir.resolve("java-21.0.5-tem.headers")
+            val configFile = etcDir.resolve("config")
+            Files.writeString(candidatesFile, "java\n")
+            Files.writeString(headersFile, "X-Sdkman-ArchiveType: zip\n")
+
+            val dirMode755 = PosixFilePermissions.fromString("rwxr-xr-x")
+            val fileMode644 = PosixFilePermissions.fromString("rw-r--r--")
+            val posixSupported =
+                runCatching {
+                    Files.setPosixFilePermissions(varDir, dirMode755)
+                    Files.setPosixFilePermissions(metadataDir, dirMode755)
+                    Files.setPosixFilePermissions(etcDir, dirMode755)
+                    Files.setPosixFilePermissions(candidatesFile, fileMode644)
+                    Files.setPosixFilePermissions(headersFile, fileMode644)
+                    Files.setPosixFilePermissions(configFile, fileMode644)
+                    true
+                }.getOrDefault(false)
+
+            manager.writeCandidatesCache(home, listOf("java", "kotlin"))
+            manager.writeMetadataHeaders(home, "java", "21.0.5-tem", mapOf("X-Sdkman-ArchiveType" to "tar.gz"))
+            configStore.updateKeys(home, mapOf("sdkman_debug_mode" to "true"))
+
+            if (posixSupported) {
+                assertEquals(dirMode755, Files.getPosixFilePermissions(varDir, LinkOption.NOFOLLOW_LINKS))
+                assertEquals(dirMode755, Files.getPosixFilePermissions(metadataDir, LinkOption.NOFOLLOW_LINKS))
+                assertEquals(dirMode755, Files.getPosixFilePermissions(etcDir, LinkOption.NOFOLLOW_LINKS))
+                assertEquals(fileMode644, Files.getPosixFilePermissions(candidatesFile, LinkOption.NOFOLLOW_LINKS))
+                assertEquals(fileMode644, Files.getPosixFilePermissions(headersFile, LinkOption.NOFOLLOW_LINKS))
+                assertEquals(fileMode644, Files.getPosixFilePermissions(configFile, LinkOption.NOFOLLOW_LINKS))
+            }
+
+            // Leaf-symlink rejection on var/candidates and var/metadata/*.headers
+            val outsideTarget = root.resolve("outside-target.txt")
+            Files.writeString(outsideTarget, "untouched")
+            Files.delete(candidatesFile)
+            Files.createSymbolicLink(candidatesFile, outsideTarget)
+            assertFailsWith<IOException> {
+                manager.writeCandidatesCache(home, listOf("gradle"))
+            }
+            assertEquals("untouched", Files.readString(outsideTarget))
+
+            Files.delete(headersFile)
+            Files.createSymbolicLink(headersFile, root.resolve("dangling-target"))
+            assertFailsWith<IOException> {
+                manager.writeMetadataHeaders(home, "java", "21.0.5-tem", mapOf("X-Sdkman-ArchiveType" to "zip"))
+            }
+            assertFalse(Files.exists(root.resolve("dangling-target")))
+
+            // Abandoned .zephyr-sdkman-*.tmp sweep across var/, var/metadata/, etc/
+            val staleVarTmp = varDir.resolve(".zephyr-sdkman-stale-1.tmp")
+            val staleMetaTmp = metadataDir.resolve(".zephyr-sdkman-stale-2.tmp")
+            val staleEtcTmp = etcDir.resolve(".zephyr-sdkman-stale-3.tmp")
+            val symlinkTmp = varDir.resolve(".zephyr-sdkman-link.tmp")
+            val dirTmp = etcDir.resolve(".zephyr-sdkman-dir.tmp")
+            val regularKeep = varDir.resolve("keep.tmp")
+            Files.writeString(staleVarTmp, "tmp1")
+            Files.writeString(staleMetaTmp, "tmp2")
+            Files.writeString(staleEtcTmp, "tmp3")
+            Files.createSymbolicLink(symlinkTmp, outsideTarget)
+            Files.createDirectories(dirTmp)
+            Files.writeString(regularKeep, "keep")
+
+            val swept = manager.recoverAbandonedArtifacts(home)
+            assertEquals(3, swept)
+            assertFalse(Files.exists(staleVarTmp, LinkOption.NOFOLLOW_LINKS))
+            assertFalse(Files.exists(staleMetaTmp, LinkOption.NOFOLLOW_LINKS))
+            assertFalse(Files.exists(staleEtcTmp, LinkOption.NOFOLLOW_LINKS))
+            assertTrue(Files.isSymbolicLink(symlinkTmp))
+            assertTrue(Files.isDirectory(dirTmp, LinkOption.NOFOLLOW_LINKS))
+            assertTrue(Files.isRegularFile(regularKeep, LinkOption.NOFOLLOW_LINKS))
+            assertEquals("untouched", Files.readString(outsideTarget))
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
+
+    @Test
+    fun setDefaultLinkPromoteAndStageUninstallRejectUnsafeOrCollidingEntries() {
+        val root = sdkmanTestDirectory("sdkman-fs-guards-")
+        try {
+            val manager = SdkmanFilesystemManager()
+            val home = root.resolve("sdkman")
+            manager.bootstrapStandaloneHome(home, SdkmanPlatform.LinuxX64)
+
+            val candidateDir = home.resolve("candidates/gradle")
+            val versionDir = candidateDir.resolve("8.0")
+            Files.createDirectories(versionDir)
+
+            // 1. setDefaultLink rejects regular-file `current`
+            val currentFile = candidateDir.resolve("current")
+            Files.writeString(currentFile, "not-a-symlink")
+            assertFailsWith<IOException> {
+                manager.setDefaultLink(home, "gradle", "8.0")
+            }
+            assertTrue(Files.isRegularFile(currentFile, LinkOption.NOFOLLOW_LINKS))
+            Files.delete(currentFile)
+
+            // 2. promoteStagedVersion rejects existing destination
+            val stageOp = manager.createOperationStagingDir(home, "dup-dest")
+            val stagedPayload = stageOp.resolve("gradle-8.0")
+            Files.createDirectories(stagedPayload)
+            assertFailsWith<IOException> {
+                manager.promoteStagedVersion(home, "gradle", "8.0", stagedPayload)
+            }
+
+            // 3. stageUninstallVersion rejects symlink and regular-file version entries
+            val outside = root.resolve("outside-version")
+            Files.createDirectories(outside)
+            val symlinkVersion = candidateDir.resolve("9.0")
+            Files.createSymbolicLink(symlinkVersion, outside)
+            assertFailsWith<IOException> {
+                manager.stageUninstallVersion(home, "gradle", "9.0")
+            }
+            assertTrue(Files.isSymbolicLink(symlinkVersion))
+            assertTrue(Files.isDirectory(outside, LinkOption.NOFOLLOW_LINKS))
+
+            val fileVersion = candidateDir.resolve("9.1")
+            Files.writeString(fileVersion, "not-a-dir")
+            assertFailsWith<IOException> {
+                manager.stageUninstallVersion(home, "gradle", "9.1")
+            }
+            assertTrue(Files.isRegularFile(fileVersion, LinkOption.NOFOLLOW_LINKS))
+        } finally {
+            SdkmanFilesystemManager().deleteDirectoryNoFollow(root)
+        }
+    }
 }

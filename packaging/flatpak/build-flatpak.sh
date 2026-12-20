@@ -42,7 +42,7 @@ case "$(uname -m)" in
         ;;
 esac
 
-for tool in find flatpak flatpak-builder od readlink; do
+for tool in find flatpak flatpak-builder od python3 readlink; do
     command -v "$tool" >/dev/null || fail "Required tool is missing: $tool"
 done
 
@@ -68,6 +68,15 @@ do
     read -r -a machine <<< "$(od -An -v -tu1 -j18 -N2 "$binary")"
     [[ ${machine[*]} == "$elf_machine" ]] || fail "Image architecture does not match native $release_arch: $binary"
 done
+
+expected_skiko="$compose_image/lib/app/libskiko-linux-$skiko_arch.so"
+skiko_libs=()
+while IFS= read -r -d '' skiko_path; do
+    skiko_libs+=("$skiko_path")
+done < <(find "$compose_image/lib/app" -name 'libskiko-linux-*.so' -print0)
+[[ ${#skiko_libs[@]} == 1 && ${skiko_libs[0]} == "$expected_skiko" ]] || \
+    fail "Expected exact native Skiko library $expected_skiko (found ${#skiko_libs[@]} matching libskiko-linux-*.so)."
+
 config="$compose_image/lib/app/com.worxbend.zephyr.cfg"
 [[ -f $config ]] || fail "Compose application configuration is missing: $config"
 image_version=
@@ -113,6 +122,25 @@ while IFS= read -r -d '' symlink; do
     [[ -n $target && ( $target == "$resolved_image" || $target == "$resolved_image/"* ) ]] || \
         fail "Compose image symlink escapes image root: $symlink"
 done < <(find "$compose_image" -type l -print0)
+
+metainfo="$project_root/packaging/linux/com.worxbend.zephyr.metainfo.xml"
+[[ -f $metainfo ]] || fail "AppStream metadata is missing: $metainfo"
+metainfo_version=$(python3 - "$metainfo" <<'PY'
+import sys, xml.etree.ElementTree as ET
+try:
+    root = ET.parse(sys.argv[1]).getroot()
+except ET.ParseError:
+    sys.exit(2)
+if root.findtext("id") != "com.worxbend.zephyr":
+    sys.exit(3)
+release = root.find("releases/release")
+if release is None or not release.get("version"):
+    sys.exit(4)
+print(release.get("version"))
+PY
+) || fail "AppStream metadata is invalid or missing a release entry: $metainfo"
+[[ $metainfo_version == "$version" ]] || \
+    fail "AppStream latest release version '$metainfo_version' does not match requested '$version': $metainfo"
 
 runtime_repo=https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak remote-add --user --if-not-exists flathub "$runtime_repo"

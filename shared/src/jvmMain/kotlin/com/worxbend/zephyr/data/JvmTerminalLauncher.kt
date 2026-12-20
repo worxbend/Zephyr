@@ -192,20 +192,26 @@ private fun terminalCommandSeparator(terminal: File): List<String> =
         else -> listOf("-e")
     }
 
-private const val ACTIVATION_SCRIPT =
-    """export SDKMAN_DIR="${'$'}ZEPHYR_SDKMAN_DIR"
+private const val SDKMAN_ACTIVATION_PREAMBLE =
+    """shopt -s globasciiranges 2>/dev/null || true
+export SDKMAN_DIR="${'$'}ZEPHYR_SDKMAN_DIR"
+case "${'$'}SDKMAN_DIR" in
+  /*) ;;
+  *) exit 1 ;;
+esac
 [ -n "${'$'}SDKMAN_DIR" ] && [ ! -L "${'$'}SDKMAN_DIR" ] && [ -d "${'$'}SDKMAN_DIR" ] || exit 1
 export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
-candidate="${'$'}ZEPHYR_SDKMAN_CANDIDATE"
-version="${'$'}ZEPHYR_SDKMAN_VERSION"
-case "${'$'}candidate" in
-  ""|*[!a-z0-9-]*) exit 1 ;;
+[ ! -L "${'$'}SDKMAN_CANDIDATES_DIR" ] || exit 1"""
+
+private const val SDKMAN_ACTIVATE_TARGET_BODY =
+    """case "${'$'}candidate" in
+  ""|-*|*[!a-z0-9-]*) exit 1 ;;
 esac
 case "${'$'}version" in
-  ""|.|..|*/*|*..*|*[!A-Za-z0-9._+-]*|current) exit 1 ;;
+  ""|.|..|*/*|*..*|[._+-]*|*.|*[!A-Za-z0-9._+-]*|[Cc][Uu][Rr][Rr][Ee][Nn][Tt]) exit 1 ;;
 esac
 candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}version"
-[ ! -L "${'$'}SDKMAN_CANDIDATES_DIR" ] && [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate" ] && [ ! -L "${'$'}candidate_dir" ] && [ -d "${'$'}candidate_dir" ] || exit 1
+[ ! -L "${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate" ] && [ ! -L "${'$'}candidate_dir" ] && [ -d "${'$'}candidate_dir" ] || exit 1
 [ ! -L "${'$'}candidate_dir/bin" ] || exit 1
 upper_candidate="${'$'}(LC_ALL=C; upper="${'$'}{candidate//-/_}"; printf '%s' "${'$'}{upper^^}")"
 case "${'$'}upper_candidate" in
@@ -216,16 +222,19 @@ if [ ! -L "${'$'}candidate_dir/bin" ] && [ -d "${'$'}candidate_dir/bin" ]; then
   PATH="${'$'}candidate_dir/bin${'$'}{PATH:+:${'$'}PATH}"
 else
   PATH="${'$'}candidate_dir${'$'}{PATH:+:${'$'}PATH}"
-fi
+fi"""
+
+private val ACTIVATION_SCRIPT =
+    """$SDKMAN_ACTIVATION_PREAMBLE
+candidate="${'$'}ZEPHYR_SDKMAN_CANDIDATE"
+version="${'$'}ZEPHYR_SDKMAN_VERSION"
+$SDKMAN_ACTIVATE_TARGET_BODY
 export PATH
 unset ZEPHYR_SDKMAN_DIR ZEPHYR_SDKMAN_CANDIDATE ZEPHYR_SDKMAN_VERSION
 exec "${'$'}{SHELL:-/bin/bash}" -i"""
 
-private const val WORKSPACE_ACTIVATION_SCRIPT =
-    """export SDKMAN_DIR="${'$'}ZEPHYR_SDKMAN_DIR"
-[ -n "${'$'}SDKMAN_DIR" ] && [ ! -L "${'$'}SDKMAN_DIR" ] && [ -d "${'$'}SDKMAN_DIR" ] || exit 1
-export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
-[ ! -L "${'$'}SDKMAN_CANDIDATES_DIR" ] || exit 1
+private val WORKSPACE_ACTIVATION_SCRIPT =
+    """$SDKMAN_ACTIVATION_PREAMBLE
 case "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" in
   ""|*[!0123456789]*) exit 1 ;;
 esac
@@ -237,25 +246,7 @@ while [ "${'$'}i" -lt "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" ]; do
   candidate="${'$'}{!candidate_var}"
   version="${'$'}{!version_var}"
   unset "${'$'}candidate_var" "${'$'}version_var"
-  case "${'$'}candidate" in
-    ""|*[!a-z0-9-]*) exit 1 ;;
-  esac
-  case "${'$'}version" in
-    ""|.|..|*/*|*..*|*[!A-Za-z0-9._+-]*|current) exit 1 ;;
-  esac
-  candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}version"
-  [ ! -L "${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate" ] && [ ! -L "${'$'}candidate_dir" ] && [ -d "${'$'}candidate_dir" ] || exit 1
-  [ ! -L "${'$'}candidate_dir/bin" ] || exit 1
-  upper_candidate="${'$'}(LC_ALL=C; upper="${'$'}{candidate//-/_}"; printf '%s' "${'$'}{upper^^}")"
-  case "${'$'}upper_candidate" in
-    ""|[0-9]*|*[!A-Z0-9_]*) ;;
-    *) export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir" ;;
-  esac
-  if [ ! -L "${'$'}candidate_dir/bin" ] && [ -d "${'$'}candidate_dir/bin" ]; then
-    PATH="${'$'}candidate_dir/bin${'$'}{PATH:+:${'$'}PATH}"
-  else
-    PATH="${'$'}candidate_dir${'$'}{PATH:+:${'$'}PATH}"
-  fi
+${SDKMAN_ACTIVATE_TARGET_BODY.prependIndent("  ")}
   i=${'$'}((i + 1))
 done
 export PATH

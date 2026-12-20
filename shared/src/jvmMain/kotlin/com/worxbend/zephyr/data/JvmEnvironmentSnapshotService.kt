@@ -16,7 +16,7 @@ internal class JvmEnvironmentSnapshotService(
                 dialogs.chooseOpen("Choose a Zephyr environment snapshot", "zephyr-snapshot")
                     ?: return@withContext null
             currentCoroutineContext().ensureActive()
-            parseEnvironmentSnapshot(files.read(path))
+            parseEnvironmentSnapshot(files.readInterruptible(path))
         }
 
     override suspend fun chooseAndWrite(snapshot: EnvironmentSnapshot): EnvironmentSnapshotExportResult? =
