@@ -26,8 +26,6 @@ class JvmSdkmanHomeConfigurationServiceTest {
                 assertFalse(invalid.chooseAndSave()!!.success)
                 assertEquals(null, invalid.configuredPath())
 
-                directory.resolve("bin").createDirectories()
-                directory.resolve("bin/sdkman-init.sh").createFile()
                 directory.resolve("candidates").createDirectories()
                 val result = invalid.chooseAndSave()!!
 

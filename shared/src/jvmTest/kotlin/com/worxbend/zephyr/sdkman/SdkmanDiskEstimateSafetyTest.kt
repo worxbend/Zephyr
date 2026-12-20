@@ -75,14 +75,11 @@ class SdkmanDiskEstimateSafetyTest {
     private fun repository(
         fileSystem: FileSystem,
         home: Path,
-    ) = JvmSdkmanRepository(fileSystem, { home }) {
-        object : SdkmanCommandRunner {
-            override suspend fun run(
-                command: SdkmanCommand,
-                timeout: kotlin.time.Duration,
-            ): SdkmanCommandResult = error("Disk estimates must not invoke SDKMAN")
-        }
-    }
+    ) = JvmSdkmanRepository(
+        fileSystem = fileSystem,
+        sdkmanHomeResolver = { home },
+        apiClient = FailingSdkmanApiClient("Disk estimates must not invoke SDKMAN API"),
+    )
 
     private suspend fun withInstallations(block: suspend (Path) -> Unit) {
         val root = sdkmanTestDirectory("sdkman-size-").toString().toPath()

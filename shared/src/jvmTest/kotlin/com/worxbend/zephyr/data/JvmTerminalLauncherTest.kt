@@ -120,7 +120,9 @@ class JvmTerminalLauncherTest {
             assertFalse(script.contains("21.0.5-tem"))
             assertFalse(script.contains("gradle"))
             assertFalse(script.contains("sdk default"))
-            assertTrue(script.contains("sdk use"))
+            assertFalse(script.contains("sdkman-init.sh"))
+            assertTrue(script.contains("_HOME="))
+            assertTrue(script.contains("export PATH"))
             assertDetachedStdio(process)
         } finally {
             project.toFile().deleteRecursively()
@@ -208,14 +210,11 @@ class JvmTerminalLauncherTest {
             )
             assertFalse(started)
 
-            // Symlinked src/*.sh inside SDKMAN home is rejected for both launch() and launchWorkspace().
+            // Symlinked candidates directory inside SDKMAN home is rejected for both launch() and launchWorkspace().
             val sdkmanHome = Files.createDirectory(root.resolve("sdkman"))
-            Files.createDirectory(sdkmanHome.resolve("bin"))
-            Files.writeString(sdkmanHome.resolve("bin/sdkman-init.sh"), "# init\n")
-            Files.createDirectory(sdkmanHome.resolve("src"))
-            val outsideScript = Files.writeString(root.resolve("outside.sh"), "echo pwned\n")
-            val srcLink = sdkmanHome.resolve("src/sdkman-main.sh")
-            Files.createSymbolicLink(srcLink, outsideScript)
+            val outsideCandidates = Files.createDirectory(root.resolve("outside-candidates"))
+            val candidatesLink = sdkmanHome.resolve("candidates")
+            Files.createSymbolicLink(candidatesLink, outsideCandidates)
 
             assertFalse(launcher.launch(sdkmanHome.toString(), "java", "21.0.5-tem").launched)
             assertFalse(
@@ -228,9 +227,9 @@ class JvmTerminalLauncherTest {
             )
             assertFalse(started)
 
-            // Valid SDKMAN home passes the default validator.
-            Files.delete(srcLink)
-            Files.writeString(srcLink, "# safe\n")
+            // Valid standalone SDKMAN home (with candidates/ and no bin/sdkman-init.sh) passes the default validator.
+            Files.delete(candidatesLink)
+            Files.createDirectory(candidatesLink)
             assertTrue(launcher.launch(sdkmanHome.toString(), "java", "21.0.5-tem").launched)
             assertTrue(started)
             started = false
