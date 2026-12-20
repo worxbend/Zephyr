@@ -6,7 +6,7 @@ import com.worxbend.zephyr.domain.isValidSdkmanCandidateName
 import com.worxbend.zephyr.domain.isValidSdkmanVersion
 import com.worxbend.zephyr.logging.ZephyrLogger
 import com.worxbend.zephyr.logging.currentLogRedactor
-import com.worxbend.zephyr.sdkman.validateSdkmanHomeForSourcing
+import com.worxbend.zephyr.sdkman.validateNativeSdkmanHome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -21,7 +21,7 @@ internal class JvmTerminalLauncher(
     private val terminalCandidates: List<File> = DEFAULT_TERMINALS.map(::File),
     private val bash: File = File("/usr/bin/bash"),
     private val processStarter: (ProcessBuilder) -> Unit = { it.start() },
-    private val sdkmanHomeValidator: (String) -> String? = ::validateSdkmanHomeForSourcing,
+    private val sdkmanHomeValidator: (String) -> String? = ::validateNativeSdkmanHome,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : TerminalLauncher {
     override suspend fun launchAsync(
@@ -175,17 +175,39 @@ private fun terminalCommandSeparator(terminal: File): List<String> =
     }
 
 private const val ACTIVATION_SCRIPT =
-    """source "${'$'}SDKMAN_DIR/bin/sdkman-init.sh" && sdk use "${'$'}ZEPHYR_SDKMAN_CANDIDATE" "${'$'}ZEPHYR_SDKMAN_VERSION" && exec "${'$'}{SHELL:-/bin/bash}" -i"""
+    """export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
+candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}ZEPHYR_SDKMAN_CANDIDATE/${'$'}ZEPHYR_SDKMAN_VERSION"
+[ -d "${'$'}candidate_dir" ] || exit 1
+upper_candidate="${'$'}(printf '%s' "${'$'}ZEPHYR_SDKMAN_CANDIDATE" | tr '[:lower:]-' '[:upper:]_')"
+export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir"
+if [ -d "${'$'}candidate_dir/bin" ]; then
+  PATH="${'$'}candidate_dir/bin:${'$'}PATH"
+else
+  PATH="${'$'}candidate_dir:${'$'}PATH"
+fi
+export PATH
+exec "${'$'}{SHELL:-/bin/bash}" -i"""
 
 private const val WORKSPACE_ACTIVATION_SCRIPT =
-    """source "${'$'}SDKMAN_DIR/bin/sdkman-init.sh" || exit 1
+    """export SDKMAN_CANDIDATES_DIR="${'$'}SDKMAN_DIR/candidates"
 i=0
 while [ "${'$'}i" -lt "${'$'}ZEPHYR_SDKMAN_TARGET_COUNT" ]; do
   candidate_var="ZEPHYR_SDKMAN_CANDIDATE_${'$'}i"
   version_var="ZEPHYR_SDKMAN_VERSION_${'$'}i"
-  sdk use "${'$'}{!candidate_var}" "${'$'}{!version_var}" || exit 1
+  candidate="${'$'}{!candidate_var}"
+  version="${'$'}{!version_var}"
+  candidate_dir="${'$'}SDKMAN_CANDIDATES_DIR/${'$'}candidate/${'$'}version"
+  [ -d "${'$'}candidate_dir" ] || exit 1
+  upper_candidate="${'$'}(printf '%s' "${'$'}candidate" | tr '[:lower:]-' '[:upper:]_')"
+  export "${'$'}{upper_candidate}_HOME=${'$'}candidate_dir"
+  if [ -d "${'$'}candidate_dir/bin" ]; then
+    PATH="${'$'}candidate_dir/bin:${'$'}PATH"
+  else
+    PATH="${'$'}candidate_dir:${'$'}PATH"
+  fi
   i=${'$'}((i + 1))
 done
+export PATH
 exec "${'$'}{SHELL:-/bin/bash}" -i"""
 
 private fun normalizeAbsoluteSdkmanHome(value: String): String? =

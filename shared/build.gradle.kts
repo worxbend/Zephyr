@@ -32,7 +32,6 @@ kotlin {
             implementation(libs.kotlinx.coroutinesTest)
         }
         jvmMain.dependencies {
-            implementation(libs.commons.exec)
             implementation(libs.okio)
         }
         jvmTest.dependencies {

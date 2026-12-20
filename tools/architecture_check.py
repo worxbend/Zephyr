@@ -61,7 +61,11 @@ SYSTEM_MEMBERS = {
 }
 ADAPTER_NAMES = {
     "ApacheCommonsSdkmanCommandRunner", "SdkmanProcessSession",
-    "SdkmanFilesystemInspector", "SecretToolExecutor", "SecretToolProxyStore",
+    "SdkmanFilesystemInspector", "SdkmanFilesystemManager",
+    "JdkHttpSdkmanApiClient", "SdkmanArchiveExtractor",
+    "SdkmanHookNormalizer", "SdkmanConfigStore",
+    "SdkmanStorageAndIntegrity", "SdkmanChecksumVerifier",
+    "SecretToolExecutor", "SecretToolProxyStore",
     "AtomicDocumentStore", "SettingsSnapshotPersistence",
 }
 MODIFIERS = {"public", "internal", "private", "protected", "suspend", "inline", "expect"}

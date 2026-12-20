@@ -1,15 +1,13 @@
 package com.worxbend.zephyr.data
 
 import com.worxbend.zephyr.logging.invalidateLogRedactor
-import com.worxbend.zephyr.sdkman.validateSdkmanHomeForSourcing
+import com.worxbend.zephyr.sdkman.validateNativeSdkmanHome
 import com.worxbend.zephyr.storage.restoreKeyAfterFailure
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.nio.file.Files
 import java.nio.file.InvalidPathException
-import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.util.prefs.Preferences
 import javax.swing.JFileChooser
@@ -99,56 +97,7 @@ private fun parseAbsolutePathOrNull(raw: String): Path? =
         null
     }
 
-internal fun validateSdkmanHome(path: Path): String? {
-    if (!path.isAbsolute) {
-        return "The selected SDKMAN home path must be absolute."
-    }
-    val bin = path.resolve("bin")
-    val initScript = bin.resolve("sdkman-init.sh")
-    val candidates = path.resolve("candidates")
-    val src = path.resolve("src")
-    return when {
-        !Files.isDirectory(path) -> {
-            "The selected path is not a directory."
-        }
-
-        Files.isSymbolicLink(bin) -> {
-            "The selected SDKMAN bin directory must not be a symbolic link."
-        }
-
-        !Files.isDirectory(bin, LinkOption.NOFOLLOW_LINKS) -> {
-            "The selected directory does not contain bin/sdkman-init.sh."
-        }
-
-        Files.isSymbolicLink(initScript) -> {
-            "The selected bin/sdkman-init.sh must not be a symbolic link."
-        }
-
-        !Files.isRegularFile(initScript, LinkOption.NOFOLLOW_LINKS) -> {
-            "The selected directory does not contain bin/sdkman-init.sh."
-        }
-
-        Files.isSymbolicLink(candidates) -> {
-            "The selected SDKMAN candidates directory must not be a symbolic link."
-        }
-
-        !Files.isDirectory(candidates, LinkOption.NOFOLLOW_LINKS) -> {
-            "The selected directory does not contain a candidates directory."
-        }
-
-        Files.isSymbolicLink(src) -> {
-            "The selected SDKMAN src directory must not be a symbolic link."
-        }
-
-        Files.exists(src, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(src, LinkOption.NOFOLLOW_LINKS) -> {
-            "The selected SDKMAN src entry must be a directory."
-        }
-
-        else -> {
-            validateSdkmanHomeForSourcing(path)
-        }
-    }
-}
+internal fun validateSdkmanHome(path: Path): String? = validateNativeSdkmanHome(path)
 
 private fun chooseSdkmanDirectory(): Path? =
     onDocumentEdt {

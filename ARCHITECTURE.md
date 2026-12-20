@@ -1,10 +1,12 @@
 # Architecture and verification contracts
 
-Zephyr is a desktop application wrapping SDKMAN, not a replacement package
-manager or a published general-purpose framework. Keep the existing `shared`
-Kotlin Multiplatform module, its JVM target, and `desktopApp` Gradle module.
-Package boundaries precede any future module split. There is no file/function
-line-count gate and no architecture suppression baseline.
+Zephyr is a self-contained Kotlin desktop manager for SDKMAN-compatible
+toolchains (implementing SDKMAN API v2 and `$SDKMAN_DIR` filesystem contracts
+natively in Kotlin without invoking Bash or `sdkman-init.sh`), not a published
+general-purpose framework. Keep the existing `shared` Kotlin Multiplatform
+module, its JVM target, and `desktopApp` Gradle module. Package boundaries
+precede any future module split. There is no file/function line-count gate and
+no architecture suppression baseline.
 
 ## Package dependency direction
 
@@ -22,7 +24,7 @@ Paths below are relative to `shared/src`, under `com/worxbend/zephyr`.
 | `commonMain/runtime` | Nonvisual application-lifetime policy. `AppPolicyCoordinator` observes relevant evidence/settings projections; it owns notification tracking, evidence-aware cleanup observations and the explicit opt-in metadata schedule. `OperationNotification.kt` maps completed journal entries to notification text under the notification policy. `AppPolicyCoordinator` currently depends on `ZephyrUiState`, so `runtime` is not yet a core application package, but is guarded against Compose and `features` dependencies. |
 | `commonMain/viewmodel` | Nonvisual UI-facing facade and state/navigation bridge, guarded against Compose and `features` dependencies. `application/operation` owns admitted execution, receipts, recovery and interruption. Catalog/audit orchestration remains in this facade with generation-fenced publication; do not move it wholesale into application. |
 | common root UI files | `App(viewModel, settingsStore)`, shell, routes, cross-feature UI primitives (`ZephyrUiPrimitives.kt`, including inline feedback text; `ZephyrTerminalUi.kt` for the version terminal launch controller/button) and pure presentation helpers retained during the feature split. `ZephyrRoutes.kt` is the root that imports feature screens. `AppServices` holds injected common ports. `LocalAppServices` has no production default: missing provision is an error. `Platform.kt` declares the `expect suspend` system dark-mode/reduced-motion queries, implemented by `jvmMain/Platform.jvm.kt` and probed by `App` and desktop startup. |
-| `jvmMain/data`, `logging`, `sdkman`, `settings`, `storage`, `Platform.jvm.kt` | Concrete process/filesystem/preferences/secret/dialog adapters, `jvmMain/logging` redaction/logger implementations, `Platform.jvm.kt` desktop environment queries and internal codecs. Depend inward on common contracts and domain. JVM implementations are not common presentation dependencies. |
+| `jvmMain/data`, `logging`, `sdkman`, `settings`, `storage`, `Platform.jvm.kt` | Concrete native Kotlin SDKMAN core (`JdkHttpSdkmanApiClient`, `SdkmanApiResponseParser`, `SdkmanArchiveExtractor`, `SdkmanChecksumVerifier`, `SdkmanHookNormalizer`, `SdkmanFilesystemManager`, `SdkmanConfigStore`, `SdkmanStorageAndIntegrity`, `JvmSdkmanRepository`), filesystem/preferences/secret/dialog adapters, `jvmMain/logging` redaction/logger implementations, `Platform.jvm.kt` desktop environment queries and internal codecs. Depend inward on common contracts and domain. JVM implementations are not common presentation dependencies. |
 | `desktopApp/src/main/kotlin` | Composition and window lifecycle: production adapter construction, service provision, application startup and acknowledged shutdown. This is the only application assembly location. |
 
 `workbench` and `ui/components` are possible subsequent package moves, not
@@ -150,10 +152,15 @@ do not hide genuine violations behind an allowlist.
 - One process/application writer is supported. Neither preferences generations
   nor the atomic ledger store promise cross-process compare-and-swap. Adding
   multi-instance support requires an explicit locking/revision contract.
-- Process sessions own launch, cancellation, descendants, output bounds,
-  deadlines and bounded cleanup. Secret-tool deadlines and missing/unavailable/
-  failed outcomes remain distinct. Bind credentials to proxy identity and do
-  not place secrets in argv, logs, persisted journals or support exports.
+- Native SDKMAN HTTP transport (`JdkHttpSdkmanApiClient`) uses JDK 21
+  `HttpClient` with scoped proxy authentication, strict HTTPS enforcement
+  (loopback HTTP permitted only for injected test endpoints), two-phase broker
+  redirect handling, bounded metadata/artifact streams, cooperative coroutine
+  cancellation, and zero remote shell hook execution. See
+  [docs/SDKMAN_CORE_SPEC.md](docs/SDKMAN_CORE_SPEC.md). Secret-tool deadlines
+  and missing/unavailable/failed outcomes remain distinct. Bind credentials to
+  proxy identity and do not place secrets in argv, logs, persisted journals or
+  support exports.
 - Document workflows retain their common chooser/read-write facades. JVM services
   inject `DocumentDialogs` and use `UserDocumentFiles` for 1 MiB opened-channel
   reads, strict UTF-8, leaf-symlink rejection, overwrite confirmation, cancellation
